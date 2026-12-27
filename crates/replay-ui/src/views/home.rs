@@ -10,11 +10,16 @@ impl ControlApp {
         is_running: bool,
     ) {
         let cfg = self.handle.config();
+        let review_ext = self
+            .find_compatible_extension_with_capability("analytics")
+            .or_else(|| self.find_compatible_extension_with_capability("clip-review"))
+            .map(|e| (e.manifest.id.clone(), e.manifest.display_name.clone()));
+        let hero_right_w = if review_ext.is_some() { 292.0 } else { 134.0 };
         // ── Hero Live Status & Quick Capture Card ───────────────────────────────────
         grid_panel(ui, |ui| {
             split_setting_row(
                 ui,
-                134.0,
+                hero_right_w,
                 |ui| {
                     mono_label(ui, "WISP INSTANT REPLAY");
                     ui.add_space(4.0);
@@ -65,10 +70,29 @@ impl ControlApp {
                     );
                 },
                 |ui| {
-                    if primary_mini_button(ui, "QUALITY SETTINGS", vec2(128.0, 28.0)).clicked() {
-                        self.main_tab = MainTab::Settings;
-                        self.settings_tab = SettingsTab::Quality;
-                    }
+                    ui.horizontal(|ui| {
+                        if let Some((ref ext_id, ref display_name)) = review_ext {
+                            let lbl = format!("OPEN {}", display_name.to_ascii_uppercase());
+                            if sharp_button(ui, &lbl, false, vec2(154.0, 28.0))
+                                .on_hover_text(format!(
+                                    "Launch installed companion ({display_name})"
+                                ))
+                                .clicked()
+                            {
+                                (self.callbacks.on_launch_companion)(
+                                    ext_id.clone(),
+                                    wisp_ipc::CompanionAction::OpenReview,
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                        if primary_mini_button(ui, "QUALITY SETTINGS", vec2(128.0, 28.0)).clicked()
+                        {
+                            self.main_tab = MainTab::Settings;
+                            self.settings_tab = SettingsTab::Quality;
+                        }
+                    });
                 },
             );
 

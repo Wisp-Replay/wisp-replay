@@ -146,6 +146,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/wisp_icon.ico");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    println!("cargo:rerun-if-env-changed=WISP_SETUP_VERSION");
     emit_build_metadata();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -154,7 +155,11 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set"));
     let res_path = out_dir.join("app_resources.res");
 
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let pkg_version = env::var("WISP_SETUP_VERSION")
+        .ok()
+        .map(|s| s.trim().trim_start_matches('v').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string()));
     let version_info = build_version_info(&pkg_version);
 
     let mut res = Vec::new();
@@ -479,7 +484,7 @@ fn build_version_info(pkg_version: &str) -> Vec<u8> {
             "Copyright (c) 2026 Wisp. All rights reserved.",
         ),
         write_ver_string("OriginalFilename", "wisp.exe"),
-        write_ver_string("ProductName", "Wisp"),
+        write_ver_string("ProductName", "Wisp Replay"),
         write_ver_string("ProductVersion", pkg_version),
     ];
     let string_table = write_ver_block("040904b0", 1, 0, &[], &strings);

@@ -22,6 +22,7 @@ impl ControlApp {
                 toggle_remix: Option<PathBuf>,
                 open_discord_modal: Option<(PathBuf, Option<(f64, f64)>)>,
                 cancel_discord: bool,
+                open_companion_clip: Option<(String, PathBuf, u64)>,
                 toggle_fav: Option<String>,
             }
             let mut hdr = PinnedHeaderActions::default();
@@ -77,6 +78,9 @@ impl ControlApp {
                 self.remix_export_job.as_ref().map(|j| j.clip_name.clone());
             let last_remix_banner = self.last_remix_export.clone();
 
+            let clip_review_ext = self
+                .find_compatible_extension_with_capability("clip-review")
+                .map(|e| (e.manifest.id.clone(), e.manifest.display_name.clone()));
             let is_theater = self.player_theater_mode;
             if let Some(ref preview) = self.active_preview {
                 let snap = preview.session.snapshot();
@@ -372,12 +376,41 @@ impl ControlApp {
                                         }
                                     };
 
+                                    let cur_pos_ms = (snap.position_secs.max(0.0) * 1000.0) as u64;
+                                    let draw_companion_review =
+                                        |ui: &mut egui::Ui, actions: &mut PinnedHeaderActions| {
+                                            if let Some((ref ext_id, ref display_name)) =
+                                                clip_review_ext
+                                                && icon_tinted_button(
+                                                    ui,
+                                                    WispIcon::Sparkles,
+                                                    "REVIEW",
+                                                    INDIGO_BORDER,
+                                                    TEXT_WHITE,
+                                                    INDIGO_TINT,
+                                                    INDIGO_BORDER,
+                                                    vec2(78.0, 22.0),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Open this clip in {display_name} at current playhead"
+                                                ))
+                                                .clicked()
+                                            {
+                                                actions.open_companion_clip = Some((
+                                                    ext_id.clone(),
+                                                    preview.path.clone(),
+                                                    cur_pos_ms,
+                                                ));
+                                            }
+                                        };
+
                                     if rtl {
                                         if include_close && close_x_button(ui).clicked() {
                                             actions.close_preview = true;
                                         }
                                         draw_theater(ui, actions);
                                         draw_ext(ui, actions);
+                                        draw_companion_review(ui, actions);
                                         draw_discord(ui, actions);
                                         draw_audio_mix(ui, actions);
                                         draw_trim(ui, actions);
@@ -387,6 +420,7 @@ impl ControlApp {
                                         draw_trim(ui, actions);
                                         draw_audio_mix(ui, actions);
                                         draw_discord(ui, actions);
+                                        draw_companion_review(ui, actions);
                                         draw_ext(ui, actions);
                                         draw_theater(ui, actions);
                                     }
@@ -1345,6 +1379,14 @@ impl ControlApp {
                 if let Some((path, range_secs)) = hdr.open_discord_modal {
                     self.open_discord_share_modal_for_clip(path, range_secs);
                     any_ui_toggle = true;
+                }
+                if let Some((ext_id, path, time_ms)) = hdr.open_companion_clip {
+                    (self.callbacks.on_launch_companion)(
+                        ext_id,
+                        wisp_ipc::CompanionAction::InspectClip,
+                        Some(path),
+                        Some(time_ms),
+                    );
                 }
                 if hdr.close_preview {
                     self.trim_modal = None;

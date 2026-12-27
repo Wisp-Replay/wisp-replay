@@ -255,11 +255,12 @@ jobs:
             --asset "dist/SHA256SUMS.txt" \
             --asset "dist/release-manifest.v1.json"
 
-      - name: Notify wisp-web to rebuild /download and /changelog on stable release
-        if: needs.plan.outputs.prerelease != 'true'
+      - name: Notify wisp-web to rebuild /download and /changelog on stable or nightly release
+        if: needs.plan.outputs.release_channel == 'stable' || needs.plan.outputs.release_channel == 'nightly'
         shell: bash
         env:
           WISP_WEB_DISPATCH_TOKEN: ${{ secrets.WISP_WEB_DISPATCH_TOKEN }}
+          RELEASE_CHANNEL: ${{ needs.plan.outputs.release_channel }}
           VERSION: ${{ needs.plan.outputs.version }}
           TAG: ${{ needs.plan.outputs.tag }}
           SOURCE_REV: ${{ needs.plan.outputs.target_sha }}
@@ -268,9 +269,13 @@ jobs:
             echo "::notice::WISP_WEB_DISPATCH_TOKEN not configured; trigger Wisp-Replay/wisp-web deploy-marketing workflow manually to refresh /download and /changelog."
             exit 0
           fi
+          EVENT_TYPE="wisp-stable-promoted"
+          if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
+            EVENT_TYPE="wisp-nightly-published"
+          fi
           curl -fsSL -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${WISP_WEB_DISPATCH_TOKEN}" \
             "https://api.github.com/repos/Wisp-Replay/wisp-web/dispatches" \
-            -d "{\"event_type\":\"wisp-stable-promoted\",\"client_payload\":{\"version\":\"${VERSION}\",\"tag\":\"${TAG}\",\"source_revision\":\"${SOURCE_REV}\"}}"
-          echo "Dispatched wisp-stable-promoted (${VERSION}) to Wisp-Replay/wisp-web"
+            -d "{\"event_type\":\"${EVENT_TYPE}\",\"client_payload\":{\"channel\":\"${RELEASE_CHANNEL}\",\"version\":\"${VERSION}\",\"tag\":\"${TAG}\",\"source_revision\":\"${SOURCE_REV}\"}}"
+          echo "Dispatched ${EVENT_TYPE} (${VERSION}) to Wisp-Replay/wisp-web"

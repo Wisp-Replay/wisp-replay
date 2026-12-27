@@ -932,14 +932,12 @@ impl AccountAddonManager {
             s.status_message = Some(format!("Installing Wisp Analytics v{version}..."));
         });
 
+        let addon_dir = addon_install_dir(&self.paths.dir);
+        fs::create_dir_all(&addon_dir)
+            .map_err(|e| format!("create addon install dir failed: {e}"))?;
+
         let mut cmd = Command::new(&final_path);
-        cmd.args([
-            "--addon-only",
-            "--silent",
-            "--channel",
-            &wave,
-            "--no-launch",
-        ]);
+        cmd.args(build_addon_install_args(&addon_dir, &wave));
         cmd.creation_flags(CREATE_NO_WINDOW);
         let output = cmd.output().map_err(|e| {
             let _ = fs::remove_file(&final_path);
@@ -1405,6 +1403,22 @@ fn parse_url(url: &str, allow_loopback_http: bool) -> Option<ParsedUrl> {
 }
 
 /// Allowlist strictly Cloudflare R2 presigned hosts over HTTPS (or loopback in dev/tests).
+fn addon_install_dir(base_dir: &Path) -> PathBuf {
+    base_dir.join("addons").join("wisp-analytics")
+}
+
+fn build_addon_install_args(install_dir: &Path, wave: &str) -> Vec<std::ffi::OsString> {
+    vec![
+        std::ffi::OsString::from("--addon-only"),
+        std::ffi::OsString::from("--silent"),
+        std::ffi::OsString::from("--dir"),
+        install_dir.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--channel"),
+        std::ffi::OsString::from(wave),
+        std::ffi::OsString::from("--no-launch"),
+    ]
+}
+
 fn is_allowed_addon_download_url(url: &str, allow_loopback_http: bool) -> bool {
     let Some(parsed) = parse_url(url, allow_loopback_http) else {
         return false;
@@ -2222,5 +2236,32 @@ mod tests {
         assert!(snap.addon_available);
         assert_eq!(snap.addon_version.as_deref(), Some("0.1.0-beta.2"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn addon_install_args_target_isolated_addons_dir_for_all_channels() {
+        let base = PathBuf::from(r"C:\Users\Player\AppData\Local\Wisp");
+        let dir = addon_install_dir(&base);
+        assert_eq!(
+            dir,
+            PathBuf::from(r"C:\Users\Player\AppData\Local\Wisp\addons\wisp-analytics")
+        );
+        let args = build_addon_install_args(&dir, "wave-1");
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "--addon-only",
+                "--silent",
+                "--dir",
+                r"C:\Users\Player\AppData\Local\Wisp\addons\wisp-analytics",
+                "--channel",
+                "wave-1",
+                "--no-launch",
+            ]
+        );
     }
 }

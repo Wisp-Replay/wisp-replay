@@ -42,6 +42,8 @@ Wisp is structured as a modular Cargo workspace of 13 focused crates. See [docs/
 
 ## Building From Source (Windows 10/11 x64)
 
+*Initial v1 releases target 64-bit Windows 10 (22H2+) and Windows 11. Linux support for the open-source core clipper and recorder is planned for the future.*
+
 ### Requirements
 
 - Windows 10 (1903+) or Windows 11 (x64)

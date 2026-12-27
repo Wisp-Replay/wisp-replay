@@ -59,46 +59,160 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Build release binaries
+      - name: Build core release binaries
         shell: pwsh
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:WISP_SETUP_VERSION = $env:VERSION
           cargo build --release --locked -p replay-app --bin wisp
           cargo build --release --locked -p wisp-maintenance --bin wisp-maintenance
-          cargo build --release --locked -p wisp-setup --bin wisp-setup
           $sizeMb = [Math]::Round((Get-Item target\release\wisp.exe).Length / 1MB, 2)
           Write-Host "wisp.exe release size: $sizeMb MB"
           if ($sizeMb -gt 20.0) {
             throw "wisp.exe exceeded 20 MB binary budget ($sizeMb MB)"
           }
-      - name: Package portable ZIP, installer & SHA256SUMS.txt
+      - name: Package portable ZIP, native installer, source archive, SHA256SUMS & manifest
         shell: pwsh
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
+          PRE: ${{ needs.preflight.outputs.prerelease }}
+          SOURCE_REV: ${{ github.sha }}
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $version = $env:VERSION
+          $isPre = ($env:PRE -eq "true")
+          $channel = if ($isPre) { "beta" } else { "stable" }
+          $wave = if ($isPre) { "public-preview" } else { $null }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
           New-Item -ItemType Directory -Path dist\portable -Force | Out-Null
+
+          # Stage exact PAYLOAD_INVENTORY_V1 files required by wisp-install-common::archive
           Copy-Item target\release\wisp.exe dist\portable\wisp.exe
           Copy-Item target\release\wisp-maintenance.exe dist\portable\wisp-maintenance.exe
-          Copy-Item LICENSE dist\portable\LICENSE.txt
-          $zipPath = "dist\Wisp-v$env:VERSION-win64.zip"
-          $setupPath = "dist\Wisp-Setup-v$env:VERSION-win64.exe"
-          Compress-Archive -Path dist\portable\* -DestinationPath $zipPath -Force
-          Copy-Item target\release\wisp-setup.exe $setupPath
-          $hashes = @(
-            "$((Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant())  $(Split-Path -Leaf $zipPath)",
-            "$((Get-FileHash -Algorithm SHA256 $setupPath).Hash.ToLowerInvariant())  $(Split-Path -Leaf $setupPath)"
-          )
-          $hashes | Set-Content -Encoding ascii dist\SHA256SUMS.txt
+          Copy-Item LICENSE dist\portable\LICENSE
+
+          $readme = (@'
+          Wisp Replay (v__VERSION__) — Open-Source Windows 10/11 Instant Replay Recorder
+          ==============================================================================
+
+          Quick Start
+          -----------
+          1. Portable ZIP: extract this folder anywhere (no installer or admin rights required).
+             Installer: run Wisp-Setup-v__VERSION__-win64.exe (native per-user installer; Windows 10 22H2+ / Windows 11).
+          2. Launch `wisp.exe` to start Wisp Replay in the Windows system tray.
+          3. Right-click the tray icon -> Settings / Library to configure capture, 7-track audio,
+             VST3 mic effects, lossless trimming, and 1-click under-10 MB Discord export.
+          4. Check for updates anytime in Settings -> App (Stable or Public Preview tracks).
+
+          Default Hotkeys
+          ---------------
+          - Save Long Clip:       Ctrl+Shift+F10
+          - Save Short Clip:      Ctrl+Shift+F9
+          - Continuous Recording: Ctrl+Shift+F8
+          - Toggle HUD:           Alt+X
+          - Screenshot:           Ctrl+Shift+F11
+          - Bookmark Moment:      Ctrl+Shift+B
+
+          Links & Platform Notes
+          ----------------------
+          - Website & Downloads: https://wispreplay.com/download
+          - Open-Source Repo:    https://github.com/Wisp-Replay/wisp-replay
+          - Changelog:           https://wispreplay.com/changelog
+          - Initial releases target 64-bit Windows 10 22H2 and Windows 11.
+            Linux support for the open-source core clipper and recorder is planned for the future.
+          '@ -replace '(?m)^          ', '').Replace('__VERSION__', $version)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path dist\portable).Path "README.txt"), ($readme.Replace("`r`n", "`n") + "`n"), $utf8NoBom)
+
+          $checkBat = "@echo off`r`ntitle Wisp Hardware Encoder Check`r`n`"%~dp0wisp.exe`" encoder-probe`r`npause`r`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path dist\portable).Path "run-encoder-check.bat"), $checkBat, [System.Text.Encoding]::ASCII)
+
+          $zipName = "Wisp-v$version-win64.zip"
+          $setupName = "Wisp-Setup-v$version-win64.exe"
+          $sourceName = "Wisp-v$version-source.zip"
+          $zipPath = Join-Path (Resolve-Path dist).Path $zipName
+          $setupPath = Join-Path (Resolve-Path dist).Path $setupName
+          $sourcePath = Join-Path (Resolve-Path dist).Path $sourceName
+          $sumsPath = Join-Path (Resolve-Path dist).Path "SHA256SUMS.txt"
+          $manifestPath = Join-Path (Resolve-Path dist).Path "release-manifest.v1.json"
+
+          Compress-Archive -Path dist\portable\* -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          # Build native Rust installer AFTER the portable ZIP exists so its verified payload is embedded
+          $env:WISP_SETUP_VERSION = $version
+          $env:WISP_SETUP_PAYLOAD_ZIP = $zipPath
+          cargo build --release --locked -p wisp-setup --bin wisp-setup
+          Copy-Item target\release\wisp-setup.exe $setupPath -Force
+
+          # Verify embedded ZIP SHA-256, archive structure, CRC-32, and PE32+ binaries before publishing
+          & $setupPath --verify-payload-sha256
+          if ($LASTEXITCODE -ne 0) {
+            throw "wisp-setup embedded payload verification failed (exit $LASTEXITCODE)"
+          }
+
+          # Package GPL-3.0 Corresponding Source archive for the exact released commit
+          git archive --format=zip --output=$sourcePath HEAD
+
+          $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setupPath).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourcePath).Hash.ToLowerInvariant()
+
+          $sumsContent = @(
+            "$setupHash  $setupName",
+            "$zipHash  $zipName",
+            "$sourceHash  $sourceName"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText($sumsPath, ($sumsContent + "`n"), $utf8NoBom)
+          $sumsHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $sumsPath).Hash.ToLowerInvariant()
+
+          $sourceRev = $env:SOURCE_REV.Trim().ToLowerInvariant()
+          if ($sourceRev -cnotmatch '^[0-9a-f]{40}$') {
+            $sourceRev = (& git rev-parse HEAD | Out-String).Trim().ToLowerInvariant()
+          }
+          $publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $manifestObj = [ordered]@{
+            schema_version  = 1
+            channel         = $channel
+            wave            = $wave
+            state           = "published"
+            version         = $version
+            published_at    = $publishedAt
+            source_revision = $sourceRev
+            installer       = [ordered]@{ name = $setupName; sha256 = $setupHash }
+            portable_zip    = [ordered]@{ name = $zipName; sha256 = $zipHash }
+            checksums       = [ordered]@{ name = "SHA256SUMS.txt"; sha256 = $sumsHash }
+            source_archive  = [ordered]@{ name = $sourceName; sha256 = $sourceHash }
+            release_notes   = if ($isPre) {
+              "Wisp Replay v$version public preview Windows release."
+            } else {
+              "Wisp Replay v$version open-source Windows release."
+            }
+            rollback_to     = $null
+          }
+          $manifestJson = ($manifestObj | ConvertTo-Json -Depth 6).Replace("`r`n", "`n") + "`n"
+          [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
       - name: Atomic draft-then-publish GitHub Release
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
           PRE: ${{ needs.preflight.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           node .github/scripts/publish-release.cjs \
             --tag "$TAG" \
+            --target "$TARGET_SHA" \
             --name "Wisp Replay $TAG" \
             --prerelease "$PRE" \
-            --asset "dist/Wisp-v${VERSION}-win64.zip" \
             --asset "dist/Wisp-Setup-v${VERSION}-win64.exe" \
-            --asset "dist/SHA256SUMS.txt"
+            --asset "dist/Wisp-v${VERSION}-win64.zip" \
+            --asset "dist/Wisp-v${VERSION}-source.zip" \
+            --asset "dist/SHA256SUMS.txt" \
+            --asset "dist/release-manifest.v1.json"

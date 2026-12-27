@@ -16,3 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native Windows installer and journaled in-place updater (`wisp-setup`, `wisp-maintenance`, `wisp-install-common`) with SHA-256 verification, atomic swap, and fail-closed rollback.
 - GitHub Releases auto-updater supporting `Stable` and `Public Preview` tracks.
 - Windows 10/11 hardware-accelerated Instant Replay (WGC/DXGI + NVENC/AMF/QSV + HDR-to-SDR), 7-track per-app WASAPI audio mixer with sandboxed VST3 effects, native DXVA clip player, lossless MP4 trimmer, and 1-click Discord `<10 MB` export.
+
+### Changed
+
+- Documented planned future Linux support for the open-source core clipper and recorder in `README.md` and `CONTRIBUTING.md`.
+
+### Fixed
+
+- Fixed `.github/workflows/release.yml` Windows release packaging and publishing: added explicit `shell: bash` for `publish-release.cjs`, staged exact `PAYLOAD_INVENTORY_V1` files (`LICENSE`, `README.txt`, `run-encoder-check.bat`), compiled `wisp-setup` after portable ZIP creation with `WISP_SETUP_PAYLOAD_ZIP` / `WISP_SETUP_VERSION` and `--verify-payload-sha256` verification, and added GPL-3.0 `Wisp-v<version>-source.zip`, 3-entry `SHA256SUMS.txt`, and `release-manifest.v1.json`.

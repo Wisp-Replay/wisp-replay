@@ -14,7 +14,7 @@ We operate **bug-fix-first**:
 To keep maintenance sustainable, pull requests in the following categories are closed immediately:
 
 1. **Game-process injection, memory reading, or kernel drivers** (anything violating our zero-injection anti-cheat invariant in [docs/architecture.md](docs/architecture.md)).
-2. **Non-Windows ports** (macOS / Linux capture backends — Wisp is intentionally native Windows 10/11 Direct3D 11 / DXGI / WASAPI).
+2. **macOS, mobile, or console ports, and uncoordinated Linux backend PRs** (initial v1 releases target native Windows 10/11 Direct3D 11 / DXGI / WASAPI; Linux support for the open-source core clipper and recorder is planned for the future — please open a GitHub Discussion before starting cross-platform work).
 3. **Unsolicited drive-by feature PRs** without a linked, approved issue.
 4. **Bulk formatting / cosmetic churn** or speculative refactors not tied to a real bug.
 5. **Proprietary game replay file parsers** (keep `wisp-replay` free of game-specific binary replay format parsers; build companions over `crates/wisp-ipc` instead).

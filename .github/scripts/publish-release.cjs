@@ -49,9 +49,11 @@ async function gh(url, { method = "GET", headers = {}, body } = {}) {
 async function uploadWithRetry(uploadBase, filePath, attempts = 3) {
   const fileName = path.basename(filePath);
   const bytes = fs.readFileSync(filePath);
-  const contentType = fileName.endsWith(".txt") || fileName.endsWith(".json")
-    ? "text/plain"
-    : "application/octet-stream";
+  const contentType = fileName.endsWith(".json")
+    ? "application/json"
+    : fileName.endsWith(".txt")
+      ? "text/plain"
+      : "application/octet-stream";
 
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {

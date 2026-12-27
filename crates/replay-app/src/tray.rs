@@ -73,6 +73,7 @@ const MENU_TOGGLE_COPE_OVERLAY: usize = 1013;
 const MENU_OPEN_REPLAYS: usize = 1014;
 const MENU_TOGGLE_COPE_LOCK: usize = 1015;
 const MENU_TOGGLE_RECORDING: usize = 1016;
+const MENU_UPDATE_ACTION: usize = 1017;
 
 #[derive(Clone)]
 struct PendingHotkeys {
@@ -113,6 +114,7 @@ pub struct TrayCallbacks {
     pub on_toggle_cope_overlay: Arc<dyn Fn() + Send + Sync>,
     pub on_toggle_cope_lock: Arc<dyn Fn() + Send + Sync>,
     pub on_open_app_window: Arc<dyn Fn(&str) + Send + Sync>,
+    pub on_start_update_download: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     pub on_set_capture_excluded: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_export_diagnostics: Arc<dyn Fn() + Send + Sync>,
     pub on_hotkey_conflicts: HotkeyConflictsCallback,
@@ -194,6 +196,11 @@ impl TrayGuard {
         if let Some(state) = TRAY_STATE.get() {
             state.recording_active.store(is_recording, Ordering::SeqCst);
         }
+        self.guard.post(WM_APP_UPDATE_TRAY_TIP);
+    }
+
+    /// Refresh the system tray hover tooltip when updater availability changes.
+    pub fn sync_updater_state(&self) {
         self.guard.post(WM_APP_UPDATE_TRAY_TIP);
     }
 
@@ -455,11 +462,22 @@ fn run_tray_loop(hwnd_slot: Arc<Mutex<Option<isize>>>, ready_tx: std::sync::mpsc
     }
 }
 
-fn update_tray_tooltip(hwnd: HWND, is_recording: bool) {
+fn update_tray_tooltip(hwnd: HWND, state: &TrayGlobalState) {
+    let is_recording = state.recording_active.load(Ordering::SeqCst);
     let tip_text = if is_recording {
-        "Wisp — ● RECORDING"
+        "Wisp — ● RECORDING".to_string()
     } else {
-        "Wisp — Instant Replay"
+        let upd = state.handle.updater();
+        match &upd.phase {
+            replay_core::UpdaterPhase::ReadyToRestart { version } => {
+                format!("Wisp — Restart to update (v{version})")
+            }
+            replay_core::UpdaterPhase::UpdateAvailable => match upd.release.as_ref() {
+                Some(rel) => format!("Wisp — Update available (v{})", rel.version),
+                None => "Wisp — Update available".to_string(),
+            },
+            _ => "Wisp — Instant Replay".to_string(),
+        }
     };
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -468,9 +486,11 @@ fn update_tray_tooltip(hwnd: HWND, is_recording: bool) {
         uFlags: NIF_TIP,
         ..Default::default()
     };
-    let tip = to_wide_z(tip_text);
-    let copy_len = tip.len().min(nid.szTip.len());
+    let tip = to_wide_z(&tip_text);
+    let max_chars = nid.szTip.len().saturating_sub(1);
+    let copy_len = tip.len().min(max_chars);
     nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+    nid.szTip[copy_len] = 0;
     // SAFETY: Modifies tooltip on our installed tray icon `(hwnd, uID=1)`.
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -483,6 +503,17 @@ fn show_context_menu(hwnd: HWND) {
     };
     let status = state.handle.status();
     let cfg = state.handle.config();
+    let upd = state.handle.updater();
+    let update_menu_label = match &upd.phase {
+        replay_core::UpdaterPhase::ReadyToRestart { version } => {
+            Some(format!("Restart to Update (v{version})"))
+        }
+        replay_core::UpdaterPhase::UpdateAvailable => upd
+            .release
+            .as_ref()
+            .map(|r| format!("Update Available (v{})", r.version)),
+        _ => None,
+    };
     let toggle_label = if status.replay_buffering {
         "Stop Instant Replay"
     } else {
@@ -538,7 +569,12 @@ fn show_context_menu(hwnd: HWND) {
         let logs_w = to_wide_z("Open Logs Folder");
         let diag_w = to_wide_z("Export Diagnostics (.zip)");
         let quit_w = to_wide_z("Quit");
+        let update_w = update_menu_label.as_deref().map(to_wide_z);
 
+        if let Some(ref uw) = update_w {
+            let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATE_ACTION, PCWSTR(uw.as_ptr()));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
         let _ = AppendMenuW(
             menu,
             MF_STRING,
@@ -878,6 +914,18 @@ unsafe extern "system" fn tray_wnd_proc(
             let cmd_id = wparam.0 & 0xFFFF;
             if let Some(state) = TRAY_STATE.get() {
                 match cmd_id {
+                    MENU_UPDATE_ACTION => {
+                        if matches!(
+                            state.handle.updater().phase,
+                            replay_core::UpdaterPhase::ReadyToRestart { .. }
+                        ) {
+                            if (state.callbacks.on_start_update_download)().is_err() {
+                                (state.callbacks.on_open_app_window)("app");
+                            }
+                        } else {
+                            (state.callbacks.on_open_app_window)("app");
+                        }
+                    }
                     MENU_TOGGLE_OVERLAY => (state.callbacks.on_toggle_hud)(),
                     MENU_TOGGLE_COPE_OVERLAY => (state.callbacks.on_toggle_cope_overlay)(),
                     MENU_TOGGLE_COPE_LOCK => (state.callbacks.on_toggle_cope_lock)(),
@@ -932,7 +980,7 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_APP_UPDATE_TRAY_TIP => {
             if let Some(state) = TRAY_STATE.get() {
-                update_tray_tooltip(hwnd, state.recording_active.load(Ordering::SeqCst));
+                update_tray_tooltip(hwnd, state);
             }
             LRESULT(0)
         }

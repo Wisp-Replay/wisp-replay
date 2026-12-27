@@ -539,7 +539,7 @@ pub fn build_startup_env_banner(role: &str) -> String {
     out.push_str(&format!("=== Wisp Startup Environment ({safe_role}) ===\n"));
     out.push_str(&format!(
         "Build:     v{} · git {} · profile={} · arch={} · built={}\n",
-        env!("CARGO_PKG_VERSION"),
+        replay_core::APP_VERSION,
         env!("WISP_GIT_SHA"),
         env!("WISP_BUILD_PROFILE"),
         env!("WISP_TARGET_ARCH"),
@@ -1316,7 +1316,7 @@ pub fn build_runtime_telemetry_report_from_snapshot(
         truncated: false,
         scenario_id: resolved_scenario,
         build: TelemetryBuildInfo {
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: replay_core::APP_VERSION.to_string(),
             git_sha: env!("WISP_GIT_SHA").to_string(),
             profile: env!("WISP_BUILD_PROFILE").to_string(),
             arch: env!("WISP_TARGET_ARCH").to_string(),
@@ -1588,7 +1588,7 @@ pub fn build_compact_summary_with_scenario(
             "Last Error:  {}\n"
         ),
         scenario_line,
-        env!("CARGO_PKG_VERSION"),
+        replay_core::APP_VERSION,
         env!("WISP_GIT_SHA"),
         env!("WISP_BUILD_PROFILE"),
         env!("WISP_BUILD_TIMESTAMP_UTC"),
@@ -2405,7 +2405,7 @@ mod tests {
         let banner = build_startup_env_banner("test-role");
         assert!(banner.contains("=== Wisp Startup Environment (test-role) ==="));
         assert!(banner.contains("Build:"));
-        assert!(banner.contains(env!("CARGO_PKG_VERSION")));
+        assert!(banner.contains(replay_core::APP_VERSION));
         assert!(banner.contains("OS:"));
         assert!(banner.contains("Windows"));
         assert!(banner.contains("CPU:"));

@@ -1442,6 +1442,52 @@ mod tests {
             .is_ok()
         );
 
+        // Public Nightly upgrades and Nightly -> Stable switches are permitted; Nightly downgrades are rejected.
+        let nightly_p = authorize_update_archive(
+            &tx_dir,
+            "nightly",
+            None,
+            "0.1.0-nightly.20261227.4",
+            "0.1.0-nightly.20261228.5",
+            "2026-12-28T06:00:00Z",
+            &zip_sha,
+            None,
+            &ReleasePinPolicy::UnpinnedDevPreview,
+        )
+        .unwrap();
+        assert_eq!(
+            nightly_p,
+            tx_dir.join("Wisp-v0.1.0-nightly.20261228.5-win64.zip")
+        );
+        assert!(
+            authorize_update_archive(
+                &tx_dir,
+                "stable",
+                None,
+                "0.2.0-nightly.20261228.1",
+                "0.1.0",
+                "2026-12-28T06:00:00Z",
+                &zip_sha,
+                None,
+                &ReleasePinPolicy::UnpinnedDevPreview,
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_update_archive(
+                &tx_dir,
+                "nightly",
+                None,
+                "0.1.0-nightly.20261228.5",
+                "0.1.0-nightly.20261227.4",
+                "2026-12-27T06:00:00Z",
+                &zip_sha,
+                None,
+                &ReleasePinPolicy::UnpinnedDevPreview,
+            )
+            .is_err()
+        );
+
         // Containment check rejects foreign result_path.
         let plan = MaintenancePlan {
             schema_version: 2,

@@ -220,7 +220,7 @@ pub struct UpdaterStatusSnapshot {
 impl Default for UpdaterStatusSnapshot {
     fn default() -> Self {
         Self {
-            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            current_version: crate::APP_VERSION.to_string(),
             track: default_update_track(),
             install_kind: InstallKind::Portable,
             phase: UpdaterPhase::Idle,

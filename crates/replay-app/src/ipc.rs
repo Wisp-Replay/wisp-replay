@@ -268,7 +268,7 @@ impl IpcServerGuard {
             install_dir,
             protocol_version: PROTOCOL_VERSION,
             companion_port: Some(companion_port),
-            app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            app_version: Some(replay_core::APP_VERSION.to_string()),
             install_flavor,
         };
         let text = toml::to_string_pretty(&ep)

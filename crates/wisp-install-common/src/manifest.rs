@@ -280,19 +280,19 @@ pub fn compare_release_versions_strict(
     }
 }
 
-/// Validate whether transitioning `current_version -> target_version` on `channel` (`"stable"` or
-/// `"beta"`) is permitted by Wisp's shared transition policy (`H1`):
-/// - Strict upgrades (`current < target`) are allowed on both channels (stable targets must not be prerelease).
-/// - Explicit Beta -> Stable switches (`channel == "stable"`, `current` is `-beta.*`, `target` is
-///   non-prerelease stable, `current > target`) are allowed.
-/// - Equal versions and silent downgrades (e.g., `0.2.0 -> 0.1.0` or `0.2.0-beta.2 -> 0.2.0-beta.1`)
+/// Validate whether transitioning `current_version -> target_version` on `channel` (`"stable"`,
+/// `"nightly"`, or `"beta"`) is permitted by Wisp's shared transition policy (`H1`):
+/// - Strict upgrades (`current < target`) are allowed on all channels (stable targets must not be prerelease).
+/// - Explicit prerelease -> Stable switches (`channel == "stable"`, `current` is `-beta.*`,
+///   `-nightly.*`, or `-preview.*`, `target` is non-prerelease stable, `current > target`) are allowed.
+/// - Equal versions and silent downgrades (e.g., `0.2.0 -> 0.1.0` or `0.2.0-nightly.2 -> 0.2.0-nightly.1`)
 ///   are strictly rejected!
 pub fn validate_update_transition(
     channel: &str,
     current_version: &str,
     target_version: &str,
 ) -> Result<UpdateTransitionKind, InstallError> {
-    if channel != "stable" && channel != "beta" {
+    if !matches!(channel, "stable" | "beta" | "nightly") {
         return Err(InstallError::new(
             ExitReason::InvalidArgs,
             format!("Unsupported update channel '{channel}'."),
@@ -311,11 +311,12 @@ pub fn validate_update_transition(
     if ord == std::cmp::Ordering::Less {
         return Ok(UpdateTransitionKind::Upgrade);
     }
-    let cur_is_beta = cur
+    let cur_is_prerelease = cur
         .split_once('-')
         .and_then(|(_, pre)| pre.split('.').next())
-        .is_some_and(|first| first == "beta");
-    if channel == "stable" && cur_is_beta && !tgt_is_pre && ord == std::cmp::Ordering::Greater {
+        .is_some_and(|first| matches!(first, "beta" | "nightly" | "preview"));
+    if channel == "stable" && cur_is_prerelease && !tgt_is_pre && ord == std::cmp::Ordering::Greater
+    {
         return Ok(UpdateTransitionKind::BetaToStableSwitch);
     }
     Err(InstallError::new(
@@ -613,7 +614,33 @@ mod tests {
     fn semver_and_pe_validators_reject_malformed_inputs_and_accept_real_compiler_pe() {
         assert!(validate_release_version("0.1.0").is_ok());
         assert!(validate_release_version("0.1.0-beta.1").is_ok());
+        assert!(validate_release_version("0.1.0-nightly.20261228.5").is_ok());
         assert!(validate_release_version("0.1.0-0a").is_ok());
+        assert_eq!(
+            validate_update_transition(
+                "nightly",
+                "0.1.0-nightly.20261227.4",
+                "0.1.0-nightly.20261228.5"
+            )
+            .unwrap(),
+            UpdateTransitionKind::Upgrade
+        );
+        assert_eq!(
+            validate_update_transition("stable", "0.1.0-nightly.20261228.5", "0.1.0").unwrap(),
+            UpdateTransitionKind::Upgrade
+        );
+        assert_eq!(
+            validate_update_transition("stable", "0.2.0-nightly.20261228.1", "0.1.0").unwrap(),
+            UpdateTransitionKind::BetaToStableSwitch
+        );
+        assert!(
+            validate_update_transition(
+                "nightly",
+                "0.1.0-nightly.20261228.5",
+                "0.1.0-nightly.20261227.4"
+            )
+            .is_err()
+        );
         // Leading zero in numeric prerelease identifier must be rejected (`L7`)
         assert!(validate_release_version("0.1.0-beta.01").is_err());
         assert!(validate_release_version("0.1.0-01").is_err());

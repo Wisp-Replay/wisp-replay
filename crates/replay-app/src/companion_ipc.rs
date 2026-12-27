@@ -300,7 +300,7 @@ fn handle_companion_request(
             }
             CompanionResponse::HelloAck {
                 protocol_version: PROTOCOL_VERSION,
-                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                app_version: replay_core::APP_VERSION.to_string(),
                 install_flavor,
                 pid: std::process::id(),
                 capabilities: vec![

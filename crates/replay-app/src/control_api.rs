@@ -97,7 +97,7 @@ impl ControlApiSnapshot {
         };
         Self {
             app: "wisp",
-            version: env!("CARGO_PKG_VERSION"),
+            version: replay_core::APP_VERSION,
             protocol: 1,
             engine_state: state_label,
             buffered_secs: status.buffered_secs,
@@ -751,7 +751,7 @@ fn handle_connection(mut stream: TcpStream, shared: &ServerShared) {
         let body = serde_json::json!({
             "ok": true,
             "app": "wisp",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": replay_core::APP_VERSION,
             "protocol": 1,
             "auth_required": true,
         })

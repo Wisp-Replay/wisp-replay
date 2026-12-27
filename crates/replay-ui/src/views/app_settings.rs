@@ -707,12 +707,32 @@ impl ControlApp {
                                             .color(TEXT_SECONDARY),
                                     );
                                 });
-                                ui.add_space(2.0);
-                                ui.label(
-                                    RichText::new("Current version of the application.")
-                                        .font(FontId::proportional(11.5))
-                                        .color(TEXT_LABEL),
-                                );
+                                if matches!(
+                                    updater.phase,
+                                    UpdaterPhase::UpdateAvailable | UpdaterPhase::SwitchToStable
+                                ) && let Some(ref rel) = updater.release
+                                {
+                                    ui.add_space(2.0);
+                                    let next_lbl = if updater.phase == UpdaterPhase::SwitchToStable
+                                    {
+                                        format!("Stable release available: v{}", rel.version)
+                                    } else {
+                                        format!(
+                                            "{} update available: v{}",
+                                            updater.track.label(),
+                                            rel.version
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(next_lbl)
+                                            .font(FontId::monospace(11.0))
+                                            .color(if updater.phase == UpdaterPhase::SwitchToStable {
+                                                AMBER
+                                            } else {
+                                                INDIGO_BORDER
+                                            }),
+                                    );
+                                }
                             },
                             |ui| {
                                 self.render_update_action_control(ui, &updater);
@@ -754,26 +774,21 @@ impl ControlApp {
                             }
                             UpdaterPhase::UpdateAvailable | UpdaterPhase::SwitchToStable => {
                                 if let Some(ref rel) = updater.release {
-                                    let mut hints = Vec::new();
-                                    if rel.attestation_verified {
-                                        hints.push("Ed25519 attestation verified".to_string());
-                                    }
                                     if status.is_recording {
-                                        hints.push(
-                                            "Installing will save and stop your active recording first"
-                                                .to_string(),
-                                        );
-                                    }
-                                    if !hints.is_empty() {
                                         ui.add_space(6.0);
                                         ui.label(
-                                            RichText::new(hints.join(" · "))
+                                            RichText::new(
+                                                "Active recording detected. The update will download and wait until you restart.",
+                                            )
+                                            .font(FontId::proportional(11.0))
+                                            .color(AMBER),
+                                        );
+                                    } else if rel.attestation_verified {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Signed release attestation verified")
                                                 .font(FontId::monospace(10.0))
-                                                .color(if status.is_recording {
-                                                    AMBER
-                                                } else {
-                                                    EMERALD
-                                                }),
+                                                .color(EMERALD),
                                         );
                                     }
                                 }
@@ -782,7 +797,7 @@ impl ControlApp {
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(format!(
-                                        "Wisp v{version} is verified & staged — click Restart to Update when ready."
+                                        "Wisp v{version} is verified and ready to install on restart."
                                     ))
                                     .font(FontId::proportional(11.0))
                                     .color(EMERALD),
@@ -824,7 +839,7 @@ impl ControlApp {
                     Stroke::new(1.0_f32, BORDER_GRID),
                 );
 
-                // ── Row 2: Update Track Selector (`Stable` / `Beta`) ────────────────
+                // ── Row 2: Update Track Selector (`Stable` / `Nightly`) ────────────────
                 Frame::NONE
                     .inner_margin(Margin::symmetric(16, 14))
                     .show(ui, |ui| {
@@ -848,7 +863,7 @@ impl ControlApp {
                                 ui.add_space(2.0);
                                 ui.label(
                                     RichText::new(
-                                        "Choose between stable releases and early beta builds.",
+                                        "Choose between Stable and Nightly releases.",
                                     )
                                     .font(FontId::proportional(11.5))
                                     .color(TEXT_LABEL),
@@ -881,27 +896,6 @@ impl ControlApp {
                                 }
                             },
                         );
-
-                        if self.draft.update_track == UpdateTrack::Nightly {
-                            ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                                status_pill(
-                                    ui,
-                                    "NIGHTLY",
-                                    INDIGO_TINT,
-                                    INDIGO_BORDER,
-                                    TEXT_WHITE,
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        "Receives public Nightly builds from Wisp-Replay/wisp-replay.",
-                                    )
-                                    .font(FontId::proportional(11.0))
-                                    .color(TEXT_LABEL),
-                                );
-                            });
-                        }
                     });
             });
     }
@@ -921,7 +915,7 @@ impl ControlApp {
                 );
                 ui.spinner();
             }
-            UpdaterPhase::UpToDate | UpdaterPhase::NoReleasePublished { .. } => {
+            UpdaterPhase::UpToDate => {
                 if ui
                     .add(
                         egui::Button::new(
@@ -940,17 +934,35 @@ impl ControlApp {
                     (self.callbacks.on_check_updates)(Some(self.draft.update_track));
                 }
             }
+            UpdaterPhase::NoReleasePublished { .. } => {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Check Again")
+                                .font(FontId::proportional(12.0))
+                                .color(TEXT_WHITE),
+                        )
+                        .fill(BG_CELL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(vec2(104.0, 26.0)),
+                    )
+                    .on_hover_text("Check GitHub Releases again")
+                    .clicked()
+                {
+                    (self.callbacks.on_check_updates)(Some(self.draft.update_track));
+                }
+            }
             UpdaterPhase::UpdateAvailable => {
                 let ver = updater
                     .release
                     .as_ref()
                     .map(|r| r.version.as_str())
                     .unwrap_or("");
-                let label = format!("Update to v{ver}");
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(label)
+                            RichText::new("Install Update")
                                 .font(FontId::proportional(12.0))
                                 .strong()
                                 .color(TEXT_WHITE),
@@ -958,9 +970,11 @@ impl ControlApp {
                         .fill(INDIGO_SOLID)
                         .stroke(Stroke::new(1.0_f32, INDIGO_BORDER))
                         .corner_radius(CornerRadius::same(14))
-                        .min_size(vec2(126.0, 26.0)),
+                        .min_size(vec2(120.0, 26.0)),
                     )
-                    .on_hover_text("Download, verify SHA-256, and install this update")
+                    .on_hover_text(format!(
+                        "Download, verify SHA-256, and update in place to v{ver}"
+                    ))
                     .clicked()
                     && let Err(err) = (self.callbacks.on_start_update_download)()
                 {
@@ -973,11 +987,10 @@ impl ControlApp {
                     .as_ref()
                     .map(|r| r.version.as_str())
                     .unwrap_or("");
-                let label = format!("Switch to Stable v{ver}");
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(label)
+                            RichText::new("Switch to Stable")
                                 .font(FontId::proportional(12.0))
                                 .strong()
                                 .color(AMBER),
@@ -985,9 +998,9 @@ impl ControlApp {
                         .fill(AMBER_BG)
                         .stroke(Stroke::new(1.0_f32, AMBER_BORDER))
                         .corner_radius(CornerRadius::same(14))
-                        .min_size(vec2(160.0, 26.0)),
+                        .min_size(vec2(132.0, 26.0)),
                     )
-                    .on_hover_text("Explicitly switch from this Beta build back to Stable")
+                    .on_hover_text(format!("Switch to Stable release v{ver}"))
                     .clicked()
                     && let Err(err) = (self.callbacks.on_start_update_download)()
                 {

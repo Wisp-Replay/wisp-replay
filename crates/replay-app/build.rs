@@ -157,7 +157,7 @@ fn main() {
 
     let pkg_version = env::var("WISP_SETUP_VERSION")
         .ok()
-        .map(|s| s.trim().trim_start_matches('v').to_string())
+        .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string()));
     let version_info = build_version_info(&pkg_version);

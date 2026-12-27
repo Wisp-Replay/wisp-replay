@@ -2428,11 +2428,22 @@ impl ControlApp {
                 ui.add_space(10.0);
                 obs_divider(ui);
 
+                let upd_snap = self.handle.updater();
+                let show_sidebar_update = matches!(
+                    upd_snap.phase,
+                    UpdaterPhase::UpdateAvailable
+                        | UpdaterPhase::ReadyToRestart { .. }
+                        | UpdaterPhase::Downloading { .. }
+                        | UpdaterPhase::Verifying { .. }
+                        | UpdaterPhase::Installing { .. }
+                );
+                let sidebar_footer_reserve = if show_sidebar_update { 104.0 } else { 48.0 };
+
                 // Context-Aware Sub-Navigation (changes dynamically for Home / Library / Settings)
                 egui::ScrollArea::vertical()
                     .id_salt(("sidebar_sub_scroll", self.main_tab as u8))
                     .auto_shrink([false, false])
-                    .max_height((ui.available_height() - 48.0).max(120.0))
+                    .max_height((ui.available_height() - sidebar_footer_reserve).max(120.0))
                     .show(ui, |ui| match self.main_tab {
                         MainTab::Home => {
                             sidebar_section_header(ui, "OVERVIEW");
@@ -2847,7 +2858,7 @@ impl ControlApp {
                         }
                     });
 
-                // Bottom-pinned SHOW OVERLAY trigger
+                // Bottom-pinned SHOW OVERLAY trigger + clickable update indicator when active
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                     let w = ui.available_width();
                     if icon_sharp_button(
@@ -2864,6 +2875,131 @@ impl ControlApp {
                     .clicked()
                     {
                         (self.callbacks.on_show_overlay)();
+                    }
+
+                    if show_sidebar_update {
+                        ui.add_space(8.0);
+                        let (title, version_lbl, is_ready, border_col, bg_col, title_col) =
+                            match &upd_snap.phase {
+                                UpdaterPhase::ReadyToRestart { version } => (
+                                    "Restart to update".to_string(),
+                                    format!("v{version}"),
+                                    true,
+                                    EMERALD_BORDER,
+                                    EMERALD_BG,
+                                    EMERALD,
+                                ),
+                                UpdaterPhase::UpdateAvailable => {
+                                    let ver = upd_snap
+                                        .release
+                                        .as_ref()
+                                        .map(|r| format!("v{}", r.version))
+                                        .unwrap_or_default();
+                                    (
+                                        "Update available".to_string(),
+                                        ver,
+                                        false,
+                                        INDIGO_BORDER,
+                                        INDIGO_TINT,
+                                        TEXT_WHITE,
+                                    )
+                                }
+                                UpdaterPhase::Downloading {
+                                    version,
+                                    bytes_downloaded,
+                                    ..
+                                } => {
+                                    let lbl = match upd_snap.download_progress_pct() {
+                                        Some(pct) => format!("Downloading {pct}%"),
+                                        None => format!(
+                                            "Downloading {}",
+                                            format_update_bytes(*bytes_downloaded)
+                                        ),
+                                    };
+                                    (
+                                        lbl,
+                                        format!("v{version}"),
+                                        false,
+                                        INDIGO_BORDER,
+                                        INDIGO_TINT,
+                                        TEXT_WHITE,
+                                    )
+                                }
+                                UpdaterPhase::Verifying { version } => (
+                                    "Verifying update".to_string(),
+                                    format!("v{version}"),
+                                    false,
+                                    EMERALD_BORDER,
+                                    EMERALD_BG,
+                                    EMERALD,
+                                ),
+                                UpdaterPhase::Installing { version } => (
+                                    "Installing update".to_string(),
+                                    format!("v{version}"),
+                                    false,
+                                    EMERALD_BORDER,
+                                    EMERALD_BG,
+                                    EMERALD,
+                                ),
+                                _ => (
+                                    String::new(),
+                                    String::new(),
+                                    false,
+                                    BORDER_GRID,
+                                    BG_CELL,
+                                    TEXT_WHITE,
+                                ),
+                            };
+
+                        let card_h = 44.0;
+                        let (rect, resp) = ui.allocate_exact_size(vec2(w, card_h), Sense::click());
+                        let fill = if resp.hovered() {
+                            bg_col.linear_multiply(1.18)
+                        } else {
+                            bg_col
+                        };
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(4),
+                            fill,
+                            Stroke::new(1.0_f32, border_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            pos2(rect.left() + 10.0, rect.top() + 8.0),
+                            egui::Align2::LEFT_TOP,
+                            &title,
+                            FontId::proportional(11.5),
+                            title_col,
+                        );
+                        let ver_galley = ui.painter().layout(
+                            version_lbl.clone(),
+                            FontId::monospace(10.0),
+                            TEXT_SECONDARY,
+                            (w - 20.0).max(40.0),
+                        );
+                        ui.painter().galley(
+                            pos2(rect.left() + 10.0, rect.top() + 25.0),
+                            ver_galley,
+                            TEXT_SECONDARY,
+                        );
+                        let hover_tip = if is_ready {
+                            format!("Apply {version_lbl} and relaunch Wisp")
+                        } else {
+                            format!("Open App Settings to update ({version_lbl})")
+                        };
+                        if resp.on_hover_text(hover_tip).clicked() {
+                            if is_ready {
+                                if let Err(err) = (self.callbacks.on_start_update_download)() {
+                                    self.main_tab = MainTab::Settings;
+                                    self.settings_tab = SettingsTab::AppSettings;
+                                    self.show_error_toast("Update Failed", &err);
+                                }
+                            } else {
+                                self.main_tab = MainTab::Settings;
+                                self.settings_tab = SettingsTab::AppSettings;
+                            }
+                        }
                     }
                 });
             });

@@ -82,7 +82,8 @@ pub use stats::{CaptureStats, CaptureSummary, FrameMeta};
 pub use time::{HNS_PER_MILLISECOND, HNS_PER_SECOND, QpcTimestamp, format_mm_ss, qpc_ticks_to_hns};
 pub use trigger::{AutoClipDirective, PendingTriggerQueue, ReplayTrigger};
 pub use updater::{
-    AvailableUpdateInfo, DEFAULT_WISP_RELEASES_URL, DEFAULT_WISP_WEB_URL, InstallKind,
+    AccountAddonSnapshot, AccountAddonState, AvailableUpdateInfo, DEFAULT_WISP_API_URL,
+    DEFAULT_WISP_APP_URL, DEFAULT_WISP_RELEASES_URL, DEFAULT_WISP_WEB_URL, InstallKind,
     ReleaseNoteItem, ReleaseSummaryEntry, UpdaterPhase, UpdaterStatusSnapshot,
 };
 pub use vst3_control::{

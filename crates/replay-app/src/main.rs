@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod account_addon;
 mod audio_isolation_cli;
 mod clip_remix;
 mod companion_ipc;
@@ -1415,6 +1416,13 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
     let ipc_excl = client;
     let handle_for_diag = handle.clone();
     let handle_for_sum = handle.clone();
+    let account_mgr = account_addon::AccountAddonManager::new();
+    let acct_snap = Arc::clone(&account_mgr);
+    let acct_signin = Arc::clone(&account_mgr);
+    let acct_cancel = Arc::clone(&account_mgr);
+    let acct_refresh = Arc::clone(&account_mgr);
+    let acct_signout = Arc::clone(&account_mgr);
+    let acct_install = Arc::clone(&account_mgr);
 
     let ui_res = run_control_ui(
         handle,
@@ -1549,6 +1557,12 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
                 replay_audio::scan_vst3_plugins_sandboxed(&exe, extra_dirs)
             }),
             on_generate_control_token: Arc::new(control_api::generate_control_api_token),
+            on_account_snapshot: Arc::new(move || acct_snap.snapshot()),
+            on_account_sign_in: Arc::new(move || acct_signin.sign_in_async()),
+            on_account_cancel_sign_in: Arc::new(move || acct_cancel.cancel_sign_in()),
+            on_account_refresh: Arc::new(move || acct_refresh.refresh_status_async()),
+            on_account_sign_out: Arc::new(move || acct_signout.sign_out_async()),
+            on_install_beta_addon: Arc::new(move || acct_install.install_beta_addon_async()),
             log_file_path: default_log_file_path(),
             ipc_poll_interval_ms: Some(ipc_poll_interval_ms),
         },

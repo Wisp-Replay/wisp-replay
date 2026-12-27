@@ -310,7 +310,7 @@ fn build_version_info(meta: &VersionInfoMeta<'_>) -> Result<Vec<u8>, String> {
             "Copyright (c) 2026 Wisp. All rights reserved.",
         )?,
         write_ver_string("OriginalFilename", meta.original_filename)?,
-        write_ver_string("ProductName", "Wisp")?,
+        write_ver_string("ProductName", "Wisp Replay")?,
         write_ver_string("ProductVersion", meta.pkg_version)?,
     ];
     let string_table = write_ver_block("040904b0", 1, 0, &[], &strings)?;

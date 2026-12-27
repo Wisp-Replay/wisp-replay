@@ -67,11 +67,22 @@ cargo test --workspace
 
 ---
 
-## Companion Extensions (`wisp-ipc`)
+## Companion Extensions (`wisp-ipc`) & Optional Closed Beta Add-Ons
 
-External companion applications can discover the running Wisp daemon via `%APPDATA%\Wisp\daemon.ipc`, authenticate with the local per-session token, subscribe to `ClipSaved` / `GameSessionStarted` / `PlayheadChanged` events, and register themselves in `%LOCALAPPDATA%\Wisp\extensions\<id>.json` so they appear automatically in *Settings → Extensions*.
+External companion applications can discover the running Wisp daemon via `%APPDATA%\Wisp\daemon.ipc`, authenticate with the local per-session token, subscribe to `ClipSaved` / `GameSessionStarted` / `PlayheadTick` events, and register themselves in `%LOCALAPPDATA%\Wisp\extensions\<id>.json` so they appear automatically in *Settings → Extensions*, *Home*, and the *Clip Player*.
 
 Because `crates/wisp-ipc` is licensed under **Apache-2.0**, both open-source and proprietary companion apps can integrate cleanly over localhost TCP without linking against GPL-3.0 code.
+
+- **Pure Open-Source Standalone Default:** Core recording, 7-track per-app audio + sandboxed VST3 effects, lossless trimming, and Discord sharing work 100% locally with **no account required** and **zero network calls when signed out**.
+- **Optional Closed Beta Companion Install:** Users with Closed Beta access on [app.wispreplay.com/beta](https://app.wispreplay.com/beta) can optionally sign in from *Settings → Extensions* (RFC 8252 PKCE browser login, DPAPI-encrypted local token storage) to download, SHA-256-verify, and install the separate closed-source **Wisp Analytics** add-on alongside `wisp.exe`.
+
+---
+
+## Privacy & Release Verification
+
+- Read [PRIVACY.md](PRIVACY.md) for the exact network and local-storage guarantees of `wisp.exe`.
+- Every release ships with `SHA256SUMS.txt` and matching GPL-3.0 Corresponding Source (`Wisp-vX.Y.Z-source.zip`), built transparently via GitHub Actions on `windows-latest`.
+- **Maintainer Roles:** Project owner, reviewer, and release approver: `Wisp-Replay` organization owners (`https://github.com/orgs/Wisp-Replay/people?query=role%3Aowner`).
 
 ---
 

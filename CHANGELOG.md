@@ -12,13 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Open-source release of **Wisp Replay** (`Wisp-Replay/wisp-replay`) under `GPL-3.0-only`, with `crates/wisp-ipc` and `crates/wisp-install-common` licensed under `Apache-2.0`.
 - `crates/wisp-ipc` (`protocol_version = 1`): authenticated local loopback companion IPC protocol, atomic `<clip>.wisp.json` sidecar metadata (including QPC capture timing metadata), and `%LOCALAPPDATA%\Wisp\extensions\*.json` discovery.
 - `crates/replay-triggers`: zero-injection auto-clip triggers (CS2 Game State Integration local HTTP receiver and passive captured-frame highlight detection).
-- Modular `crates/replay-ui/src/views/` layout and *Settings → Extensions* panel for discovering and launching registered companion tools.
+- Modular `crates/replay-ui/src/views/` layout and *Settings → Extensions* panel for discovering and launching registered companion tools, plus generic capability-driven companion launch buttons in *Home* and the *Clip Player* when compatible extensions are installed.
+- Strictly opt-in Wisp Account sign-in (RFC 8252 PKCE browser flow with user-scoped Windows DPAPI token storage) and SHA-256-verified standalone Closed Beta add-on installer inside *Settings → Extensions* (zero network traffic while signed out).
+- [PRIVACY.md](PRIVACY.md) documenting offline zero-telemetry defaults, GitHub Releases update checks, and opt-in account/extension behavior.
 - Native Windows installer and journaled in-place updater (`wisp-setup`, `wisp-maintenance`, `wisp-install-common`) with SHA-256 verification, atomic swap, and fail-closed rollback.
 - GitHub Releases auto-updater supporting `Stable` and `Public Preview` tracks.
 - Windows 10/11 hardware-accelerated Instant Replay (WGC/DXGI + NVENC/AMF/QSV + HDR-to-SDR), 7-track per-app WASAPI audio mixer with sandboxed VST3 effects, native DXVA clip player, lossless MP4 trimmer, and 1-click Discord `<10 MB` export.
 
 ### Changed
 
+- Standardized Windows PE `ProductName` (`Wisp Replay`) and `WISP_SETUP_VERSION`-aware `ProductVersion` across `wisp.exe`, `wisp-maintenance.exe`, and `wisp-setup.exe`.
 - Documented planned future Linux support for the open-source core clipper and recorder in `README.md` and `CONTRIBUTING.md`.
 
 ### Fixed

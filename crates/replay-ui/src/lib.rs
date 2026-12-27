@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub use d3d11_host::UiHostError;
 use d3d11_host::{D3d11EguiApp, WindowConfig, run_d3d11_window};
@@ -36,18 +36,19 @@ use egui::{
     RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand, pos2, vec2,
 };
 use replay_core::{
-    AppConfig, AudioDeviceInfo, AudioProfilePreset, AudioTrackMode, BufferStorageMode,
-    CaptureSourceKind, CaptureSourcePreview, CaptureTarget, ClipBookmark, ClipEventMeta,
-    ClipPlayerSession, ClipRemixProbe, ClipRemixRequest, ClipRemixSummary, Cs2GsiStatus,
-    CustomFolder, DEFAULT_TOAST_DURATION_MS, DISCORD_SHARE_PRESETS_MB, EngineCommand, EngineHandle,
-    EngineState, EngineStatus, LibraryMetadata, MAX_LOOKBACK_SECS, MAX_SHORT_CLIP_SECS,
-    MAX_TARGET_FPS, MAX_VST3_SLOTS, MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT, MIN_LONG_CLIP_SECS,
-    MIN_LOOKBACK_SECS, MIN_SHORT_CLIP_SECS, MicDspPreset, MicInputMode, MixerChannelId,
-    NoiseSuppressionMode, NotificationPosition, OutputResolution, PreviewImage, QualityPreset,
-    ReleaseSummaryEntry, RemixTrackGain, RemoteControlStatus, RunningAudioApp, SmartBitrateQuality,
-    SourceConfidence, SubmixBus, ToastAction, ToastMessage, ToastTone, UiThemePreset, UiWakeFn,
-    UpdateTrack, UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig,
-    Vst3SlotState, audio_manifest_sidecar_path, compute_clips_folder_usage, default_flat_eq_bands,
+    AccountAddonSnapshot, AccountAddonState, AppConfig, AudioDeviceInfo, AudioProfilePreset,
+    AudioTrackMode, BufferStorageMode, CaptureSourceKind, CaptureSourcePreview, CaptureTarget,
+    ClipBookmark, ClipEventMeta, ClipPlayerSession, ClipRemixProbe, ClipRemixRequest,
+    ClipRemixSummary, Cs2GsiStatus, CustomFolder, DEFAULT_TOAST_DURATION_MS,
+    DISCORD_SHARE_PRESETS_MB, EngineCommand, EngineHandle, EngineState, EngineStatus,
+    LibraryMetadata, MAX_LOOKBACK_SECS, MAX_SHORT_CLIP_SECS, MAX_TARGET_FPS, MAX_VST3_SLOTS,
+    MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT, MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS,
+    MIN_SHORT_CLIP_SECS, MicDspPreset, MicInputMode, MixerChannelId, NoiseSuppressionMode,
+    NotificationPosition, OutputResolution, PreviewImage, QualityPreset, ReleaseSummaryEntry,
+    RemixTrackGain, RemoteControlStatus, RunningAudioApp, SmartBitrateQuality, SourceConfidence,
+    SubmixBus, ToastAction, ToastMessage, ToastTone, UiThemePreset, UiWakeFn, UpdateTrack,
+    UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
+    audio_manifest_sidecar_path, compute_clips_folder_usage, default_flat_eq_bands,
     discord_hard_cap_bytes, format_mm_ss, parse_hotkey_spec, parse_ptt_key_vk,
     preview_storage_retention, run_storage_retention, unique_derived_clip_path,
 };
@@ -149,6 +150,12 @@ pub type ScanVst3PluginsFn =
     Arc<dyn Fn(&[PathBuf]) -> Result<Vec<Vst3PluginInfo>, String> + Send + Sync>;
 /// Callback generating a cryptographically random hex token for the localhost Control API.
 pub type GenerateControlTokenFn = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+/// Callback returning the opt-in Wisp Account & Closed Beta companion add-on snapshot.
+pub type AccountSnapshotFn = Arc<dyn Fn() -> AccountAddonSnapshot + Send + Sync>;
+/// Callback starting opt-in RFC 8252 browser sign-in (`app.wispreplay.com/auth/desktop`).
+pub type AccountActionFn = Arc<dyn Fn() + Send + Sync>;
+/// Callback triggering verified download + silent install of the Closed Beta analytics add-on.
+pub type InstallBetaAddonFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// Exact title of the standalone Settings & Clips desktop app window (used for single-window focus).
 pub const APP_WINDOW_TITLE: &str = "Wisp";
@@ -187,6 +194,12 @@ pub struct UiCallbacks {
     pub on_cancel_update_download: CancelUpdateDownloadFn,
     pub on_scan_vst3_plugins: ScanVst3PluginsFn,
     pub on_generate_control_token: GenerateControlTokenFn,
+    pub on_account_snapshot: AccountSnapshotFn,
+    pub on_account_sign_in: AccountActionFn,
+    pub on_account_cancel_sign_in: AccountActionFn,
+    pub on_account_refresh: AccountActionFn,
+    pub on_account_sign_out: AccountActionFn,
+    pub on_install_beta_addon: InstallBetaAddonFn,
     pub log_file_path: PathBuf,
     /// Shared hint controlling the IPC bridge polling period (ms) so idle/minimized UI stays near 0% CPU.
     pub ipc_poll_interval_ms: Option<Arc<AtomicU32>>,
@@ -796,6 +809,9 @@ struct ControlApp {
     right_rail_pinned_in_focus: bool,
     /// User override to collapse the 268 px Right Telemetry Rail in standard views (`Home`, `Clips`, `Settings`).
     right_rail_hidden_in_normal: bool,
+    /// Cached `wisp-ipc` v1 companion manifests scanned periodically from `%LOCALAPPDATA%\Wisp\extensions`.
+    cached_extensions: Vec<wisp_ipc::DiscoveredExtension>,
+    extensions_last_scan: Instant,
 }
 
 /// Poll an active background worker slot (`discord_share_job`, `cope_export_job`, or
@@ -950,7 +966,25 @@ impl ControlApp {
             advanced_audio_expanded,
             right_rail_pinned_in_focus: false,
             right_rail_hidden_in_normal: false,
+            cached_extensions: scan_installed_extensions(),
+            extensions_last_scan: Instant::now(),
         }
+    }
+
+    pub(crate) fn refresh_extensions_if_stale(&mut self, force: bool) {
+        if force || self.extensions_last_scan.elapsed() >= Duration::from_secs(2) {
+            self.cached_extensions = scan_installed_extensions();
+            self.extensions_last_scan = Instant::now();
+        }
+    }
+
+    pub(crate) fn find_compatible_extension_with_capability(
+        &self,
+        capability: &str,
+    ) -> Option<&wisp_ipc::DiscoveredExtension> {
+        self.cached_extensions
+            .iter()
+            .find(|e| e.protocol_compatible && e.manifest.has_capability(capability))
     }
 
     fn trigger_source_refresh(&mut self) {
@@ -1714,13 +1748,17 @@ impl D3d11EguiApp for ControlApp {
         });
         let status = self.handle.status();
         let updater_busy = self.handle.updater().is_busy();
+        let account_busy = (self.callbacks.on_account_snapshot)().is_busy();
+        self.refresh_extensions_if_stale(false);
         let is_running = matches!(status.state, EngineState::Running | EngineState::Starting);
         let is_recording = status.is_recording;
 
         let live_meters_visible =
             self.main_tab == MainTab::Settings && self.settings_tab == SettingsTab::Audio;
-        let async_loading =
-            self.sources_loading || !self.clip_thumb_pending.is_empty() || updater_busy;
+        let async_loading = self.sources_loading
+            || !self.clip_thumb_pending.is_empty()
+            || updater_busy
+            || account_busy;
         let home_visible = self.main_tab == MainTab::Home;
 
         let ipc_ms: u32 = if is_minimized {
@@ -4274,6 +4312,13 @@ fn scan_media_dir<T>(
     items.sort_by_key(|a| std::cmp::Reverse(modified_of(a)));
     items.truncate(50);
     items
+}
+
+fn scan_installed_extensions() -> Vec<wisp_ipc::DiscoveredExtension> {
+    let ext_dir = dirs::data_local_dir()
+        .map(|d| d.join("Wisp").join("extensions"))
+        .unwrap_or_else(|| PathBuf::from("extensions"));
+    wisp_ipc::discover_extensions(&ext_dir, wisp_ipc::PROTOCOL_VERSION)
 }
 
 fn scan_clips_dir(dir: &Path) -> Vec<ClipEntry> {

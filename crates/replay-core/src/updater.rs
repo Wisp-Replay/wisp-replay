@@ -14,6 +14,12 @@ use crate::config::{UpdateTrack, default_update_track};
 /// Public Wisp website root URL used for changelog links.
 pub const DEFAULT_WISP_WEB_URL: &str = "https://wispreplay.com";
 
+/// Default Wisp account & closed-beta portal base URL (strictly opt-in; zero calls unless user signs in).
+pub const DEFAULT_WISP_APP_URL: &str = "https://app.wispreplay.com";
+
+/// Default Wisp API base URL for opt-in desktop sign-in & closed-beta companion installs.
+pub const DEFAULT_WISP_API_URL: &str = "https://api.wispreplay.com/v1";
+
 /// Public open-source GitHub Releases page for Wisp Replay.
 pub const DEFAULT_WISP_RELEASES_URL: &str = "https://github.com/Wisp-Replay/wisp-replay/releases";
 
@@ -292,5 +298,87 @@ impl UpdaterStatusSnapshot {
             .map(|r| r.changelog_url.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(fallback)
+    }
+}
+
+/// Lifecycle phase of the strictly opt-in Wisp Account & Closed Beta extension installer.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "phase", rename_all = "kebab-case")]
+pub enum AccountAddonState {
+    #[default]
+    SignedOut,
+    SigningIn,
+    Checking,
+    SignedIn,
+    Downloading {
+        bytes_downloaded: u64,
+        total_bytes: Option<u64>,
+    },
+    Verifying,
+    Installing,
+    Installed {
+        version: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Read-only snapshot of opt-in Wisp Account sign-in and Closed Beta companion add-on status.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AccountAddonSnapshot {
+    pub state: AccountAddonState,
+    pub signed_in: bool,
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+    pub beta_approved: bool,
+    pub application_status: Option<String>,
+    pub wave: Option<String>,
+    pub addon_version: Option<String>,
+    pub addon_available: bool,
+    pub status_message: Option<String>,
+    pub beta_portal_url: String,
+}
+
+impl Default for AccountAddonSnapshot {
+    fn default() -> Self {
+        Self {
+            state: AccountAddonState::SignedOut,
+            signed_in: false,
+            email: None,
+            display_name: None,
+            beta_approved: false,
+            application_status: None,
+            wave: None,
+            addon_version: None,
+            addon_available: false,
+            status_message: None,
+            beta_portal_url: format!("{DEFAULT_WISP_APP_URL}/beta"),
+        }
+    }
+}
+
+impl AccountAddonSnapshot {
+    #[must_use]
+    pub const fn is_busy(&self) -> bool {
+        matches!(
+            self.state,
+            AccountAddonState::SigningIn
+                | AccountAddonState::Checking
+                | AccountAddonState::Downloading { .. }
+                | AccountAddonState::Verifying
+                | AccountAddonState::Installing
+        )
+    }
+
+    #[must_use]
+    pub fn download_progress_pct(&self) -> Option<u8> {
+        match self.state {
+            AccountAddonState::Downloading {
+                bytes_downloaded,
+                total_bytes: Some(total),
+            } if total > 0 => Some(((bytes_downloaded.saturating_mul(100)) / total).min(100) as u8),
+            _ => None,
+        }
     }
 }

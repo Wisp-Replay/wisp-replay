@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Added an explicit `skip_cooldown` `workflow_dispatch` input to `.github/workflows/release.yml` to wire the existing `SKIP_COOLDOWN` preflight override for manual preview releases.
 - Standardized Windows PE `ProductName` (`Wisp Replay`) and `WISP_SETUP_VERSION`-aware `ProductVersion` across `wisp.exe`, `wisp-maintenance.exe`, and `wisp-setup.exe`.
 - Documented planned future Linux support for the open-source core clipper and recorder in `README.md` and `CONTRIBUTING.md`.
 

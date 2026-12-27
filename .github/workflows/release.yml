@@ -13,6 +13,10 @@ on:
         description: "Publish as Public Preview prerelease"
         type: boolean
         default: true
+      skip_cooldown:
+        description: "Bypass the 6-hour Public Preview cooldown for manual hotfix prereleases"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -39,6 +43,7 @@ jobs:
         id: meta
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SKIP_COOLDOWN: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_cooldown && 'true' || 'false' }}
         run: |
           TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           VERSION="${TAG#v}"

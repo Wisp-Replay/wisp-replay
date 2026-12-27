@@ -144,6 +144,12 @@ struct AuthMeResponseV1 {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+struct LicenseTokenResponseV1 {
+    #[serde(default)]
+    license_token: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 struct BetaStatusResponseV1 {
     #[serde(default)]
     approved: bool,
@@ -322,7 +328,7 @@ impl AccountAddonManager {
         let Ok(addr) = listener.local_addr() else {
             return;
         };
-        let redirect_uri = format!("http://127.0.0.1:{}/callback", addr.port());
+        let redirect_uri = format!("http://127.0.0.1:{}/auth/callback", addr.port());
         let auth_url = format!(
             "{}/auth/desktop?code_challenge={}&code_challenge_method=S256&state={}&device_id={}&device_name={}&redirect_uri={}",
             self.endpoints.app_url,
@@ -410,29 +416,62 @@ impl AccountAddonManager {
         let _ = thread::Builder::new()
             .name("wisp-auth-signout".into())
             .spawn(move || {
-                if let Ok(Some(tokens)) = load_stored_tokens(&mgr.paths.auth_dpapi_path) {
-                    let url = format!("{}/auth/revoke", mgr.endpoints.api_url);
-                    let body = serde_json::json!({
-                        "refresh_token": tokens.refresh_token,
-                        "device_id": mgr.device_id,
-                    });
-                    let _ = http_json_request(
-                        "POST",
-                        &url,
-                        Some(&tokens.access_token),
-                        Some(body.to_string().as_bytes()),
-                        mgr.endpoints.allow_loopback_http,
-                    );
-                }
-                let _ = fs::remove_file(&mgr.paths.auth_dpapi_path);
-                let _ = fs::remove_file(&mgr.paths.license_token_path);
-                mgr.update_snapshot(|s| {
-                    *s = AccountAddonSnapshot {
-                        beta_portal_url: mgr.endpoints.beta_portal_url(),
-                        ..AccountAddonSnapshot::default()
-                    };
-                });
+                mgr.sign_out_blocking();
             });
+    }
+
+    fn sign_out_blocking(&self) {
+        if let Ok(Some(tokens)) = load_stored_tokens(&self.paths.auth_dpapi_path) {
+            let url = format!("{}/auth/revoke", self.endpoints.api_url);
+            let body = serde_json::json!({
+                "refresh_token": tokens.refresh_token,
+                "device_id": self.device_id,
+            });
+            let _ = http_json_request(
+                "POST",
+                &url,
+                Some(&tokens.access_token),
+                Some(body.to_string().as_bytes()),
+                self.endpoints.allow_loopback_http,
+            );
+        }
+        self.clear_local_session_files();
+        self.update_snapshot(|s| {
+            *s = AccountAddonSnapshot {
+                beta_portal_url: self.endpoints.beta_portal_url(),
+                ..AccountAddonSnapshot::default()
+            };
+        });
+    }
+
+    fn clear_local_session_files(&self) {
+        let _ = fs::remove_file(&self.paths.auth_dpapi_path);
+        let _ = fs::remove_file(&self.paths.license_token_path);
+    }
+
+    fn sync_license_token_file(&self, license_token: &str) {
+        let trimmed = license_token.trim();
+        if trimmed.is_empty() {
+            let _ = fs::remove_file(&self.paths.license_token_path);
+        } else {
+            let _ = atomic_write_bytes(&self.paths.license_token_path, trimmed.as_bytes());
+        }
+    }
+
+    fn transition_signed_out(&self, message: String) {
+        self.clear_local_session_files();
+        self.update_snapshot(|s| {
+            s.signed_in = false;
+            s.email = None;
+            s.display_name = None;
+            s.beta_approved = false;
+            s.application_status = None;
+            s.addon_available = false;
+            s.wave = None;
+            s.addon_version = None;
+            s.state = AccountAddonState::SignedOut;
+            s.status_message = Some(message);
+        });
     }
 
     fn exchange_code_and_refresh(&self, code: &str, code_verifier: &str, redirect_uri: &str) {
@@ -492,12 +531,7 @@ impl AccountAddonManager {
             self.set_error(format!("Could not save encrypted session: {err}"));
             return;
         }
-        if !resp.license_token.trim().is_empty() {
-            let _ = atomic_write_bytes(
-                &self.paths.license_token_path,
-                resp.license_token.as_bytes(),
-            );
-        }
+        self.sync_license_token_file(&resp.license_token);
 
         info!("signed into Wisp account via browser PKCE");
         self.refresh_status_blocking();
@@ -509,6 +543,7 @@ impl AccountAddonManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(tokens) = load_stored_tokens(&self.paths.auth_dpapi_path)? else {
+            let _ = fs::remove_file(&self.paths.license_token_path);
             return Err("Not signed in.".into());
         };
         let now = unix_now_secs();
@@ -516,7 +551,7 @@ impl AccountAddonManager {
             return Ok(tokens);
         }
         if tokens.refresh_expires_at_unix <= now {
-            let _ = fs::remove_file(&self.paths.auth_dpapi_path);
+            self.clear_local_session_files();
             return Err("Session expired. Please sign in again.".into());
         }
 
@@ -536,7 +571,7 @@ impl AccountAddonManager {
         )?;
         if !(200..=299).contains(&status) {
             if status == 401 {
-                let _ = fs::remove_file(&self.paths.auth_dpapi_path);
+                self.clear_local_session_files();
             }
             return Err(format_api_error(status, &body, "Session refresh failed"));
         }
@@ -554,12 +589,7 @@ impl AccountAddonManager {
             tier: refreshed.user.tier,
         };
         save_stored_tokens(&self.paths.auth_dpapi_path, &next)?;
-        if !refreshed.license_token.trim().is_empty() {
-            let _ = atomic_write_bytes(
-                &self.paths.license_token_path,
-                refreshed.license_token.as_bytes(),
-            );
-        }
+        self.sync_license_token_file(&refreshed.license_token);
         Ok(next)
     }
 
@@ -574,7 +604,10 @@ impl AccountAddonManager {
             Err(err) => {
                 self.update_snapshot(|s| {
                     s.signed_in = false;
+                    s.email = None;
+                    s.display_name = None;
                     s.beta_approved = false;
+                    s.application_status = None;
                     s.addon_available = false;
                     s.wave = None;
                     s.addon_version = None;
@@ -588,16 +621,58 @@ impl AccountAddonManager {
         let mut email = tokens.email.clone();
         let mut display_name = tokens.name.clone();
 
-        if let Ok((200..=299, body)) = http_json_request(
+        match http_json_request(
             "GET",
             &format!("{}/auth/me", self.endpoints.api_url),
             Some(&tokens.access_token),
             None,
             self.endpoints.allow_loopback_http,
-        ) && let Ok(me) = serde_json::from_slice::<AuthMeResponseV1>(&body)
-        {
-            email = me.user.email.or(email);
-            display_name = me.user.name.or(display_name);
+        ) {
+            Ok((200..=299, body)) => {
+                if let Ok(me) = serde_json::from_slice::<AuthMeResponseV1>(&body) {
+                    email = me.user.email.or(email);
+                    display_name = me.user.name.or(display_name);
+                }
+            }
+            Ok((401, body)) => {
+                self.transition_signed_out(format_api_error(
+                    401,
+                    &body,
+                    "Session expired. Please sign in again.",
+                ));
+                return;
+            }
+            _ => {}
+        }
+
+        // Refresh the signed offline license JWS so shared companions stay in sync with
+        // entitlement downgrades/revocations, clearing stale tokens when absent.
+        match http_json_request(
+            "GET",
+            &format!("{}/license/token", self.endpoints.api_url),
+            Some(&tokens.access_token),
+            None,
+            self.endpoints.allow_loopback_http,
+        ) {
+            Ok((200..=299, body)) => {
+                if let Ok(lic) = serde_json::from_slice::<LicenseTokenResponseV1>(&body) {
+                    self.sync_license_token_file(&lic.license_token);
+                } else {
+                    self.sync_license_token_file("");
+                }
+            }
+            Ok((401, body)) => {
+                self.transition_signed_out(format_api_error(
+                    401,
+                    &body,
+                    "Session expired. Please sign in again.",
+                ));
+                return;
+            }
+            Ok((403, _)) => {
+                self.sync_license_token_file("");
+            }
+            _ => {}
         }
 
         let beta_status = match http_json_request(
@@ -608,6 +683,14 @@ impl AccountAddonManager {
             self.endpoints.allow_loopback_http,
         ) {
             Ok((200..=299, body)) => serde_json::from_slice::<BetaStatusResponseV1>(&body).ok(),
+            Ok((401, body)) => {
+                self.transition_signed_out(format_api_error(
+                    401,
+                    &body,
+                    "Session expired. Please sign in again.",
+                ));
+                return;
+            }
             Ok((status, body)) => {
                 self.set_error(format_api_error(
                     status,
@@ -659,6 +742,14 @@ impl AccountAddonManager {
                         };
                     }
                 }
+                Ok((401, body)) => {
+                    self.transition_signed_out(format_api_error(
+                        401,
+                        &body,
+                        "Session expired. Please sign in again.",
+                    ));
+                    return;
+                }
                 Ok((403, _)) => {
                     note = Some(
                         "Approved for Closed Beta — waiting for an experimental wave assignment."
@@ -709,6 +800,9 @@ impl AccountAddonManager {
             self.endpoints.allow_loopback_http,
         )?;
         if !(200..=299).contains(&status) {
+            if status == 401 {
+                self.clear_local_session_files();
+            }
             return Err(format_api_error(
                 status,
                 &body,
@@ -914,7 +1008,7 @@ fn wait_for_pkce_callback(
                     send_html_response(&mut stream, 400, "Invalid sign-in callback.");
                     continue;
                 };
-                if path != "/callback" {
+                if path != "/auth/callback" {
                     send_html_response(&mut stream, 404, "Not found.");
                     continue;
                 }
@@ -1648,5 +1742,286 @@ mod tests {
             "http://127.0.0.1:8080/setup.exe",
             true
         ));
+    }
+
+    fn make_test_manager(base: &Path, api_url: String) -> AccountAddonManager {
+        let paths = AuthStoragePaths {
+            dir: base.to_path_buf(),
+            auth_dpapi_path: base.join("auth.dpapi"),
+            device_id_path: base.join("device.id"),
+            license_token_path: base.join("license.token"),
+        };
+        let endpoints = AuthEndpoints {
+            app_url: "https://app.wispreplay.com".into(),
+            api_url,
+            allow_loopback_http: true,
+        };
+        AccountAddonManager {
+            paths,
+            endpoints,
+            device_id: "test-device-id-123456".into(),
+            device_name: "TestPC".into(),
+            snapshot: Mutex::new(AccountAddonSnapshot::default()),
+            refresh_lock: Mutex::new(()),
+            sign_in_cancel: Mutex::new(None),
+        }
+    }
+
+    fn temp_auth_dir(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "wisp_account_addon_test_{label}_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn spawn_mock_api(routes: Vec<(String, u16, String)>) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for (expected_path, status, body) in routes {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0_u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("");
+                assert_eq!(
+                    target, expected_path,
+                    "unexpected request path: {first_line}"
+                );
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{}/v1", addr.port()), handle)
+    }
+
+    #[test]
+    fn pkce_callback_accepts_auth_callback_and_rejects_legacy_callback_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+
+        let server = thread::spawn(move || {
+            wait_for_pkce_callback(listener, "expected_state_123", &cancel_bg)
+        });
+
+        // Legacy `/callback` MUST be rejected with 404.
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        s1.write_all(
+            b"GET /callback?code=bad&state=expected_state_123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .unwrap();
+        let mut r1 = String::new();
+        let _ = s1.read_to_string(&mut r1);
+        assert!(
+            r1.starts_with("HTTP/1.1 404"),
+            "expected 404 for /callback, got: {r1}"
+        );
+
+        // Canonical `/auth/callback` MUST succeed and return authorization code.
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.write_all(b"GET /auth/callback?code=good_code_999&state=expected_state_123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut r2 = String::new();
+        let _ = s2.read_to_string(&mut r2);
+        assert!(
+            r2.starts_with("HTTP/1.1 200"),
+            "expected 200 for /auth/callback, got: {r2}"
+        );
+
+        assert_eq!(server.join().unwrap().unwrap(), "good_code_999");
+    }
+
+    #[test]
+    fn expired_refresh_token_clears_auth_and_license_token() {
+        let dir = temp_auth_dir("expired_refresh");
+        let mgr = make_test_manager(&dir, "http://127.0.0.1:9/v1".into());
+        let now = unix_now_secs();
+        let expired = StoredAuthTokens {
+            access_token: "at_old".into(),
+            access_expires_at_unix: now.saturating_sub(120),
+            refresh_token: "rt_old".into(),
+            refresh_expires_at_unix: now.saturating_sub(10),
+            user_id: "usr_1".into(),
+            email: Some("tester@wispreplay.com".into()),
+            name: None,
+            tier: "pro".into(),
+        };
+        save_stored_tokens(&mgr.paths.auth_dpapi_path, &expired).unwrap();
+        fs::write(&mgr.paths.license_token_path, b"stale.jws.token").unwrap();
+
+        let err = mgr.ensure_valid_access_token().unwrap_err();
+        assert!(err.contains("expired"), "unexpected err: {err}");
+        assert!(!mgr.paths.auth_dpapi_path.exists());
+        assert!(
+            !mgr.paths.license_token_path.exists(),
+            "stale license.token MUST be removed when refresh token expires"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_401_clears_auth_and_license_token() {
+        let dir = temp_auth_dir("refresh_401");
+        let (api_url, srv) = spawn_mock_api(vec![(
+            "/v1/auth/token".into(),
+            401,
+            r#"{"error":{"code":"UNAUTHORIZED","message":"Refresh revoked"}}"#.into(),
+        )]);
+        let mgr = make_test_manager(&dir, api_url);
+        let now = unix_now_secs();
+        let tokens = StoredAuthTokens {
+            access_token: "at_old".into(),
+            access_expires_at_unix: now.saturating_sub(10),
+            refresh_token: "rt_revoked".into(),
+            refresh_expires_at_unix: now.saturating_add(3600),
+            user_id: "usr_1".into(),
+            email: Some("tester@wispreplay.com".into()),
+            name: None,
+            tier: "pro".into(),
+        };
+        save_stored_tokens(&mgr.paths.auth_dpapi_path, &tokens).unwrap();
+        fs::write(&mgr.paths.license_token_path, b"stale.jws.token").unwrap();
+
+        assert!(mgr.ensure_valid_access_token().is_err());
+        srv.join().unwrap();
+        assert!(!mgr.paths.auth_dpapi_path.exists());
+        assert!(
+            !mgr.paths.license_token_path.exists(),
+            "stale license.token MUST be removed after 401 refresh failure"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_license_token_on_refresh_and_status_clears_stale_license_file() {
+        let dir = temp_auth_dir("missing_license");
+        let (api_url, srv) = spawn_mock_api(vec![
+            (
+                "/v1/auth/token".into(),
+                200,
+                r#"{"access_token":"at_new","expires_in":900,"refresh_token":"rt_new","refresh_expires_in":86400,"user":{"id":"usr_1","email":"tester@wispreplay.com","name":"Tester","tier":"free"}}"#.into(),
+            ),
+            (
+                "/v1/auth/me".into(),
+                200,
+                r#"{"user":{"id":"usr_1","email":"tester@wispreplay.com","name":"Tester","tier":"free"}}"#.into(),
+            ),
+            (
+                "/v1/license/token".into(),
+                200,
+                r#"{"license_token":"fresh.jws.token"}"#.into(),
+            ),
+            (
+                "/v1/beta/status".into(),
+                200,
+                r#"{"approved":false,"application_status":"none"}"#.into(),
+            ),
+            (
+                "/v1/auth/me".into(),
+                200,
+                r#"{"user":{"id":"usr_1","email":"tester@wispreplay.com","name":"Tester","tier":"free"}}"#.into(),
+            ),
+            (
+                "/v1/license/token".into(),
+                200,
+                r#"{}"#.into(),
+            ),
+            (
+                "/v1/beta/status".into(),
+                200,
+                r#"{"approved":false,"application_status":"none"}"#.into(),
+            ),
+        ]);
+        let mgr = make_test_manager(&dir, api_url);
+        let now = unix_now_secs();
+        let tokens = StoredAuthTokens {
+            access_token: "at_old".into(),
+            access_expires_at_unix: now.saturating_sub(10),
+            refresh_token: "rt_old".into(),
+            refresh_expires_at_unix: now.saturating_add(3600),
+            user_id: "usr_1".into(),
+            email: Some("tester@wispreplay.com".into()),
+            name: None,
+            tier: "pro".into(),
+        };
+        save_stored_tokens(&mgr.paths.auth_dpapi_path, &tokens).unwrap();
+        fs::write(&mgr.paths.license_token_path, b"stale.jws.token").unwrap();
+
+        // 1. Refresh without license_token MUST clear stale license.token immediately.
+        let refreshed = mgr.ensure_valid_access_token().unwrap();
+        assert_eq!(refreshed.access_token, "at_new");
+        assert!(
+            !mgr.paths.license_token_path.exists(),
+            "stale license.token MUST be deleted when refresh response omits license_token"
+        );
+
+        // 2. Status refresh MUST populate license.token from GET /v1/license/token.
+        mgr.refresh_status_blocking();
+        assert_eq!(
+            fs::read_to_string(&mgr.paths.license_token_path).unwrap(),
+            "fresh.jws.token"
+        );
+
+        // 3. Subsequent status refresh with missing license_token MUST delete license.token.
+        mgr.refresh_status_blocking();
+        assert!(
+            !mgr.paths.license_token_path.exists(),
+            "stale license.token MUST be deleted when /v1/license/token lacks a token"
+        );
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_out_clears_auth_and_license_token() {
+        let dir = temp_auth_dir("sign_out");
+        let (api_url, srv) = spawn_mock_api(vec![(
+            "/v1/auth/revoke".into(),
+            200,
+            r#"{"revoked":true}"#.into(),
+        )]);
+        let mgr = make_test_manager(&dir, api_url);
+        let now = unix_now_secs();
+        let tokens = StoredAuthTokens {
+            access_token: "at_live".into(),
+            access_expires_at_unix: now.saturating_add(900),
+            refresh_token: "rt_live".into(),
+            refresh_expires_at_unix: now.saturating_add(3600),
+            user_id: "usr_1".into(),
+            email: Some("tester@wispreplay.com".into()),
+            name: Some("Tester".into()),
+            tier: "pro".into(),
+        };
+        save_stored_tokens(&mgr.paths.auth_dpapi_path, &tokens).unwrap();
+        fs::write(&mgr.paths.license_token_path, b"live.jws.token").unwrap();
+
+        mgr.sign_out_blocking();
+        srv.join().unwrap();
+        assert!(!mgr.paths.auth_dpapi_path.exists());
+        assert!(!mgr.paths.license_token_path.exists());
+        assert!(!mgr.snapshot().signed_in);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

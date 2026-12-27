@@ -329,6 +329,8 @@ pub enum AccountAddonState {
 pub struct AccountAddonSnapshot {
     pub state: AccountAddonState,
     pub signed_in: bool,
+    #[serde(default)]
+    pub access_checked: bool,
     pub email: Option<String>,
     pub display_name: Option<String>,
     pub beta_approved: bool,
@@ -345,6 +347,7 @@ impl Default for AccountAddonSnapshot {
         Self {
             state: AccountAddonState::SignedOut,
             signed_in: false,
+            access_checked: false,
             email: None,
             display_name: None,
             beta_approved: false,

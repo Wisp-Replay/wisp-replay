@@ -1,0 +1,122 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wisp-ipc",
+    "crates/wisp-install-common",
+    "crates/wisp-maintenance",
+    "crates/wisp-setup",
+    "crates/replay-core",
+    "crates/replay-capture",
+    "crates/replay-audio",
+    "crates/replay-encode",
+    "crates/replay-mux",
+    "crates/replay-export",
+    "crates/replay-triggers",
+    "crates/replay-ui",
+    "crates/replay-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+rust-version = "1.92"
+description = "Zero-bloat Windows 10/11 Instant Replay recorder and multi-track per-app audio mixer in Rust"
+repository = "https://github.com/Wisp-Replay/wisp-replay"
+readme = "README.md"
+
+[profile.dev]
+# Keep file:line panic backtraces on workspace crates without emitting multi-GB full PDBs.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Strip debuginfo from third-party dependencies to cut dev/test compile & link RAM/CPU/disk usage.
+debug = 0
+
+# Optimize CPU-bound compression and DSP dependencies in dev/test builds so `cargo test` stays fast.
+[profile.dev.package.flate2]
+opt-level = 2
+debug = 0
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+debug = 0
+[profile.dev.package.png]
+opt-level = 2
+debug = 0
+[profile.dev.package.rusty_aac]
+opt-level = 2
+debug = 0
+[profile.dev.package.nnnoiseless]
+opt-level = 2
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+
+[profile.release.package.replay-ui]
+opt-level = "s"
+[profile.release.package.wisp-setup]
+opt-level = "s"
+[profile.release.package.wisp-maintenance]
+opt-level = "s"
+[profile.release.package.wisp-install-common]
+opt-level = "s"
+[profile.release.package.egui]
+opt-level = "s"
+[profile.release.package.epaint]
+opt-level = "s"
+[profile.release.package.egui-winit]
+opt-level = "s"
+[profile.release.package.clap]
+opt-level = "s"
+[profile.release.package.clap_builder]
+opt-level = "s"
+[profile.release.package.replay-capture]
+opt-level = 3
+[profile.release.package.replay-audio]
+opt-level = 3
+[profile.release.package.replay-encode]
+opt-level = 3
+[profile.release.package.nnnoiseless]
+opt-level = 3
+[profile.release.package.rusty_aac]
+opt-level = 3
+
+[workspace.dependencies]
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive"] }
+dirs = "7.0"
+ed25519-dalek = "3.0"
+egui = { version = "0.32", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.32", default-features = false, features = ["clipboard"] }
+flate2 = "1.1"
+nnnoiseless = "0.5"
+png = "0.18"
+raw-window-handle = "0.6"
+rfd = "0.18"
+rusty_aac = "2.3"
+rusty_nvenc = "0.7"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+thiserror = "2.0"
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+windows = "0.101"
+windows-core = "0.101"
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+wisp-ipc = { path = "crates/wisp-ipc" }
+wisp-install-common = { path = "crates/wisp-install-common" }
+replay-core = { path = "crates/replay-core" }
+replay-capture = { path = "crates/replay-capture" }
+replay-audio = { path = "crates/replay-audio" }
+replay-encode = { path = "crates/replay-encode" }
+replay-mux = { path = "crates/replay-mux" }
+replay-export = { path = "crates/replay-export" }
+replay-triggers = { path = "crates/replay-triggers" }
+replay-ui = { path = "crates/replay-ui" }

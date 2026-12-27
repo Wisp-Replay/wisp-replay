@@ -1,0 +1,53 @@
+name: Bug Report
+description: Report a crash, capture/encode issue, audio routing bug, or updater failure on Windows.
+labels: ["bug", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please export a diagnostics bundle (**Settings -> App -> Export Diagnostics (.zip)**) and attach it below. Issues without basic environment info may be labeled `needs more info` and closed automatically after 7 days.
+  - type: input
+    id: wisp_version
+    attributes:
+      label: Wisp Replay Version & Install Type
+      placeholder: "e.g., v0.1.0 (Installed / Portable)"
+    validations:
+      required: true
+  - type: input
+    id: windows_build
+    attributes:
+      label: Windows Version & Build (`winver`)
+      placeholder: "e.g., Windows 11 24H2 (Build 26100.2894)"
+    validations:
+      required: true
+  - type: input
+    id: gpu_driver
+    attributes:
+      label: GPU Model & Driver Version
+      placeholder: "e.g., RTX 4070 Super — Game Ready 572.42"
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Launch game (fullscreen / borderless)
+        2. Press instant replay hotkey
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (.zip) / Compact Summary
+      description: Drag and drop your exported Diagnostics `.zip` here or paste the compact summary.
+    validations:
+      required: false

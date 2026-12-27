@@ -1,0 +1,85 @@
+# Wisp Replay
+
+**Zero-bloat, anti-cheat-safe Windows 10/11 Instant Replay recorder, multi-track per-app audio mixer, and clip trimmer — written in native Rust.**
+
+Wisp Replay runs quietly in the Windows system tray, records GPU-accelerated instant replays directly into a RAM-backed GOP ring buffer, isolates up to 7 per-application audio tracks with optional sandboxed VST3 effects, and exports lossless trimmed clips or instant Discord-ready shares without injecting into your games.
+
+---
+
+## Highlights
+
+- **Zero-injection, anti-cheat safe:** Uses official Windows Graphics Capture (WGC), DXGI, Media Foundation hardware encoders (NVENC / AMF / QuickSync), and WASAPI loopback. Never injects DLLs, hooks DirectX/Vulkan, installs kernel drivers, or reads game memory.
+- **ShadowPlay-style Instant Replay + Continuous Recording:** RAM-backed (with optional disk spill) H.264/HEVC GOP ring buffer with hardware encoding, HDR-to-SDR tone mapping, instant hotkey save, short-clip save, bookmarks, and screenshots.
+- **Per-App 7-Track Audio Mixer & Sandboxed VST3 Rack:** Route Game, Voice/Discord, Music, Browser, System, and Microphone audio onto independent tracks, apply real-time DSP / sandboxed VST3 effects, and remix clip track levels after saving.
+- **Fast Native Clips Library & Lossless Trimmer:** Hardware-accelerated DXVA clip player, keyframe-accurate lossless MP4 trimmer, and 1-click GPU-accelerated Discord `<10 MB` compression.
+- **Lightweight Auto-Clip Triggers:** Optional Valve CS2 Game State Integration (local HTTP) and passive captured-frame killfeed highlight triggers.
+- **Open Companion Extension Protocol (`wisp-ipc`):** Clean, versioned local loopback protocol (`Apache-2.0`) allowing external tools, overlays, or post-match companions to subscribe to saved clips, game sessions, and playhead events without modifying `wisp.exe`.
+- **Native Rust Installer & In-Place Updater:** Atomic, journaled updates (`wisp-setup` / `wisp-maintenance`) with SHA-256 verification and automatic rollback on failure.
+
+---
+
+## Architecture Overview
+
+Wisp is structured as a modular Cargo workspace of 13 focused crates. See [docs/architecture.md](docs/architecture.md) for full details.
+
+| Crate | License | Role |
+|---|---|---|
+| `crates/replay-app` (`wisp.exe`) | GPL-3.0-only | Resident tray daemon, on-demand UI process (`--app-window`), IPC server, diagnostics, updater |
+| `crates/replay-ui` | GPL-3.0-only | Native `egui` / Direct3D 11 interface (Home, Clips, Clip Player, Audio Mixer, Capture & App Settings) |
+| `crates/replay-core` | GPL-3.0-only | Shared configuration, ring buffer metadata, status snapshots, bookmarks, updater state |
+| `crates/replay-capture` | GPL-3.0-only | Windows Graphics Capture (WGC) / DXGI capture & HDR pipeline |
+| `crates/replay-encode` | GPL-3.0-only | Hardware Media Foundation (NVENC / AMF / QSV) video + AAC audio encoding |
+| `crates/replay-mux` | GPL-3.0-only | Fast MP4 muxing, multi-track audio manifest, lossless MP4 trimmer & duration probing |
+| `crates/replay-audio` | GPL-3.0-only | WASAPI process-loopback 7-track capture, DSP mixer, and isolated VST3 plugin host |
+| `crates/replay-export` | GPL-3.0-only | Hardware Discord `<10 MB` share encoder & clipboard file-drop export |
+| `crates/replay-triggers` | GPL-3.0-only | Zero-injection auto-clip triggers (CS2 GSI receiver + passive captured-frame highlight tap) |
+| `crates/wisp-ipc` | **Apache-2.0** | Versioned companion IPC protocol (`protocol_version = 1`), sidecar schema, extension discovery |
+| `crates/wisp-install-common` | **Apache-2.0** | Atomic update journal, rollback quarantine, uninstall inventory, release manifest verification |
+| `crates/wisp-maintenance` | GPL-3.0-only | In-place update swap & uninstall helper |
+| `crates/wisp-setup` | GPL-3.0-only | Native Windows installer executable |
+
+---
+
+## Building From Source (Windows 10/11 x64)
+
+### Requirements
+
+- Windows 10 (1903+) or Windows 11 (x64)
+- Rust toolchain (automatically selected by [`rust-toolchain.toml`](rust-toolchain.toml))
+- Visual Studio Build Tools with *Desktop development with C++* and Windows 10/11 SDK
+
+### Build & Run
+
+```powershell
+# Build release binary
+cargo build --release -p replay-app
+
+# Run Wisp (starts in system tray)
+.\target\release\wisp.exe
+
+# Run workspace checks
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+---
+
+## Companion Extensions (`wisp-ipc`)
+
+External companion applications can discover the running Wisp daemon via `%APPDATA%\Wisp\daemon.ipc`, authenticate with the local per-session token, subscribe to `ClipSaved` / `GameSessionStarted` / `PlayheadChanged` events, and register themselves in `%LOCALAPPDATA%\Wisp\extensions\<id>.json` so they appear automatically in *Settings → Extensions*.
+
+Because `crates/wisp-ipc` is licensed under **Apache-2.0**, both open-source and proprietary companion apps can integrate cleanly over localhost TCP without linking against GPL-3.0 code.
+
+---
+
+## Contributing & Governance
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+- Report security issues privately per [SECURITY.md](SECURITY.md).
+- Review [TRADEMARK.md](TRADEMARK.md) before distributing modified binaries.
+
+## License
+
+- Core application and crates: **GNU General Public License v3.0 only** ([`LICENSE`](LICENSE)).
+- Protocol and install-common boundary crates (`crates/wisp-ipc`, `crates/wisp-install-common`): **Apache License 2.0** ([`crates/wisp-ipc/LICENSE`](crates/wisp-ipc/LICENSE), [`crates/wisp-install-common/LICENSE`](crates/wisp-install-common/LICENSE)).

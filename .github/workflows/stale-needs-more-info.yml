@@ -1,0 +1,28 @@
+name: Stale Needs More Info
+
+on:
+  schedule:
+    - cron: "33 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@v9
+        with:
+          only-labels: "needs more info"
+          days-before-stale: 5
+          days-before-close: 2
+          stale-issue-message: >-
+            This issue has been marked `needs more info` with no recent reply. Please attach
+            your Windows build, GPU/driver version, and `Diagnostics (.zip)` within 2 days or
+            it will be closed automatically.
+          close-issue-message: >-
+            Closing due to missing reproduction details. Feel free to comment with the
+            requested diagnostics to reopen anytime.
+          days-before-pr-stale: -1
+          days-before-pr-close: -1

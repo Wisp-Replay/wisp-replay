@@ -1,0 +1,2487 @@
+//! Windows WASAPI Application Process Loopback (`P3-01`), multi-endpoint session directory,
+//! event-driven topology watcher, and deterministic [`ProcessIsolationCoordinator`].
+//!
+//! Anti-cheat compliance: strictly Windows Audio Session APIs (`mmdevapi.dll`),
+//! `CreateToolhelp32Snapshot`, and `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+//! `GetProcessTimes`. Zero DLL injection, zero `PROCESS_VM_READ`, zero `ReadProcessMemory`,
+//! and zero virtual audio drivers.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::mem::{ManuallyDrop, size_of};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use replay_core::{
+    AudioSessionRecord, AudioSessionState, AudioTrackCategory, CaptureManifest,
+    CategoryManifestEntry, CategoryPolicy, EndpointMetadata, HNS_PER_MILLISECOND, LoopbackMode,
+    ObservedInterval, OsEvidence, ProcessIdentity, SourceConfidence, StemFrame, StemFrameFlags,
+    normalize_exe_name, resolve_category_plan,
+};
+use tracing::{debug, warn};
+use windows::Win32::Foundation::{
+    CloseHandle, E_ACCESSDENIED, E_FAIL, FILETIME, HANDLE, PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK,
+    WAIT_OBJECT_0,
+};
+use windows::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    ActivateAudioInterfaceAsync, AudioSessionStateActive, AudioSessionStateExpired,
+    AudioSessionStateInactive, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IAudioSessionControl, IAudioSessionControl2, IAudioSessionManager2, IAudioSessionNotification,
+    IAudioSessionNotification_Impl, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    WAVEFORMATEX, eCommunications, eConsole, eRender,
+};
+use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+};
+use windows::Win32::System::Com::{
+    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize, IAgileObject, IAgileObject_Impl,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
+    WaitForMultipleObjects,
+};
+use windows::Win32::System::Variant::VT_BLOB;
+use windows_core::{IUnknown, Interface, PCWSTR, PWSTR, implement, w};
+
+use crate::resampler::{QpcStemAligner, STEM_FRAME_HNS, STEM_SAMPLE_RATE};
+use crate::{
+    AudioError, MixFormatInfo, parse_mix_format, read_device_friendly_name, read_device_id,
+};
+
+/// 200 ms WASAPI ring buffer protects against Windows's default 15.625 ms timer quantum without
+/// adding capture latency (`EVENTCALLBACK` wakes immediately when each 10 ms packet arrives).
+const PROCESS_LOOPBACK_BUFFER_HNS: i64 = 2_000_000;
+/// Bounded per-stream packet queue (`64` x 10 ms = 640 ms) so memory stays strictly O(1).
+const STREAM_PACKET_CHANNEL_CAP: usize = 64;
+/// Bounded event channel capacity for `IMMNotificationClient` / `IAudioSessionNotification`.
+const TOPOLOGY_EVENT_CHANNEL_CAP: usize = 128;
+
+/// Raw 48 kHz stereo `f32` packet drained from a [`LoopbackStream`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoopbackPacket {
+    pub pts_qpc_hns: i64,
+    pub frames: Vec<[f32; 2]>,
+    pub silent_frame_count: usize,
+    pub is_silent: bool,
+    pub is_discontinuity: bool,
+    pub is_timestamp_error: bool,
+}
+
+/// Lightweight POD notification emitted by Windows COM audio topology callbacks.
+/// Callbacks never re-enter COM synchronously; they push these events onto a bounded channel.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AudioTopologyEvent {
+    DefaultRenderDeviceChanged {
+        role: &'static str,
+        device_id: String,
+    },
+    DeviceStateChanged {
+        device_id: String,
+        state: u32,
+    },
+    DeviceAdded {
+        device_id: String,
+    },
+    DeviceRemoved {
+        device_id: String,
+    },
+    SessionCreated {
+        endpoint_id: String,
+    },
+}
+
+/// Narrow stream abstraction returned by [`ProcessAudioBackend::open_process_tree`].
+pub trait LoopbackStream: Send {
+    fn target_pid(&self) -> u32;
+    fn mode(&self) -> LoopbackMode;
+    /// Non-blockingly drain all queued packets into `out`.
+    /// Returns `Err(AudioError::DeviceInvalidated)` if the OS invalidated the stream.
+    fn drain_packets(&mut self, out: &mut Vec<LoopbackPacket>) -> Result<(), AudioError>;
+    /// Total packets dropped by this stream's bounded internal queue due to saturation.
+    fn dropped_packets(&self) -> u64 {
+        0
+    }
+    fn stop(&mut self);
+}
+
+/// Narrow backend seam enabling deterministic unit/integration tests without real hardware.
+pub trait ProcessAudioBackend: Send {
+    fn open_process_tree(
+        &mut self,
+        target_pid: u32,
+        mode: LoopbackMode,
+    ) -> Result<Box<dyn LoopbackStream>, AudioError>;
+}
+
+/// Narrow session & process directory seam enabling deterministic lifecycle/policy tests.
+pub trait SessionDirectory: Send {
+    fn snapshot_os(&self) -> OsEvidence;
+    fn snapshot_endpoints(&self) -> Result<Vec<EndpointMetadata>, AudioError>;
+    fn snapshot_processes(&self) -> Result<Vec<ProcessIdentity>, AudioError>;
+    fn snapshot_active_sessions(&self) -> Result<Vec<AudioSessionRecord>, AudioError>;
+}
+
+// ============================================================================
+// Private Windows COM / Win32 RAII Adapter
+// ============================================================================
+
+struct ComMtaGuard {
+    should_uninit: bool,
+}
+
+impl ComMtaGuard {
+    fn enter() -> Result<Self, AudioError> {
+        // SAFETY: Initializes COM in MTA on the calling worker thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Thread already initialized COM in another apartment; do not uninitialize.
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(AudioError::ComInit(format!(
+                "CoInitializeEx(MTA) failed: 0x{:08X}",
+                hr.0 as u32
+            )))
+        }
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Balanced with `CoInitializeEx` on this same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// RAII Win32 kernel `HANDLE` guard closing on drop.
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an exclusively owned valid Win32 handle.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Thread-safe handle wrapper specifically for a Win32 Event signaled across threads (`SetEvent`).
+struct SignalEvent {
+    raw: isize,
+}
+
+impl SignalEvent {
+    fn new(manual_reset: bool) -> Result<Self, AudioError> {
+        // SAFETY: Creates an unnamed Win32 event object.
+        let handle =
+            unsafe { CreateEventW(None, manual_reset, false, None) }.map_err(|source| {
+                AudioError::Win32 {
+                    context: "CreateEventW",
+                    source,
+                }
+            })?;
+        Ok(Self {
+            raw: handle.0 as isize,
+        })
+    }
+
+    fn as_handle(&self) -> HANDLE {
+        HANDLE(self.raw as *mut core::ffi::c_void)
+    }
+
+    fn signal(&self) {
+        // SAFETY: Win32 `SetEvent` is explicitly thread-safe on a live event handle.
+        unsafe {
+            let _ = SetEvent(self.as_handle());
+        }
+    }
+}
+
+impl Drop for SignalEvent {
+    fn drop(&mut self) {
+        let h = self.as_handle();
+        if !h.is_invalid() {
+            // SAFETY: Exclusively owned event handle destroyed only after worker thread joins.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// Agile COM completion handler for `ActivateAudioInterfaceAsync`.
+///
+/// Implements `IAgileObject` so Windows's work-queue thread invokes `ActivateCompleted` directly
+/// without apartment marshaling deadlocks. Signals completion via `Condvar` only; the caller's
+/// MTA thread retrieves `IAudioClient` via `GetActivateResult` after wakeup (avoiding sending
+/// `!Send` COM interfaces across threads).
+#[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct ActivationWaiter {
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl IAgileObject_Impl for ActivationWaiter_Impl {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationWaiter_Impl {
+    fn ActivateCompleted(
+        &self,
+        _activateoperation: windows_core::Ref<IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows_core::Result<()> {
+        let (lock, cv) = &*self.done;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = true;
+            cv.notify_all();
+        }
+        Ok(())
+    }
+}
+
+fn to_win32_loopback_mode(mode: LoopbackMode) -> PROCESS_LOOPBACK_MODE {
+    match mode {
+        LoopbackMode::IncludeProcessTree => PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+        LoopbackMode::ExcludeProcessTree => PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    }
+}
+
+fn explicit_f32_48k_stereo_wfx() -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+        nChannels: 2,
+        nSamplesPerSec: STEM_SAMPLE_RATE,
+        nAvgBytesPerSec: STEM_SAMPLE_RATE * 2 * 4,
+        nBlockAlign: 8,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    }
+}
+
+/// Activate `IAudioClient` on `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` for `target_pid`.
+/// Must be called on an MTA thread.
+fn activate_process_loopback_client(
+    target_pid: u32,
+    mode: LoopbackMode,
+) -> Result<IAudioClient, AudioError> {
+    let mut activation_params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: target_pid,
+                ProcessLoopbackMode: to_win32_loopback_mode(mode),
+            },
+        },
+    };
+
+    // SAFETY: `ManuallyDrop` prevents `windows-0.101`'s `Drop for PROPVARIANT` (`PropVariantClear`)
+    // from calling `CoTaskMemFree` on the stack-allocated `activation_params` pointer, which would
+    // otherwise raise `0xC0000374` (`STATUS_HEAP_CORRUPTION`). Both `activation_params` and `prop`
+    // remain pinned on the stack until `ActivateAudioInterfaceAsync` completes below.
+    let prop = ManuallyDrop::new(PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: BLOB {
+                        cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                        pBlobData: (&mut activation_params as *mut AUDIOCLIENT_ACTIVATION_PARAMS)
+                            .cast::<u8>(),
+                    },
+                },
+            }),
+        },
+    });
+
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let handler: IActivateAudioInterfaceCompletionHandler = ActivationWaiter {
+        done: Arc::clone(&done),
+    }
+    .into();
+
+    // SAFETY: `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` is a valid static PCWSTR, `prop` points to
+    // live stack memory for the duration of the synchronous wait below, and `handler` implements
+    // `IAgileObject`.
+    let op = unsafe {
+        ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*prop),
+            &handler,
+        )
+    }
+    .map_err(|source| {
+        if source.code() == E_ACCESSDENIED {
+            AudioError::AccessDenied { target_pid }
+        } else {
+            AudioError::Win32 {
+                context: "ActivateAudioInterfaceAsync(PROCESS_LOOPBACK)",
+                source,
+            }
+        }
+    })?;
+
+    let (lock, cv) = &*done;
+    let guard = lock
+        .lock()
+        .map_err(|_| AudioError::ComInit("activation mutex poisoned".to_string()))?;
+    let (_guard, wait_res) = cv
+        .wait_timeout_while(guard, Duration::from_secs(5), |completed| !*completed)
+        .map_err(|_| AudioError::ComInit("activation condvar poisoned".to_string()))?;
+    if wait_res.timed_out() {
+        return Err(AudioError::ActivationTimeout { target_pid });
+    }
+
+    let mut activate_hr = E_FAIL;
+    let mut unknown: Option<IUnknown> = None;
+    // SAFETY: Activation completed; retrieve the result on this same MTA thread.
+    unsafe { op.GetActivateResult(&mut activate_hr, &mut unknown) }.map_err(|source| {
+        AudioError::Win32 {
+            context: "IActivateAudioInterfaceAsyncOperation::GetActivateResult",
+            source,
+        }
+    })?;
+    if activate_hr == E_ACCESSDENIED {
+        return Err(AudioError::AccessDenied { target_pid });
+    }
+    if activate_hr == AUDCLNT_E_DEVICE_INVALIDATED || activate_hr == AUDCLNT_E_SERVICE_NOT_RUNNING {
+        return Err(AudioError::DeviceInvalidated);
+    }
+    if activate_hr.is_err() {
+        return Err(AudioError::Win32 {
+            context: "ActivateAudioInterfaceAsync result HRESULT",
+            source: windows_core::Error::from_hresult(activate_hr),
+        });
+    }
+    unknown
+        .ok_or_else(|| {
+            AudioError::ComInit("GetActivateResult returned null interface".to_string())
+        })?
+        .cast::<IAudioClient>()
+        .map_err(|source| AudioError::Win32 {
+            context: "IUnknown::cast::<IAudioClient>",
+            source,
+        })
+}
+
+enum StreamMessage {
+    Packet(LoopbackPacket),
+    Invalidated,
+}
+
+/// Non-blocking bounded enqueue for WASAPI capture packets. When the consumer falls behind and
+/// `tx` is full, drops the incoming packet without blocking the audio thread, increments
+/// `dropped_packets`, and sets `pending_discontinuity = true` so the next accepted packet flags
+/// `is_discontinuity = true` for `QpcStemAligner` gap telemetry.
+fn enqueue_loopback_packet(
+    tx: &mpsc::SyncSender<StreamMessage>,
+    mut pkt: LoopbackPacket,
+    pending_discontinuity: &mut bool,
+    dropped_packets: &std::sync::atomic::AtomicU64,
+) {
+    if *pending_discontinuity {
+        pkt.is_discontinuity = true;
+    }
+    match tx.try_send(StreamMessage::Packet(pkt)) {
+        Ok(()) => {
+            *pending_discontinuity = false;
+        }
+        Err(mpsc::TrySendError::Full(_)) => {
+            dropped_packets.fetch_add(1, Ordering::Relaxed);
+            *pending_discontinuity = true;
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {}
+    }
+}
+
+/// Active event-driven Windows WASAPI Process Loopback stream owned by a dedicated MTA thread.
+pub struct WasapiProcessLoopbackStream {
+    target_pid: u32,
+    mode: LoopbackMode,
+    rx: Receiver<StreamMessage>,
+    stop_flag: Arc<AtomicBool>,
+    invalidated_flag: Arc<AtomicBool>,
+    dropped_packets: Arc<std::sync::atomic::AtomicU64>,
+    stop_event: Arc<SignalEvent>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WasapiProcessLoopbackStream {
+    /// Total packets dropped due to consumer backpressure on this bounded stream queue.
+    #[must_use]
+    pub fn dropped_packets(&self) -> u64 {
+        self.dropped_packets.load(Ordering::Relaxed)
+    }
+
+    fn open(target_pid: u32, mode: LoopbackMode) -> Result<Self, AudioError> {
+        let (tx, rx) = mpsc::sync_channel::<StreamMessage>(STREAM_PACKET_CHANNEL_CAP);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), AudioError>>(1);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let invalidated_flag = Arc::new(AtomicBool::new(false));
+        let dropped_packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop_event = Arc::new(SignalEvent::new(true)?);
+
+        let worker_stop_flag = Arc::clone(&stop_flag);
+        let worker_invalidated = Arc::clone(&invalidated_flag);
+        let worker_dropped = Arc::clone(&dropped_packets);
+        let worker_stop_event = Arc::clone(&stop_event);
+
+        let join = thread::Builder::new()
+            .name(format!("wisp-proc-loopback-{target_pid}"))
+            .spawn(move || {
+                let _com = match ComMtaGuard::enter() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                let client = match activate_process_loopback_client(target_pid, mode) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                // Note: `GetMixFormat()` returns `E_NOTIMPL` on `VAD\Process_Loopback`; always
+                // initialize with an explicit 48 kHz stereo float32 `WAVEFORMATEX`.
+                let wfx = explicit_f32_48k_stereo_wfx();
+                // SAFETY: Valid shared-mode loopback initialization with explicit WAVEFORMATEX.
+                if let Err(source) = unsafe {
+                    client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        PROCESS_LOOPBACK_BUFFER_HNS,
+                        0,
+                        &wfx,
+                        None,
+                    )
+                } {
+                    let err = if source.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                        AudioError::DeviceInvalidated
+                    } else {
+                        AudioError::Win32 {
+                            context: "IAudioClient::Initialize(PROCESS_LOOPBACK|EVENTCALLBACK)",
+                            source,
+                        }
+                    };
+                    let _ = init_tx.send(Err(err));
+                    return;
+                }
+
+                let audio_event = match SignalEvent::new(false) {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                // SAFETY: Valid Win32 auto-reset event handle; lives until after `client.Stop()`.
+                if let Err(source) = unsafe { client.SetEventHandle(audio_event.as_handle()) } {
+                    let _ = init_tx.send(Err(AudioError::Win32 {
+                        context: "IAudioClient::SetEventHandle(PROCESS_LOOPBACK)",
+                        source,
+                    }));
+                    return;
+                }
+                // SAFETY: Retrieves capture service from initialized loopback client.
+                let capture: IAudioCaptureClient = match unsafe { client.GetService() } {
+                    Ok(c) => c,
+                    Err(source) => {
+                        let _ = init_tx.send(Err(AudioError::Win32 {
+                            context: "IAudioClient::GetService(IAudioCaptureClient)",
+                            source,
+                        }));
+                        return;
+                    }
+                };
+                // SAFETY: Starts process-loopback capture.
+                if let Err(source) = unsafe { client.Start() } {
+                    let _ = init_tx.send(Err(AudioError::Win32 {
+                        context: "IAudioClient::Start(PROCESS_LOOPBACK)",
+                        source,
+                    }));
+                    return;
+                }
+
+                let _ = init_tx.send(Ok(()));
+
+                let wait_handles = [audio_event.as_handle(), worker_stop_event.as_handle()];
+                let mut pending_drop_discontinuity = false;
+                while !worker_stop_flag.load(Ordering::Acquire) {
+                    // Drain all pending packets before waiting again.
+                    loop {
+                        // SAFETY: Queries next packet length on active capture client.
+                        let next_frames = match unsafe { capture.GetNextPacketSize() } {
+                            Ok(n) => n,
+                            Err(e) => {
+                                let code = e.code();
+                                if code == AUDCLNT_E_DEVICE_INVALIDATED
+                                    || code == AUDCLNT_E_SERVICE_NOT_RUNNING
+                                {
+                                    worker_invalidated.store(true, Ordering::Release);
+                                    let _ = tx.try_send(StreamMessage::Invalidated);
+                                    worker_stop_flag.store(true, Ordering::Release);
+                                }
+                                break;
+                            }
+                        };
+                        if next_frames == 0 {
+                            break;
+                        }
+                        let mut ptr: *mut u8 = std::ptr::null_mut();
+                        let mut frames = 0_u32;
+                        let mut flags = 0_u32;
+                        let mut dev_pos = 0_u64;
+                        let mut qpc_pos = 0_u64;
+                        // SAFETY: Valid stack out-pointers; balanced with `ReleaseBuffer`.
+                        let res = unsafe {
+                            capture.GetBuffer(
+                                &mut ptr,
+                                &mut frames,
+                                &mut flags,
+                                Some(&mut dev_pos),
+                                Some(&mut qpc_pos),
+                            )
+                        };
+                        if let Err(e) = res {
+                            let code = e.code();
+                            if code == AUDCLNT_E_DEVICE_INVALIDATED
+                                || code == AUDCLNT_E_SERVICE_NOT_RUNNING
+                            {
+                                worker_invalidated.store(true, Ordering::Release);
+                                let _ = tx.try_send(StreamMessage::Invalidated);
+                                worker_stop_flag.store(true, Ordering::Release);
+                            }
+                            break;
+                        }
+
+                        let is_silent =
+                            (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || ptr.is_null();
+                        let is_discontinuity =
+                            (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0;
+                        let is_timestamp_error =
+                            (flags & (AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32)) != 0
+                                || qpc_pos == 0;
+
+                        let samples = if !is_silent && frames > 0 {
+                            // SAFETY: Initialized as 48 kHz 2-ch float32 (`8` bytes/frame);
+                            // `ptr` is valid until `ReleaseBuffer`.
+                            let raw = unsafe {
+                                std::slice::from_raw_parts(ptr.cast::<f32>(), (frames as usize) * 2)
+                            };
+                            let mut out = Vec::with_capacity(frames as usize);
+                            for pair in raw.as_chunks::<2>().0 {
+                                let l = if pair[0].is_finite() {
+                                    pair[0].clamp(-1.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let r = if pair[1].is_finite() {
+                                    pair[1].clamp(-1.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                out.push([l, r]);
+                            }
+                            out
+                        } else {
+                            Vec::new()
+                        };
+
+                        // SAFETY: Releases the buffer acquired by `GetBuffer` above.
+                        unsafe {
+                            let _ = capture.ReleaseBuffer(frames);
+                        }
+
+                        let pkt = LoopbackPacket {
+                            pts_qpc_hns: qpc_pos as i64,
+                            frames: samples,
+                            silent_frame_count: frames as usize,
+                            is_silent,
+                            is_discontinuity,
+                            is_timestamp_error,
+                        };
+                        // Non-blocking bounded enqueue: drops incoming packet if saturated,
+                        // counts drops, and propagates `is_discontinuity` to the next packet.
+                        enqueue_loopback_packet(
+                            &tx,
+                            pkt,
+                            &mut pending_drop_discontinuity,
+                            &worker_dropped,
+                        );
+                    }
+
+                    if worker_stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // SAFETY: Both event handles remain alive until thread exits.
+                    let wait = unsafe { WaitForMultipleObjects(&wait_handles, false, 50) };
+                    if wait.0 == WAIT_OBJECT_0.0 + 1 {
+                        break;
+                    }
+                }
+
+                // SAFETY: Stops loopback streaming before releasing COM handles.
+                unsafe {
+                    let _ = client.Stop();
+                }
+            })
+            .map_err(|e| AudioError::ComInit(format!("spawn loopback thread: {e}")))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                target_pid,
+                mode,
+                rx,
+                stop_flag,
+                invalidated_flag,
+                dropped_packets,
+                stop_event,
+                join: Some(join),
+            }),
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(AudioError::ComInit(
+                    "loopback worker exited before initialization completed".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+impl LoopbackStream for WasapiProcessLoopbackStream {
+    fn target_pid(&self) -> u32 {
+        self.target_pid
+    }
+
+    fn mode(&self) -> LoopbackMode {
+        self.mode
+    }
+
+    fn drain_packets(&mut self, out: &mut Vec<LoopbackPacket>) -> Result<(), AudioError> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(StreamMessage::Packet(pkt)) => out.push(pkt),
+                Ok(StreamMessage::Invalidated) => return Err(AudioError::DeviceInvalidated),
+                Err(TryRecvError::Empty) => {
+                    // Lossless fallback: even if the bounded packet channel was full when
+                    // `AUDCLNT_E_DEVICE_INVALIDATED` fired, the atomic flag guarantees recovery.
+                    if self.invalidated_flag.load(Ordering::Acquire) {
+                        return Err(AudioError::DeviceInvalidated);
+                    }
+                    return Ok(());
+                }
+                Err(TryRecvError::Disconnected) => return Err(AudioError::DeviceInvalidated),
+            }
+        }
+    }
+
+    fn dropped_packets(&self) -> u64 {
+        self.dropped_packets.load(Ordering::Relaxed)
+    }
+
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.stop_event.signal();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WasapiProcessLoopbackStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Production Windows [`ProcessAudioBackend`] opening real `VAD\Process_Loopback` streams.
+#[derive(Default)]
+pub struct WasapiProcessLoopbackBackend;
+
+impl ProcessAudioBackend for WasapiProcessLoopbackBackend {
+    fn open_process_tree(
+        &mut self,
+        target_pid: u32,
+        mode: LoopbackMode,
+    ) -> Result<Box<dyn LoopbackStream>, AudioError> {
+        let stream = WasapiProcessLoopbackStream::open(target_pid, mode)?;
+        Ok(Box::new(stream))
+    }
+}
+
+// ============================================================================
+// Multi-Endpoint Session Directory & Non-Reentrant COM Topology Watcher
+// ============================================================================
+
+fn read_reg_string(subkey: PCWSTR, value: PCWSTR) -> String {
+    let mut bytes = 0_u32;
+    // SAFETY: Queries required byte size of registry string.
+    let res = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            value,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
+    if res.is_err() || bytes < 2 {
+        return String::new();
+    }
+    let mut buf = vec![0_u16; (bytes as usize) / 2 + 1];
+    let mut out_bytes = (buf.len() * 2) as u32;
+    // SAFETY: Reads UTF-16 string into sufficiently sized stack/heap buffer.
+    let res = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            value,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut out_bytes),
+        )
+    };
+    if res.is_err() {
+        return String::new();
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+fn read_reg_dword(subkey: PCWSTR, value: PCWSTR) -> u32 {
+    let mut data = 0_u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: Reads a single DWORD value from HKLM.
+    let res = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            value,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut data as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if res.is_ok() { data } else { 0 }
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
+
+/// Query full path and creation timestamp for `pid` strictly via `PROCESS_QUERY_LIMITED_INFORMATION`.
+/// Never requests `PROCESS_QUERY_INFORMATION` or `PROCESS_VM_READ`.
+fn query_limited_process_metadata(pid: u32) -> (u64, Option<String>) {
+    if pid == 0 {
+        return (0, None);
+    }
+    // SAFETY: Requests strictly `PROCESS_QUERY_LIMITED_INFORMATION` (anti-cheat safe).
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return (0, None);
+    };
+    let guard = OwnedHandle(handle);
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: Valid owned process handle and stack `FILETIME` outputs.
+    let created =
+        if unsafe { GetProcessTimes(guard.0, &mut creation, &mut exit, &mut kernel, &mut user) }
+            .is_ok()
+        {
+            filetime_to_u64(creation)
+        } else {
+            0
+        };
+
+    let mut path_buf = vec![0_u16; 1024];
+    let mut path_len = path_buf.len() as u32;
+    // SAFETY: Valid owned process handle and mutable UTF-16 buffer.
+    let path = if unsafe {
+        QueryFullProcessImageNameW(
+            guard.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut path_len,
+        )
+    }
+    .is_ok()
+    {
+        Some(String::from_utf16_lossy(&path_buf[..path_len as usize]))
+    } else {
+        None
+    };
+
+    (created, path)
+}
+
+/// Production Windows [`SessionDirectory`] enumerating all active `eRender` endpoints,
+/// `IAudioSessionManager2` sessions, and process trees via `CreateToolhelp32Snapshot` +
+/// `PROCESS_QUERY_LIMITED_INFORMATION`.
+#[derive(Default)]
+pub struct WasapiSessionDirectory;
+
+impl WasapiSessionDirectory {
+    /// Current process PID helper for configuring [`CategoryPolicy::self_pid`].
+    #[must_use]
+    pub fn current_pid() -> u32 {
+        // SAFETY: Stateless Win32 kernel call.
+        unsafe { GetCurrentProcessId() }
+    }
+}
+
+impl SessionDirectory for WasapiSessionDirectory {
+    fn snapshot_os(&self) -> OsEvidence {
+        let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+        OsEvidence {
+            product_name: read_reg_string(key, w!("ProductName")),
+            display_version: read_reg_string(key, w!("DisplayVersion")),
+            build_number: read_reg_string(key, w!("CurrentBuildNumber")),
+            ubr: read_reg_dword(key, w!("UBR")),
+            arch: std::env::consts::ARCH.to_string(),
+        }
+    }
+
+    fn snapshot_endpoints(&self) -> Result<Vec<EndpointMetadata>, AudioError> {
+        let _com = ComMtaGuard::enter()?;
+        // SAFETY: Creates standard Windows audio device enumerator in MTA.
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(
+                |source| AudioError::Win32 {
+                    context: "CoCreateInstance(MMDeviceEnumerator)",
+                    source,
+                },
+            )?;
+
+        // SAFETY: Queries default render endpoint roles.
+        let default_console = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .ok()
+            .and_then(|d| read_device_id(&d))
+            .unwrap_or_default();
+        let default_comms = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eCommunications) }
+            .ok()
+            .and_then(|d| read_device_id(&d))
+            .unwrap_or_default();
+
+        // SAFETY: Enumerates all active `eRender` endpoints (covers dual-endpoint headsets).
+        let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+            .map_err(|source| AudioError::Win32 {
+                context: "IMMDeviceEnumerator::EnumAudioEndpoints(eRender)",
+                source,
+            })?;
+        // SAFETY: Queries count on valid `IMMDeviceCollection`.
+        let count = unsafe { collection.GetCount() }.unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            // SAFETY: `i < count` within valid collection.
+            let Ok(dev) = (unsafe { collection.Item(i) }) else {
+                continue;
+            };
+            let id = read_device_id(&dev).unwrap_or_default();
+            let name = read_device_friendly_name(&dev).unwrap_or_default();
+            let mut fmt = MixFormatInfo {
+                sample_rate: 0,
+                channels: 0,
+                bits_per_sample: 0,
+                block_align: 0,
+                is_float: false,
+            };
+            // SAFETY: Activates `IAudioClient` briefly to inspect native endpoint mix format.
+            if let Ok(client) = unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) }
+                && let Ok(ptr) = unsafe { client.GetMixFormat() }
+            {
+                if let Ok(parsed) = parse_mix_format(ptr) {
+                    fmt = parsed;
+                }
+                // SAFETY: Frees COM-allocated WAVEFORMATEX returned by `GetMixFormat`.
+                unsafe { CoTaskMemFree(Some(ptr.cast())) };
+            }
+            out.push(EndpointMetadata {
+                is_default_console: !default_console.is_empty() && id == default_console,
+                is_default_comms: !default_comms.is_empty() && id == default_comms,
+                id,
+                name,
+                sample_rate: fmt.sample_rate,
+                channels: fmt.channels,
+                bits_per_sample: fmt.bits_per_sample,
+                is_float: fmt.is_float,
+                driver_info: None,
+            });
+        }
+        Ok(out)
+    }
+
+    fn snapshot_processes(&self) -> Result<Vec<ProcessIdentity>, AudioError> {
+        // SAFETY: Creates process snapshot via ToolHelp (zero memory reads).
+        let snap =
+            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|source| {
+                AudioError::Win32 {
+                    context: "CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)",
+                    source,
+                }
+            })?;
+        let guard = OwnedHandle(snap);
+
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut out = Vec::with_capacity(256);
+
+        // SAFETY: `dwSize` initialized; iterates ToolHelp snapshot entries.
+        if unsafe { Process32FirstW(guard.0, &mut entry) }.is_ok() {
+            loop {
+                let nul = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+                let pid = entry.th32ProcessID;
+                let parent_pid = if entry.th32ParentProcessID == 0 {
+                    None
+                } else {
+                    Some(entry.th32ParentProcessID)
+                };
+                let (creation_time_100ns, exe_path) = query_limited_process_metadata(pid);
+                out.push(ProcessIdentity {
+                    pid,
+                    creation_time_100ns,
+                    exe_name,
+                    exe_path,
+                    parent_pid,
+                });
+
+                // SAFETY: Advances to next snapshot entry until `ERROR_NO_MORE_FILES`.
+                if unsafe { Process32NextW(guard.0, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn snapshot_active_sessions(&self) -> Result<Vec<AudioSessionRecord>, AudioError> {
+        let _com = ComMtaGuard::enter()?;
+        let processes = self.snapshot_processes()?;
+        let proc_map: HashMap<u32, ProcessIdentity> =
+            processes.into_iter().map(|p| (p.pid, p)).collect();
+
+        // SAFETY: Creates standard audio device enumerator in MTA.
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(
+                |source| AudioError::Win32 {
+                    context: "CoCreateInstance(MMDeviceEnumerator)",
+                    source,
+                },
+            )?;
+        // SAFETY: Enumerates all active `eRender` endpoints.
+        let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+            .map_err(|source| AudioError::Win32 {
+                context: "IMMDeviceEnumerator::EnumAudioEndpoints(eRender)",
+                source,
+            })?;
+        let count = unsafe { collection.GetCount() }.unwrap_or(0);
+        let mut sessions = Vec::new();
+
+        for i in 0..count {
+            let Ok(dev) = (unsafe { collection.Item(i) }) else {
+                continue;
+            };
+            let endpoint_id = read_device_id(&dev).unwrap_or_default();
+            let endpoint_name = read_device_friendly_name(&dev).unwrap_or_default();
+            // SAFETY: Activates `IAudioSessionManager2` on this active render endpoint.
+            let Ok(mgr) = (unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) })
+            else {
+                continue;
+            };
+            let Ok(sess_enum) = (unsafe { mgr.GetSessionEnumerator() }) else {
+                continue;
+            };
+            let sess_count = unsafe { sess_enum.GetCount() }.unwrap_or(0);
+            for s in 0..sess_count {
+                let Ok(ctrl) = (unsafe { sess_enum.GetSession(s) }) else {
+                    continue;
+                };
+                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                // SAFETY: Queries session state, owner PID, and system-sounds flag.
+                let raw_state = unsafe { ctrl.GetState() }.unwrap_or(AudioSessionStateInactive);
+                let state = if raw_state == AudioSessionStateActive {
+                    AudioSessionState::Active
+                } else if raw_state == AudioSessionStateExpired {
+                    AudioSessionState::Expired
+                } else {
+                    AudioSessionState::Inactive
+                };
+                let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+                let is_system_sounds = unsafe { ctrl2.IsSystemSoundsSession() } == S_OK;
+
+                let process = proc_map.get(&pid).cloned().unwrap_or_else(|| {
+                    let (creation_time_100ns, exe_path) = query_limited_process_metadata(pid);
+                    let exe_name = exe_path
+                        .as_deref()
+                        .map(normalize_exe_name)
+                        .unwrap_or_else(|| format!("pid-{pid}"));
+                    ProcessIdentity {
+                        pid,
+                        creation_time_100ns,
+                        exe_name,
+                        exe_path,
+                        parent_pid: None,
+                    }
+                });
+                let is_uwp_host = process.normalized_exe_name() == "applicationframehost.exe";
+                sessions.push(AudioSessionRecord {
+                    endpoint_id: endpoint_id.clone(),
+                    endpoint_name: endpoint_name.clone(),
+                    process,
+                    state,
+                    is_system_sounds,
+                    is_uwp_host,
+                });
+            }
+        }
+        Ok(sessions)
+    }
+}
+
+/// Enumerate deduplicated non-system processes that currently hold an active or inactive Windows
+/// audio render session across all active endpoints, returning `(normalized_exe_name, is_active)`.
+#[must_use]
+pub fn list_running_audio_session_apps() -> Vec<(String, bool)> {
+    let self_pid = WasapiSessionDirectory::current_pid();
+    let dir = WasapiSessionDirectory;
+    let Ok(sessions) = dir.snapshot_active_sessions() else {
+        return Vec::new();
+    };
+    let mut by_exe: HashMap<String, bool> = HashMap::new();
+    for s in sessions {
+        if s.is_system_sounds || s.process.pid == 0 || s.process.pid == self_pid {
+            continue;
+        }
+        let exe = s.process.normalized_exe_name();
+        if exe.is_empty() || exe.starts_with("pid-") || exe == "audiodg.exe" {
+            continue;
+        }
+        let is_active = s.state == AudioSessionState::Active;
+        by_exe
+            .entry(exe)
+            .and_modify(|cur| *cur |= is_active)
+            .or_insert(is_active);
+    }
+    let mut out: Vec<(String, bool)> = by_exe.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+#[implement(IMMNotificationClient, IAgileObject)]
+struct DeviceNotificationSink {
+    tx: SyncSender<AudioTopologyEvent>,
+}
+
+impl IAgileObject_Impl for DeviceNotificationSink_Impl {}
+
+impl IMMNotificationClient_Impl for DeviceNotificationSink_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        pwstrdeviceid: &PCWSTR,
+        dwnewstate: DEVICE_STATE,
+    ) -> windows_core::Result<()> {
+        let device_id = unsafe { pwstrdeviceid.to_string() }.unwrap_or_default();
+        let _ = self.tx.try_send(AudioTopologyEvent::DeviceStateChanged {
+            device_id,
+            state: dwnewstate.0,
+        });
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
+        let device_id = unsafe { pwstrdeviceid.to_string() }.unwrap_or_default();
+        let _ = self
+            .tx
+            .try_send(AudioTopologyEvent::DeviceAdded { device_id });
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
+        let device_id = unsafe { pwstrdeviceid.to_string() }.unwrap_or_default();
+        let _ = self
+            .tx
+            .try_send(AudioTopologyEvent::DeviceRemoved { device_id });
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        pwstrdefaultdeviceid: &PCWSTR,
+    ) -> windows_core::Result<()> {
+        if flow == eRender {
+            let role_label = if role == eConsole {
+                "console"
+            } else if role == eCommunications {
+                "communications"
+            } else {
+                "multimedia"
+            };
+            let device_id = unsafe { pwstrdefaultdeviceid.to_string() }.unwrap_or_default();
+            let _ = self
+                .tx
+                .try_send(AudioTopologyEvent::DefaultRenderDeviceChanged {
+                    role: role_label,
+                    device_id,
+                });
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _key: &PROPERTYKEY,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+}
+
+#[implement(IAudioSessionNotification, IAgileObject)]
+struct SessionCreatedSink {
+    endpoint_id: String,
+    tx: SyncSender<AudioTopologyEvent>,
+}
+
+impl IAgileObject_Impl for SessionCreatedSink_Impl {}
+
+impl IAudioSessionNotification_Impl for SessionCreatedSink_Impl {
+    fn OnSessionCreated(
+        &self,
+        _newsession: windows_core::Ref<IAudioSessionControl>,
+    ) -> windows_core::Result<()> {
+        let _ = self.tx.try_send(AudioTopologyEvent::SessionCreated {
+            endpoint_id: self.endpoint_id.clone(),
+        });
+        Ok(())
+    }
+}
+
+/// Event-driven Windows COM subscription handle watching default-device changes, endpoint
+/// additions/removals, and newly created audio sessions across all active `eRender` endpoints.
+///
+/// Consumes ~0% CPU while idle (blocks on a Win32 stop event) and unregisters cleanly on `Drop`.
+pub struct WasapiTopologyWatcher {
+    rx: Receiver<AudioTopologyEvent>,
+    stop_event: Arc<SignalEvent>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WasapiTopologyWatcher {
+    /// Start watching active `eRender` endpoints and audio session creation events.
+    pub fn start() -> Result<Self, AudioError> {
+        let (tx, rx) = mpsc::sync_channel::<AudioTopologyEvent>(TOPOLOGY_EVENT_CHANNEL_CAP);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), AudioError>>(1);
+        let stop_event = Arc::new(SignalEvent::new(true)?);
+        let worker_stop = Arc::clone(&stop_event);
+
+        let join = thread::Builder::new()
+            .name("wisp-audio-topology".to_string())
+            .spawn(move || {
+                let _com = match ComMtaGuard::enter() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                // SAFETY: Instantiates `MMDeviceEnumerator` in MTA.
+                let enumerator: IMMDeviceEnumerator =
+                    match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+                        Ok(e) => e,
+                        Err(source) => {
+                            let _ = init_tx.send(Err(AudioError::Win32 {
+                                context: "CoCreateInstance(MMDeviceEnumerator watcher)",
+                                source,
+                            }));
+                            return;
+                        }
+                    };
+
+                let dev_sink: IMMNotificationClient =
+                    DeviceNotificationSink { tx: tx.clone() }.into();
+                // SAFETY: Registers agile non-reentrant notification callback; unregistered before exit.
+                if let Err(source) =
+                    unsafe { enumerator.RegisterEndpointNotificationCallback(&dev_sink) }
+                {
+                    let _ = init_tx.send(Err(AudioError::Win32 {
+                        context: "IMMDeviceEnumerator::RegisterEndpointNotificationCallback",
+                        source,
+                    }));
+                    return;
+                }
+
+                // Subscribe to `IAudioSessionNotification` on every currently active `eRender` endpoint.
+                let mut session_subs: Vec<(IAudioSessionManager2, IAudioSessionNotification)> =
+                    Vec::new();
+                if let Ok(coll) =
+                    unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+                {
+                    let count = unsafe { coll.GetCount() }.unwrap_or(0);
+                    for i in 0..count {
+                        if let Ok(dev) = unsafe { coll.Item(i) } {
+                            let endpoint_id = read_device_id(&dev).unwrap_or_default();
+                            if let Ok(mgr) =
+                                unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
+                            {
+                                let sink: IAudioSessionNotification = SessionCreatedSink {
+                                    endpoint_id,
+                                    tx: tx.clone(),
+                                }
+                                .into();
+                                // Trigger initial session enumerator creation (Windows requires calling
+                                // `GetSessionEnumerator` once so `OnSessionCreated` fires reliably).
+                                let _ = unsafe { mgr.GetSessionEnumerator() };
+                                if unsafe { mgr.RegisterSessionNotification(&sink) }.is_ok() {
+                                    session_subs.push((mgr, sink));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let _ = init_tx.send(Ok(()));
+
+                // Sleep with 0% CPU until `stop_event` is signaled.
+                let handles = [worker_stop.as_handle()];
+                // SAFETY: Valid Win32 event handle kept alive until after join.
+                unsafe {
+                    let _ = WaitForMultipleObjects(&handles, false, u32::MAX);
+                }
+
+                for (mgr, sink) in session_subs {
+                    // SAFETY: Balanced with `RegisterSessionNotification`.
+                    unsafe {
+                        let _ = mgr.UnregisterSessionNotification(&sink);
+                    }
+                }
+                // SAFETY: Balanced with `RegisterEndpointNotificationCallback`.
+                unsafe {
+                    let _ = enumerator.UnregisterEndpointNotificationCallback(&dev_sink);
+                }
+            })
+            .map_err(|e| AudioError::ComInit(format!("spawn topology watcher: {e}")))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                rx,
+                stop_event,
+                join: Some(join),
+            }),
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(AudioError::ComInit(
+                    "topology watcher thread exited before init".to_string(),
+                ))
+            }
+        }
+    }
+
+    /// Non-blockingly drain all pending topology events.
+    pub fn drain_events(&self, out: &mut Vec<AudioTopologyEvent>) {
+        while let Ok(ev) = self.rx.try_recv() {
+            out.push(ev);
+        }
+    }
+}
+
+impl Drop for WasapiTopologyWatcher {
+    fn drop(&mut self) {
+        self.stop_event.signal();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+// ============================================================================
+// Pure-Rust Lifecycle & Mixing Coordinator (Generic over Backend + Directory)
+// ============================================================================
+
+/// Configuration for `DesktopAll` aggregate loopback capture inside [`ProcessIsolationCoordinator`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DesktopAllMode {
+    /// Do not open a `DesktopAll` stream (`0` overhead when unused).
+    Disabled,
+    /// Open `ExcludeProcessTree(self_pid)` so Wisp's own sidetone / preview never loops back.
+    ExcludeSelfProcessTree { self_pid: u32 },
+}
+
+struct ActiveRootStream {
+    stream: Box<dyn LoopbackStream>,
+    aligner: QpcStemAligner,
+    packet_scratch: Vec<LoopbackPacket>,
+}
+
+/// Coordinates lazy per-category process-loopback activation, root reconciliation, restart and
+/// device-invalidation recovery, QPC-aligned 10 ms stem summation, and immutable [`CaptureManifest`]
+/// telemetry.
+pub struct ProcessIsolationCoordinator<B: ProcessAudioBackend, D: SessionDirectory> {
+    backend: B,
+    directory: D,
+    policy: CategoryPolicy,
+    enabled_categories: BTreeSet<AudioTrackCategory>,
+    desktop_all_mode: DesktopAllMode,
+    origin_qpc_hns: i64,
+    active_roots: BTreeMap<(AudioTrackCategory, u32), ActiveRootStream>,
+    desktop_stream: Option<ActiveRootStream>,
+    /// Last active root set per category (used to detect live PID restarts cleanly).
+    last_roots_by_category: BTreeMap<AudioTrackCategory, BTreeSet<u32>>,
+    /// Timestamp when a category lost its previous root(s), for recovery-latency telemetry.
+    category_lost_at_qpc: BTreeMap<AudioTrackCategory, i64>,
+    /// Cumulative counters carried forward from retired/reopened streams.
+    retired_dropped_packets: u64,
+    retired_discontinuities: u64,
+    retired_timestamp_errors: u64,
+    retired_qpc_gaps_bridged: u64,
+    manifest: CaptureManifest,
+}
+
+impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B, D> {
+    /// Create a new coordinator anchored at shared QPC timestamp `origin_qpc_hns`.
+    /// No audio streams are opened until [`Self::reconcile`] runs for enabled active categories.
+    pub fn new(
+        backend: B,
+        directory: D,
+        policy: CategoryPolicy,
+        enabled_categories: BTreeSet<AudioTrackCategory>,
+        desktop_all_mode: DesktopAllMode,
+        origin_qpc_hns: i64,
+    ) -> Self {
+        let os = directory.snapshot_os();
+        let endpoints = directory.snapshot_endpoints().unwrap_or_default();
+        let manifest = CaptureManifest {
+            os,
+            endpoints,
+            ..CaptureManifest::default()
+        };
+        Self {
+            backend,
+            directory,
+            policy,
+            enabled_categories,
+            desktop_all_mode,
+            origin_qpc_hns,
+            active_roots: BTreeMap::new(),
+            desktop_stream: None,
+            last_roots_by_category: BTreeMap::new(),
+            category_lost_at_qpc: BTreeMap::new(),
+            retired_dropped_packets: 0,
+            retired_discontinuities: 0,
+            retired_timestamp_errors: 0,
+            retired_qpc_gaps_bridged: 0,
+            manifest,
+        }
+    }
+
+    fn retire_stream_telemetry(&mut self, active: &ActiveRootStream) {
+        self.retired_dropped_packets = self
+            .retired_dropped_packets
+            .saturating_add(active.stream.dropped_packets());
+        let s = active.aligner.stats();
+        self.retired_discontinuities = self
+            .retired_discontinuities
+            .saturating_add(s.discontinuity_count);
+        self.retired_timestamp_errors = self
+            .retired_timestamp_errors
+            .saturating_add(s.timestamp_error_count);
+        self.retired_qpc_gaps_bridged = self
+            .retired_qpc_gaps_bridged
+            .saturating_add(s.qpc_gap_bridged_count);
+        if s.max_qpc_gap_ms > self.manifest.telemetry.max_qpc_gap_ms {
+            self.manifest.telemetry.max_qpc_gap_ms = s.max_qpc_gap_ms;
+        }
+    }
+
+    #[must_use]
+    pub fn active_stream_count(&self) -> usize {
+        self.active_roots.len() + usize::from(self.desktop_stream.is_some())
+    }
+
+    #[must_use]
+    pub const fn manifest(&self) -> &CaptureManifest {
+        &self.manifest
+    }
+
+    #[must_use]
+    pub const fn policy(&self) -> &CategoryPolicy {
+        &self.policy
+    }
+
+    pub fn policy_mut(&mut self) -> &mut CategoryPolicy {
+        &mut self.policy
+    }
+
+    /// Reconcile live active audio sessions and process trees against enabled categories.
+    ///
+    /// Lazily opens `ProcessAudioBackend` streams only for enabled categories with active disjoint
+    /// roots, tears down exited/disabled roots, handles `E_ACCESSDENIED` cleanly as
+    /// `SourceConfidence::Unavailable`, and records restart recovery telemetry.
+    pub fn reconcile(&mut self, now_qpc_hns: i64) -> Result<(), AudioError> {
+        let processes = self.directory.snapshot_processes()?;
+        let sessions = self.directory.snapshot_active_sessions()?;
+        if let Ok(endpoints) = self.directory.snapshot_endpoints() {
+            self.manifest.endpoints = endpoints;
+        }
+
+        let plan = resolve_category_plan(
+            &processes,
+            &sessions,
+            &self.policy,
+            &self.enabled_categories,
+        );
+        self.manifest.uncategorized_in_desktop |= plan.uncategorized_in_desktop;
+        for exe in &plan.uncategorized_processes {
+            if !self.manifest.uncategorized_processes.contains(exe) {
+                self.manifest.uncategorized_processes.push(exe.clone());
+            }
+        }
+        self.manifest.uncategorized_processes.sort();
+
+        // Manage optional self-excluded `DesktopAll` stream.
+        if self
+            .enabled_categories
+            .contains(&AudioTrackCategory::DesktopAll)
+            && let DesktopAllMode::ExcludeSelfProcessTree { self_pid } = self.desktop_all_mode
+        {
+            if self.desktop_stream.is_none() {
+                match self
+                    .backend
+                    .open_process_tree(self_pid, LoopbackMode::ExcludeProcessTree)
+                {
+                    Ok(stream) => {
+                        let mut aligner = QpcStemAligner::new(
+                            AudioTrackCategory::DesktopAll,
+                            self.origin_qpc_hns,
+                        );
+                        // Advance aligner cursor in O(1) to `now_qpc_hns - 60 ms` so late opens
+                        // neither backfill old ticks nor allocate gigabytes after long uptime.
+                        aligner.advance_to_qpc(now_qpc_hns.saturating_sub(6 * STEM_FRAME_HNS));
+                        self.desktop_stream = Some(ActiveRootStream {
+                            stream,
+                            aligner,
+                            packet_scratch: Vec::with_capacity(16),
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to open self-excluded DesktopAll stream");
+                        self.manifest.categories.insert(
+                            AudioTrackCategory::DesktopAll,
+                            CategoryManifestEntry {
+                                category: AudioTrackCategory::DesktopAll,
+                                root_pids: Vec::new(),
+                                processes: Vec::new(),
+                                confidence: SourceConfidence::Unavailable {
+                                    reason: err.to_string(),
+                                },
+                                active_intervals: Vec::new(),
+                            },
+                        );
+                    }
+                }
+            }
+        } else if let Some(mut desktop) = self.desktop_stream.take() {
+            self.retire_stream_telemetry(&desktop);
+            desktop.stream.stop();
+        }
+
+        // Build desired `(category, root_pid)` set.
+        let mut desired: BTreeSet<(AudioTrackCategory, u32)> = BTreeSet::new();
+        for (cat, target) in &plan.targets {
+            for &pid in &target.root_pids {
+                desired.insert((*cat, pid));
+            }
+        }
+
+        // Close any active streams no longer in `desired`.
+        let stale_keys: Vec<(AudioTrackCategory, u32)> = self
+            .active_roots
+            .keys()
+            .copied()
+            .filter(|k| !desired.contains(k))
+            .collect();
+        for key in stale_keys {
+            if let Some(mut active) = self.active_roots.remove(&key) {
+                self.retire_stream_telemetry(&active);
+                active.stream.stop();
+            }
+            // Only mark the category as lost if NO sibling root streams remain active in `key.0`.
+            if !self.active_roots.keys().any(|&(c, _)| c == key.0) {
+                self.category_lost_at_qpc
+                    .entry(key.0)
+                    .or_insert(now_qpc_hns);
+            }
+        }
+
+        // Open newly required roots lazily and update manifest entries.
+        for (&cat, target) in &plan.targets {
+            let new_pid_set: BTreeSet<u32> = target.root_pids.iter().copied().collect();
+            let prev_pid_set = self.last_roots_by_category.get(&cat);
+            let had_lost_root = self.category_lost_at_qpc.contains_key(&cat);
+            let is_restart = had_lost_root
+                || prev_pid_set.is_some_and(|prev| {
+                    !prev.is_empty() && prev.is_disjoint(&new_pid_set) && !new_pid_set.is_empty()
+                });
+
+            let mut open_failures: Vec<String> = Vec::new();
+            let mut opened_any_new = false;
+
+            for &root_pid in &target.root_pids {
+                if self.active_roots.contains_key(&(cat, root_pid)) {
+                    continue;
+                }
+                match self
+                    .backend
+                    .open_process_tree(root_pid, LoopbackMode::IncludeProcessTree)
+                {
+                    Ok(stream) => {
+                        let mut aligner = QpcStemAligner::new(cat, self.origin_qpc_hns);
+                        aligner.advance_to_qpc(now_qpc_hns.saturating_sub(6 * STEM_FRAME_HNS));
+                        self.active_roots.insert(
+                            (cat, root_pid),
+                            ActiveRootStream {
+                                stream,
+                                aligner,
+                                packet_scratch: Vec::with_capacity(16),
+                            },
+                        );
+                        opened_any_new = true;
+                        debug!(category = ?cat, root_pid, "opened WASAPI process loopback root");
+                    }
+                    Err(err) => {
+                        warn!(category = ?cat, root_pid, error = %err, "process loopback open failed");
+                        open_failures.push(format!("PID {root_pid}: {err}"));
+                    }
+                }
+            }
+
+            if is_restart && opened_any_new {
+                self.manifest.telemetry.restarts_recovered += 1;
+                if let Some(lost_at) = self.category_lost_at_qpc.remove(&cat) {
+                    let rec_ms =
+                        ((now_qpc_hns - lost_at).max(0) as f64) / (HNS_PER_MILLISECOND as f64);
+                    if rec_ms > self.manifest.telemetry.max_recovery_ms {
+                        self.manifest.telemetry.max_recovery_ms = rec_ms;
+                    }
+                }
+            } else if opened_any_new {
+                self.category_lost_at_qpc.remove(&cat);
+            }
+
+            if !new_pid_set.is_empty() {
+                self.last_roots_by_category.insert(cat, new_pid_set);
+            }
+
+            let confidence = if !open_failures.is_empty()
+                && !target
+                    .root_pids
+                    .iter()
+                    .any(|pid| self.active_roots.contains_key(&(cat, *pid)))
+            {
+                SourceConfidence::Unavailable {
+                    reason: open_failures.join("; "),
+                }
+            } else {
+                target.confidence.clone()
+            };
+
+            let existing_intervals = self
+                .manifest
+                .categories
+                .get(&cat)
+                .map(|e| e.active_intervals.clone())
+                .unwrap_or_default();
+            self.manifest.categories.insert(
+                cat,
+                CategoryManifestEntry {
+                    category: cat,
+                    root_pids: target.root_pids.clone(),
+                    processes: target.matched_processes.clone(),
+                    confidence,
+                    active_intervals: existing_intervals,
+                },
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Drain all active process-loopback streams, recover any invalidated streams automatically,
+    /// align packets onto the shared 10 ms QPC grid, sum multi-root categories, and append ready
+    /// [`StemFrame`]s up to `emit_until_qpc_hns` into `out`.
+    pub fn poll_and_emit(&mut self, emit_until_qpc_hns: i64, out: &mut Vec<StemFrame>) {
+        // 1. Drain optional `DesktopAll` stream first.
+        if let Some(mut desktop) = self.desktop_stream.take() {
+            desktop.packet_scratch.clear();
+            let drain_res = desktop.stream.drain_packets(&mut desktop.packet_scratch);
+            for pkt in &desktop.packet_scratch {
+                desktop.aligner.push_packet(
+                    pkt.pts_qpc_hns,
+                    &pkt.frames,
+                    pkt.silent_frame_count,
+                    pkt.is_silent,
+                    pkt.is_discontinuity,
+                    pkt.is_timestamp_error,
+                );
+            }
+            let mut frames = Vec::new();
+            desktop.aligner.drain_ready(emit_until_qpc_hns, &mut frames);
+            self.record_aligner_telemetry(desktop.aligner.stats());
+            for frame in &frames {
+                self.record_single_interval(frame);
+            }
+            out.extend(frames);
+
+            if matches!(drain_res, Err(AudioError::DeviceInvalidated)) {
+                self.manifest.telemetry.invalidation_count =
+                    self.manifest.telemetry.invalidation_count.saturating_add(1);
+                self.retired_dropped_packets = self
+                    .retired_dropped_packets
+                    .saturating_add(desktop.stream.dropped_packets());
+                desktop.stream.stop();
+                let pid = desktop.stream.target_pid();
+                let mode = desktop.stream.mode();
+                if let Ok(reopened) = self.backend.open_process_tree(pid, mode) {
+                    self.manifest.telemetry.device_swaps_recovered += 1;
+                    desktop.stream = reopened;
+                    self.desktop_stream = Some(desktop);
+                }
+            } else {
+                self.desktop_stream = Some(desktop);
+            }
+        }
+
+        // 2. Drain every active per-category root stream and accumulate by `(category, pts_qpc_hns)`.
+        let mut invalidated_keys: Vec<(AudioTrackCategory, u32)> = Vec::new();
+        let mut per_cat_frames: BTreeMap<(AudioTrackCategory, i64), StemFrame> = BTreeMap::new();
+
+        for (&(cat, root_pid), active) in &mut self.active_roots {
+            active.packet_scratch.clear();
+            let drain_res = active.stream.drain_packets(&mut active.packet_scratch);
+            for pkt in &active.packet_scratch {
+                active.aligner.push_packet(
+                    pkt.pts_qpc_hns,
+                    &pkt.frames,
+                    pkt.silent_frame_count,
+                    pkt.is_silent,
+                    pkt.is_discontinuity,
+                    pkt.is_timestamp_error,
+                );
+            }
+
+            let mut ready = Vec::new();
+            active.aligner.drain_ready(emit_until_qpc_hns, &mut ready);
+            for frame in ready {
+                per_cat_frames
+                    .entry((cat, frame.pts_qpc_hns))
+                    .and_modify(|acc| {
+                        // Sum multiple disjoint roots belonging to the same category cleanly.
+                        for (dst, src) in acc
+                            .pcm_48k_stereo_f32
+                            .iter_mut()
+                            .zip(frame.pcm_48k_stereo_f32.iter())
+                        {
+                            dst[0] = (dst[0] + src[0]).clamp(-1.0, 1.0);
+                            dst[1] = (dst[1] + src[1]).clamp(-1.0, 1.0);
+                        }
+                        let both_silent = acc.flags.contains(StemFrameFlags::SILENT)
+                            && frame.flags.contains(StemFrameFlags::SILENT);
+                        let merged = acc.flags.union(frame.flags);
+                        acc.flags = if both_silent {
+                            merged
+                        } else {
+                            // Clear SILENT bit when either root contributed audio.
+                            let mut cleaned = StemFrameFlags::NONE;
+                            for flag in [
+                                StemFrameFlags::GAP_FILLED,
+                                StemFrameFlags::DISCONTINUITY,
+                                StemFrameFlags::TIMESTAMP_ESTIMATED,
+                            ] {
+                                if merged.contains(flag) {
+                                    cleaned.insert(flag);
+                                }
+                            }
+                            cleaned
+                        };
+                    })
+                    .or_insert(frame);
+            }
+
+            if matches!(drain_res, Err(AudioError::DeviceInvalidated)) {
+                invalidated_keys.push((cat, root_pid));
+            }
+        }
+
+        // Sync cumulative telemetry across retired streams, desktop_stream, and active aligners.
+        let mut total_disc = self.retired_discontinuities;
+        let mut total_ts_err = self.retired_timestamp_errors;
+        let mut total_gaps = self.retired_qpc_gaps_bridged;
+        let mut total_drops = self.retired_dropped_packets;
+        let mut max_gap = self.manifest.telemetry.max_qpc_gap_ms;
+        for active in self.desktop_stream.iter().chain(self.active_roots.values()) {
+            let s = active.aligner.stats();
+            total_disc = total_disc.saturating_add(s.discontinuity_count);
+            total_ts_err = total_ts_err.saturating_add(s.timestamp_error_count);
+            total_gaps = total_gaps.saturating_add(s.qpc_gap_bridged_count);
+            total_drops = total_drops.saturating_add(active.stream.dropped_packets());
+            if s.max_qpc_gap_ms > max_gap {
+                max_gap = s.max_qpc_gap_ms;
+            }
+        }
+        self.manifest.telemetry.dropped_packets =
+            self.manifest.telemetry.dropped_packets.max(total_drops);
+        self.manifest.telemetry.discontinuity_count =
+            self.manifest.telemetry.discontinuity_count.max(total_disc);
+        self.manifest.telemetry.timestamp_error_count = self
+            .manifest
+            .telemetry
+            .timestamp_error_count
+            .max(total_ts_err);
+        self.manifest.telemetry.qpc_gap_bridged_count = self
+            .manifest
+            .telemetry
+            .qpc_gap_bridged_count
+            .max(total_gaps);
+        self.manifest.telemetry.max_qpc_gap_ms = max_gap;
+
+        // 3. Re-open any invalidated roots immediately (device-swap recovery).
+        for (cat, root_pid) in invalidated_keys {
+            self.manifest.telemetry.invalidation_count =
+                self.manifest.telemetry.invalidation_count.saturating_add(1);
+            if let Some(mut old) = self.active_roots.remove(&(cat, root_pid)) {
+                self.retired_dropped_packets = self
+                    .retired_dropped_packets
+                    .saturating_add(old.stream.dropped_packets());
+                old.stream.stop();
+                match self
+                    .backend
+                    .open_process_tree(root_pid, LoopbackMode::IncludeProcessTree)
+                {
+                    Ok(reopened) => {
+                        self.manifest.telemetry.device_swaps_recovered += 1;
+                        old.stream = reopened;
+                        self.active_roots.insert((cat, root_pid), old);
+                        debug!(category = ?cat, root_pid, "reopened invalidated process loopback stream");
+                    }
+                    Err(err) => {
+                        warn!(category = ?cat, root_pid, error = %err, "failed to reopen invalidated stream");
+                        if let Some(entry) = self.manifest.categories.get_mut(&cat) {
+                            entry.confidence = SourceConfidence::Unavailable {
+                                reason: err.to_string(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Record active intervals and append emitted frames.
+        let emitted: Vec<StemFrame> = per_cat_frames.into_values().collect();
+        for frame in &emitted {
+            self.record_single_interval(frame);
+        }
+        out.extend(emitted);
+    }
+
+    fn record_aligner_telemetry(&mut self, stats: crate::resampler::AlignerStats) {
+        self.manifest.telemetry.discontinuity_count = self
+            .manifest
+            .telemetry
+            .discontinuity_count
+            .max(stats.discontinuity_count);
+        self.manifest.telemetry.timestamp_error_count = self
+            .manifest
+            .telemetry
+            .timestamp_error_count
+            .max(stats.timestamp_error_count);
+        self.manifest.telemetry.qpc_gap_bridged_count = self
+            .manifest
+            .telemetry
+            .qpc_gap_bridged_count
+            .max(stats.qpc_gap_bridged_count);
+        if stats.max_qpc_gap_ms > self.manifest.telemetry.max_qpc_gap_ms {
+            self.manifest.telemetry.max_qpc_gap_ms = stats.max_qpc_gap_ms;
+        }
+    }
+
+    fn record_single_interval(&mut self, frame: &StemFrame) {
+        if frame.flags.contains(StemFrameFlags::SILENT) {
+            return;
+        }
+        let start = frame.pts_qpc_hns;
+        let end = frame.pts_qpc_hns + frame.duration_hns;
+        let entry = self
+            .manifest
+            .categories
+            .entry(frame.category)
+            .or_insert_with(|| CategoryManifestEntry {
+                category: frame.category,
+                root_pids: Vec::new(),
+                processes: Vec::new(),
+                confidence: SourceConfidence::IsolatedVerified,
+                active_intervals: Vec::new(),
+            });
+        if let Some(last) = entry.active_intervals.last_mut()
+            && start <= last.end_qpc_hns + STEM_FRAME_HNS
+        {
+            last.end_qpc_hns = last.end_qpc_hns.max(end);
+        } else {
+            entry.active_intervals.push(ObservedInterval {
+                start_qpc_hns: start,
+                end_qpc_hns: end,
+            });
+        }
+    }
+
+    /// Cleanly stop and release every active stream (zero lingering threads/handles).
+    pub fn stop_all(&mut self) {
+        for (_, mut active) in std::mem::take(&mut self.active_roots) {
+            active.stream.stop();
+        }
+        if let Some(mut desktop) = self.desktop_stream.take() {
+            desktop.stream.stop();
+        }
+    }
+}
+
+impl<B: ProcessAudioBackend, D: SessionDirectory> Drop for ProcessIsolationCoordinator<B, D> {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resampler::{STEM_FRAME_SAMPLES, measure_tone};
+    use std::f64::consts::TAU;
+
+    fn sine_block(hz: f64, amp: f64, start_sample: usize, count: usize) -> Vec<[f32; 2]> {
+        (0..count)
+            .map(|i| {
+                let s = (amp
+                    * (TAU * hz * ((start_sample + i) as f64) / f64::from(STEM_SAMPLE_RATE)).sin())
+                    as f32;
+                [s, s]
+            })
+            .collect()
+    }
+
+    type MockQueueMap = Arc<Mutex<HashMap<u32, Vec<Result<LoopbackPacket, AudioError>>>>>;
+
+    #[derive(Clone)]
+    struct MockWorld {
+        processes: Arc<Mutex<Vec<ProcessIdentity>>>,
+        sessions: Arc<Mutex<Vec<AudioSessionRecord>>>,
+        queues: MockQueueMap,
+        denied_pids: Arc<Mutex<BTreeSet<u32>>>,
+        opened_calls: Arc<Mutex<Vec<(u32, LoopbackMode)>>>,
+    }
+
+    impl MockWorld {
+        fn new() -> Self {
+            Self {
+                processes: Arc::new(Mutex::new(Vec::new())),
+                sessions: Arc::new(Mutex::new(Vec::new())),
+                queues: Arc::new(Mutex::new(HashMap::new())),
+                denied_pids: Arc::new(Mutex::new(BTreeSet::new())),
+                opened_calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn push_packet(&self, pid: u32, pkt: LoopbackPacket) {
+            self.queues
+                .lock()
+                .unwrap()
+                .entry(pid)
+                .or_default()
+                .push(Ok(pkt));
+        }
+
+        fn push_invalidation(&self, pid: u32) {
+            self.queues
+                .lock()
+                .unwrap()
+                .entry(pid)
+                .or_default()
+                .push(Err(AudioError::DeviceInvalidated));
+        }
+    }
+
+    struct MockStream {
+        pid: u32,
+        mode: LoopbackMode,
+        queues: MockQueueMap,
+        stopped: bool,
+    }
+
+    impl LoopbackStream for MockStream {
+        fn target_pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn mode(&self) -> LoopbackMode {
+            self.mode
+        }
+
+        fn drain_packets(&mut self, out: &mut Vec<LoopbackPacket>) -> Result<(), AudioError> {
+            let mut map = self.queues.lock().unwrap();
+            let Some(list) = map.get_mut(&self.pid) else {
+                return Ok(());
+            };
+            for item in std::mem::take(list) {
+                out.push(item?);
+            }
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            self.stopped = true;
+        }
+    }
+
+    struct MockBackend(MockWorld);
+
+    impl ProcessAudioBackend for MockBackend {
+        fn open_process_tree(
+            &mut self,
+            target_pid: u32,
+            mode: LoopbackMode,
+        ) -> Result<Box<dyn LoopbackStream>, AudioError> {
+            self.0.opened_calls.lock().unwrap().push((target_pid, mode));
+            if self.0.denied_pids.lock().unwrap().contains(&target_pid) {
+                return Err(AudioError::AccessDenied { target_pid });
+            }
+            Ok(Box::new(MockStream {
+                pid: target_pid,
+                mode,
+                queues: Arc::clone(&self.0.queues),
+                stopped: false,
+            }))
+        }
+    }
+
+    struct MockDirectory(MockWorld);
+
+    impl SessionDirectory for MockDirectory {
+        fn snapshot_os(&self) -> OsEvidence {
+            OsEvidence {
+                product_name: "Windows Synthetic Test".to_string(),
+                display_version: "24H2".to_string(),
+                build_number: "26100".to_string(),
+                ubr: 1,
+                arch: "x86_64".to_string(),
+            }
+        }
+
+        fn snapshot_endpoints(&self) -> Result<Vec<EndpointMetadata>, AudioError> {
+            Ok(vec![EndpointMetadata {
+                id: "{ep-a}".to_string(),
+                name: "Test Headset Game".to_string(),
+                sample_rate: 48_000,
+                channels: 2,
+                bits_per_sample: 32,
+                is_float: true,
+                is_default_console: true,
+                is_default_comms: false,
+                driver_info: Some("Synthetic Test Driver".to_string()),
+            }])
+        }
+
+        fn snapshot_processes(&self) -> Result<Vec<ProcessIdentity>, AudioError> {
+            Ok(self.0.processes.lock().unwrap().clone())
+        }
+
+        fn snapshot_active_sessions(&self) -> Result<Vec<AudioSessionRecord>, AudioError> {
+            Ok(self.0.sessions.lock().unwrap().clone())
+        }
+    }
+
+    fn mk_proc(pid: u32, ppid: Option<u32>, exe: &str, created: u64) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            creation_time_100ns: created,
+            exe_name: exe.to_string(),
+            exe_path: Some(format!("C:\\Test\\{exe}")),
+            parent_pid: ppid,
+        }
+    }
+
+    fn mk_sess(proc: ProcessIdentity) -> AudioSessionRecord {
+        AudioSessionRecord {
+            endpoint_id: "{ep-a}".to_string(),
+            endpoint_name: "Test Headset Game".to_string(),
+            process: proc,
+            state: AudioSessionState::Active,
+            is_system_sounds: false,
+            is_uwp_host: false,
+        }
+    }
+
+    #[test]
+    fn coordinator_zero_allocation_when_disabled_or_idle() {
+        let world = MockWorld::new();
+        let origin = 1_000_000_000_i64;
+        let mut coord = ProcessIsolationCoordinator::new(
+            MockBackend(world.clone()),
+            MockDirectory(world.clone()),
+            CategoryPolicy::default(),
+            BTreeSet::new(), // All categories disabled
+            DesktopAllMode::Disabled,
+            origin,
+        );
+        let game = mk_proc(10, None, "cs2.exe", 10);
+        *world.processes.lock().unwrap() = vec![game.clone()];
+        *world.sessions.lock().unwrap() = vec![mk_sess(game)];
+
+        coord.reconcile(origin).expect("reconcile");
+        assert_eq!(coord.active_stream_count(), 0);
+        assert!(world.opened_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn coordinator_isolates_four_apps_recovers_restart_and_invalidation_and_sums_multi_browser() {
+        let world = MockWorld::new();
+        let origin = 10_000_000_000_i64;
+        let mut enabled: BTreeSet<AudioTrackCategory> = AudioTrackCategory::ISOLATED_APP_CATEGORIES
+            .into_iter()
+            .collect();
+        enabled.insert(AudioTrackCategory::DesktopAll);
+
+        let policy = CategoryPolicy {
+            self_pid: Some(9000),
+            ..CategoryPolicy::default()
+        };
+        let mut coord = ProcessIsolationCoordinator::new(
+            MockBackend(world.clone()),
+            MockDirectory(world.clone()),
+            policy,
+            enabled,
+            DesktopAllMode::ExcludeSelfProcessTree { self_pid: 9000 },
+            origin,
+        );
+
+        let game = mk_proc(10, None, "VALORANT-Win64-Shipping.exe", 100);
+        let chat_v1 = mk_proc(11, None, "Discord.exe", 110);
+        let chrome = mk_proc(12, None, "chrome.exe", 120);
+        let firefox = mk_proc(13, None, "firefox.exe", 125);
+        let music = mk_proc(14, None, "Spotify.exe", 130);
+        let uncat = mk_proc(15, None, "soundboard.exe", 135);
+
+        *world.processes.lock().unwrap() = vec![
+            game.clone(),
+            chat_v1.clone(),
+            chrome.clone(),
+            firefox.clone(),
+            music.clone(),
+            uncat.clone(),
+        ];
+        *world.sessions.lock().unwrap() = vec![
+            mk_sess(game.clone()),
+            mk_sess(chat_v1),
+            mk_sess(chrome.clone()),
+            mk_sess(firefox.clone()),
+            mk_sess(music.clone()),
+            mk_sess(uncat.clone()),
+        ];
+
+        coord.reconcile(origin).expect("initial reconcile");
+        // 1 Game + 1 Chat + 2 Browsers (Chrome+Firefox) + 1 Music + 1 DesktopAll(self-excluded) = 6.
+        assert_eq!(coord.active_stream_count(), 6);
+        assert!(coord.manifest().uncategorized_in_desktop);
+        assert_eq!(
+            coord.manifest().uncategorized_processes,
+            vec!["soundboard.exe"]
+        );
+
+        // Push 10 ticks (100 ms) of distinct tones: Game=430Hz, Chat=710Hz, Chrome=1010Hz,
+        // Firefox=1210Hz, Music=1490Hz.
+        for t in 0..10_usize {
+            let pts = origin + (t as i64) * STEM_FRAME_HNS;
+            let sample_off = t * STEM_FRAME_SAMPLES;
+            for &(pid, hz) in &[
+                (10_u32, 430.0),
+                (11, 710.0),
+                (12, 1010.0),
+                (13, 1210.0),
+                (14, 1490.0),
+            ] {
+                world.push_packet(
+                    pid,
+                    LoopbackPacket {
+                        pts_qpc_hns: pts,
+                        frames: sine_block(hz, 0.25, sample_off, STEM_FRAME_SAMPLES),
+                        silent_frame_count: STEM_FRAME_SAMPLES,
+                        is_silent: false,
+                        is_discontinuity: false,
+                        is_timestamp_error: false,
+                    },
+                );
+            }
+        }
+        let mut emitted = Vec::new();
+        coord.poll_and_emit(origin + 10 * STEM_FRAME_HNS, &mut emitted);
+
+        let collect_cat = |frames: &[StemFrame], cat: AudioTrackCategory| -> Vec<[f32; 2]> {
+            frames
+                .iter()
+                .filter(|f| f.category == cat)
+                .flat_map(|f| f.pcm_48k_stereo_f32.iter().copied())
+                .collect()
+        };
+
+        let game_pcm = collect_cat(&emitted, AudioTrackCategory::Game);
+        assert_eq!(game_pcm.len(), 4800);
+        assert!((measure_tone(&game_pcm, 430.0) - 0.25).abs() < 0.005);
+        assert!(measure_tone(&game_pcm, 710.0) < 0.001);
+
+        // Multi-app Browsers stem must contain BOTH Chrome (1010 Hz) and Firefox (1210 Hz), zero Chat.
+        let web_pcm = collect_cat(&emitted, AudioTrackCategory::Browsers);
+        assert!((measure_tone(&web_pcm, 1010.0) - 0.25).abs() < 0.005);
+        assert!((measure_tone(&web_pcm, 1210.0) - 0.25).abs() < 0.005);
+        assert!(measure_tone(&web_pcm, 710.0) < 0.001);
+
+        // Simulate Discord exit + restart (`11` -> `21`) AND device invalidation on Game (`10`).
+        let chat_v2 = mk_proc(21, None, "Discord.exe", 500);
+        *world.processes.lock().unwrap() = vec![
+            game.clone(),
+            chat_v2.clone(),
+            chrome.clone(),
+            firefox.clone(),
+            music.clone(),
+            uncat.clone(),
+        ];
+        *world.sessions.lock().unwrap() = vec![
+            mk_sess(game),
+            mk_sess(chat_v2),
+            mk_sess(chrome),
+            mk_sess(firefox),
+            mk_sess(music),
+            mk_sess(uncat),
+        ];
+        coord
+            .reconcile(origin + 12 * STEM_FRAME_HNS)
+            .expect("restart reconcile");
+        assert_eq!(coord.manifest().telemetry.restarts_recovered, 1);
+
+        // Trigger endpoint invalidation on Game PID 10 -> coordinator must reopen transparently.
+        world.push_invalidation(10);
+        emitted.clear();
+        coord.poll_and_emit(origin + 13 * STEM_FRAME_HNS, &mut emitted);
+        assert_eq!(coord.manifest().telemetry.device_swaps_recovered, 1);
+        assert_eq!(coord.active_stream_count(), 6);
+
+        coord.stop_all();
+        assert_eq!(coord.active_stream_count(), 0);
+    }
+
+    #[test]
+    fn coordinator_degrades_gracefully_on_access_denied_ppl_process() {
+        let world = MockWorld::new();
+        let origin = 500_000_000_i64;
+        world.denied_pids.lock().unwrap().insert(777);
+
+        let val = mk_proc(777, None, "VALORANT-Win64-Shipping.exe", 100);
+        *world.processes.lock().unwrap() = vec![val.clone()];
+        *world.sessions.lock().unwrap() = vec![mk_sess(val)];
+
+        let mut enabled = BTreeSet::new();
+        enabled.insert(AudioTrackCategory::Game);
+
+        let mut coord = ProcessIsolationCoordinator::new(
+            MockBackend(world.clone()),
+            MockDirectory(world),
+            CategoryPolicy::default(),
+            enabled,
+            DesktopAllMode::Disabled,
+            origin,
+        );
+        coord
+            .reconcile(origin)
+            .expect("reconcile must not crash on E_ACCESSDENIED");
+        assert_eq!(coord.active_stream_count(), 0);
+        assert!(matches!(
+            coord.manifest().categories[&AudioTrackCategory::Game].confidence,
+            SourceConfidence::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn host_session_directory_readonly_smoke_test() {
+        // Safe read-only OS/process/endpoint inventory test on the Windows build machine.
+        // Never plays audio, opens a mic, or modifies audio routing.
+        let dir = WasapiSessionDirectory;
+        let os = dir.snapshot_os();
+        assert!(!os.build_number.is_empty(), "OS build should be populated");
+        let procs = dir.snapshot_processes().expect("ToolHelp process snapshot");
+        let my_pid = WasapiSessionDirectory::current_pid();
+        assert!(
+            procs
+                .iter()
+                .any(|p| p.pid == my_pid && p.creation_time_100ns > 0),
+            "current process PID {my_pid} should have non-zero creation_time_100ns via PROCESS_QUERY_LIMITED_INFORMATION"
+        );
+        let _endpoints = dir.snapshot_endpoints().expect("WASAPI endpoint inventory");
+        let _sessions = dir
+            .snapshot_active_sessions()
+            .expect("WASAPI multi-endpoint session inventory");
+    }
+
+    #[test]
+    fn host_topology_watcher_starts_and_stops_cleanly() {
+        let watcher = WasapiTopologyWatcher::start().expect("start topology watcher");
+        let mut events = Vec::new();
+        watcher.drain_events(&mut events);
+        drop(watcher);
+    }
+
+    #[test]
+    fn host_process_loopback_activates_silent_self_process_without_heap_corruption() {
+        // Exercises the real `ManuallyDrop<PROPVARIANT>` + `ActivateAudioInterfaceAsync` +
+        // `IAgileObject` + explicit 48 kHz f32 `EVENTCALLBACK` path on the silent test process.
+        // Zero audio is rendered, zero microphones are opened, and zero system routing changes.
+        let mut backend = WasapiProcessLoopbackBackend;
+        let my_pid = WasapiSessionDirectory::current_pid();
+        let mut stream = backend
+            .open_process_tree(my_pid, LoopbackMode::IncludeProcessTree)
+            .expect("process loopback activation on silent self PID should succeed");
+        thread::sleep(Duration::from_millis(35));
+        let mut packets = Vec::new();
+        stream
+            .drain_packets(&mut packets)
+            .expect("drain_packets should succeed on active stream");
+        for pkt in &packets {
+            if !pkt.is_timestamp_error {
+                assert!(pkt.pts_qpc_hns > 0, "valid QPC timestamp must be positive");
+            }
+            for &[l, r] in &pkt.frames {
+                assert!(
+                    l.abs() < 1e-6 && r.abs() < 1e-6,
+                    "silent self PID must emit silence"
+                );
+            }
+        }
+        stream.stop();
+    }
+
+    #[test]
+    fn loopback_try_send_drop_marks_next_packet_discontinuity_and_tracks_drops() {
+        let (tx, rx) = mpsc::sync_channel::<StreamMessage>(2);
+        let dropped = std::sync::atomic::AtomicU64::new(0);
+        let mut pending_disc = false;
+
+        let make_pkt = |pts: i64| LoopbackPacket {
+            pts_qpc_hns: pts,
+            frames: vec![[0.1_f32, 0.1_f32]; 48],
+            silent_frame_count: 48,
+            is_silent: false,
+            is_discontinuity: false,
+            is_timestamp_error: false,
+        };
+
+        // Fill capacity (2), then saturate with 2 overflow packets (must drop non-blockingly).
+        enqueue_loopback_packet(&tx, make_pkt(100), &mut pending_disc, &dropped);
+        enqueue_loopback_packet(&tx, make_pkt(200), &mut pending_disc, &dropped);
+        enqueue_loopback_packet(&tx, make_pkt(300), &mut pending_disc, &dropped);
+        enqueue_loopback_packet(&tx, make_pkt(400), &mut pending_disc, &dropped);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert!(pending_disc);
+
+        // Drain 1 slot and enqueue next packet: it MUST carry `is_discontinuity = true`!
+        let _ = rx.try_recv().unwrap();
+        enqueue_loopback_packet(&tx, make_pkt(500), &mut pending_disc, &dropped);
+        assert!(!pending_disc);
+        let _ = rx.try_recv().unwrap(); // pts 200
+        match rx.try_recv().unwrap() {
+            StreamMessage::Packet(pkt) => {
+                assert_eq!(pkt.pts_qpc_hns, 500);
+                assert!(
+                    pkt.is_discontinuity,
+                    "first packet after bounded try_send drop must carry discontinuity flag"
+                );
+            }
+            StreamMessage::Invalidated => panic!("unexpected invalidated"),
+        }
+    }
+
+    #[test]
+    fn loopback_invalidation_flag_survives_full_packet_channel() {
+        let (tx, rx) = mpsc::sync_channel::<StreamMessage>(1);
+        let dropped = std::sync::atomic::AtomicU64::new(0);
+        let mut pending_disc = false;
+        enqueue_loopback_packet(
+            &tx,
+            LoopbackPacket {
+                pts_qpc_hns: 100,
+                frames: Vec::new(),
+                silent_frame_count: 48,
+                is_silent: true,
+                is_discontinuity: false,
+                is_timestamp_error: false,
+            },
+            &mut pending_disc,
+            &dropped,
+        );
+        // Channel is now 100% full, so `try_send(Invalidated)` fails, but atomic flag persists.
+        let invalidated_flag = Arc::new(AtomicBool::new(true));
+        assert!(tx.try_send(StreamMessage::Invalidated).is_err());
+
+        let mut stream = WasapiProcessLoopbackStream {
+            target_pid: 42,
+            mode: LoopbackMode::IncludeProcessTree,
+            rx,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            invalidated_flag,
+            dropped_packets: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            stop_event: Arc::new(SignalEvent::new(true).unwrap()),
+            join: None,
+        };
+        let mut out = Vec::new();
+        let res = stream.drain_packets(&mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(res, Err(AudioError::DeviceInvalidated)));
+        assert_eq!(stream.dropped_packets(), 0);
+    }
+
+    #[test]
+    fn coordinator_accumulates_dropped_packets_monotonically_across_invalidation() {
+        struct DropReportingStream {
+            pid: u32,
+            drops: u64,
+            invalidate_once: bool,
+        }
+        impl LoopbackStream for DropReportingStream {
+            fn target_pid(&self) -> u32 {
+                self.pid
+            }
+            fn mode(&self) -> LoopbackMode {
+                LoopbackMode::IncludeProcessTree
+            }
+            fn drain_packets(&mut self, _out: &mut Vec<LoopbackPacket>) -> Result<(), AudioError> {
+                if self.invalidate_once {
+                    self.invalidate_once = false;
+                    Err(AudioError::DeviceInvalidated)
+                } else {
+                    Ok(())
+                }
+            }
+            fn dropped_packets(&self) -> u64 {
+                self.drops
+            }
+            fn stop(&mut self) {}
+        }
+
+        struct DropBackend {
+            opens: usize,
+        }
+        impl ProcessAudioBackend for DropBackend {
+            fn open_process_tree(
+                &mut self,
+                target_pid: u32,
+                _mode: LoopbackMode,
+            ) -> Result<Box<dyn LoopbackStream>, AudioError> {
+                self.opens += 1;
+                match self.opens {
+                    1 => Ok(Box::new(DropReportingStream {
+                        pid: target_pid,
+                        drops: 7,
+                        invalidate_once: true,
+                    })),
+                    2 => Ok(Box::new(DropReportingStream {
+                        pid: target_pid,
+                        drops: 4,
+                        invalidate_once: true,
+                    })),
+                    _ => Err(AudioError::DeviceInvalidated),
+                }
+            }
+        }
+
+        let world = MockWorld::new();
+        let proc = mk_proc(500, Some(1), "discord.exe", 1);
+        world.processes.lock().unwrap().push(proc.clone());
+        world.sessions.lock().unwrap().push(mk_sess(proc));
+        let mut enabled = BTreeSet::new();
+        enabled.insert(AudioTrackCategory::VoiceChat);
+        let mut coord = ProcessIsolationCoordinator::new(
+            DropBackend { opens: 0 },
+            MockDirectory(world),
+            CategoryPolicy::default(),
+            enabled,
+            DesktopAllMode::Disabled,
+            0,
+        );
+        coord.reconcile(0).unwrap();
+
+        let mut frames = Vec::new();
+        // First poll sees 7 drops + invalidation #1 -> reopens stream cleanly.
+        coord.poll_and_emit(10 * STEM_FRAME_HNS, &mut frames);
+        assert_eq!(coord.manifest().telemetry.invalidation_count, 1);
+        assert_eq!(coord.manifest().telemetry.device_swaps_recovered, 1);
+        assert_eq!(coord.manifest().telemetry.dropped_packets, 7);
+
+        // Second poll sees 4 more drops + invalidation #2 where reopen fails -> invalidation_count
+        // still increments monotonically to 2 while device_swaps_recovered stays 1.
+        coord.poll_and_emit(20 * STEM_FRAME_HNS, &mut frames);
+        assert_eq!(coord.manifest().telemetry.invalidation_count, 2);
+        assert_eq!(coord.manifest().telemetry.device_swaps_recovered, 1);
+        assert_eq!(coord.manifest().telemetry.dropped_packets, 11);
+    }
+}

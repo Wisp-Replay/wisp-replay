@@ -1,0 +1,906 @@
+//! Native Windows capture source enumeration (Discord-style Applications + Screens with live
+//! preview thumbnails) and native MP4 clip thumbnail extraction via `IShellItemImageFactory`.
+//!
+//! Strictly read-only Win32/DWM/Shell APIs: zero DLL injection, zero process memory reading,
+//! zero hooks.
+
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+
+use replay_core::{CaptureSourceKind, CaptureSourcePreview, CaptureTarget, PreviewImage};
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, SIZE,
+};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GdiFlush, GetDC, GetDIBits,
+    GetMonitorInfoW, GetObjectW, HALFTONE, HBITMAP, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MONITORINFOEXW, MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
+    SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::{
+    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
+    SIIGBF_THUMBNAILONLY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
+};
+use windows_core::{BOOL, PCWSTR, PWSTR};
+
+const THUMB_W: i32 = 320;
+const THUMB_H: i32 = 180;
+const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+const MAX_WINDOW_SOURCES: usize = 16;
+
+/// Lightweight connected monitor descriptor (fast enumeration with zero bitmap capture).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub device_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+fn enum_monitors() -> Vec<MonitorEntry> {
+    let mut monitors: Vec<MonitorEntry> = Vec::new();
+    // SAFETY: Standard Win32 `EnumDisplayMonitors` with stack `Vec` pointer.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitors_cb),
+            LPARAM((&raw mut monitors) as isize),
+        );
+    }
+    monitors
+}
+
+fn enum_visible_windows(self_pid: u32) -> Vec<WindowEntry> {
+    let mut ctx = EnumWinCtx {
+        self_pid,
+        entries: Vec::new(),
+    };
+    // SAFETY: Standard Win32 `EnumWindows` with stack context pointer.
+    unsafe {
+        let _ = EnumWindows(Some(enum_windows_cb), LPARAM((&raw mut ctx) as isize));
+    }
+    ctx.entries
+}
+
+/// Enumerate all connected Windows monitors quickly (no thumbnail capture) for UI pickers
+/// and diagnostics reports.
+#[must_use]
+pub fn list_monitors_info() -> Vec<MonitorInfo> {
+    enum_monitors()
+        .into_iter()
+        .enumerate()
+        .map(|(index, m)| MonitorInfo {
+            index,
+            device_name: m.device_name,
+            width: (m.rect.right - m.rect.left).max(0) as u32,
+            height: (m.rect.bottom - m.rect.top).max(0) as u32,
+            is_primary: m.is_primary,
+        })
+        .collect()
+}
+
+/// Detailed connected display topology snapshot for beta startup & diagnostics reports.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonitorDiagInfo {
+    pub index: usize,
+    pub device_name: String,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub refresh_hz: u32,
+    pub dpi_scale_pct: u32,
+    pub hdr_active: bool,
+    pub is_primary: bool,
+}
+
+/// Enumerate all connected Windows monitors with logical/physical resolution, refresh rate (Hz),
+/// effective DPI scaling %, and active HDR state for beta diagnostics & startup logging.
+#[must_use]
+pub fn list_monitors_diag_info() -> Vec<MonitorDiagInfo> {
+    enum_monitors()
+        .into_iter()
+        .enumerate()
+        .map(|(index, m)| {
+            let logical_width = (m.rect.right - m.rect.left).max(0) as u32;
+            let logical_height = (m.rect.bottom - m.rect.top).max(0) as u32;
+            let mut devmode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let dev_w: Vec<u16> = OsStr::new(&m.device_name)
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let (physical_width, physical_height, refresh_hz) =
+                // SAFETY: `DEVMODEW::dmSize` is initialized and `dev_w` is NUL-terminated UTF-16.
+                if unsafe {
+                    EnumDisplaySettingsW(PCWSTR(dev_w.as_ptr()), ENUM_CURRENT_SETTINGS, &mut devmode)
+                }
+                .as_bool()
+                {
+                    (
+                        if devmode.dmPelsWidth > 0 {
+                            devmode.dmPelsWidth
+                        } else {
+                            logical_width
+                        },
+                        if devmode.dmPelsHeight > 0 {
+                            devmode.dmPelsHeight
+                        } else {
+                            logical_height
+                        },
+                        devmode.dmDisplayFrequency,
+                    )
+                } else {
+                    (logical_width, logical_height, 0)
+                };
+            let mut dpi_x = 96_u32;
+            let mut dpi_y = 96_u32;
+            // SAFETY: Valid `HMONITOR` collected from `EnumDisplayMonitors`.
+            let _ = unsafe { GetDpiForMonitor(m.hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+            let dpi_scale_pct = ((dpi_x.max(96) * 100) + 48) / 96;
+            let hdr_active = crate::d3d11::is_monitor_hdr(Some(m.hmon));
+            MonitorDiagInfo {
+                index,
+                device_name: m.device_name,
+                logical_width,
+                logical_height,
+                physical_width,
+                physical_height,
+                refresh_hz,
+                dpi_scale_pct,
+                hdr_active,
+                is_primary: m.is_primary,
+            }
+        })
+        .collect()
+}
+
+/// Fast list of visible open desktop application windows as `(exe_name, window_title)` pairs
+/// (zero thumbnail screenshots, `< 2 ms`). Used by the Audio Custom App Assignment picker.
+#[must_use]
+pub fn list_visible_app_processes() -> Vec<(String, String)> {
+    enum_visible_windows(unsafe { GetCurrentProcessId() })
+        .into_iter()
+        .map(|w| (w.exe_name, w.title))
+        .collect()
+}
+
+/// Candidate captured/fullscreen game process detected via read-only Win32 window queries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveGameCandidate {
+    pub pid: u32,
+    pub creation_time_100ns: u64,
+    pub exe_name: String,
+}
+
+fn query_process_creation_time_100ns(pid: u32) -> u64 {
+    // SAFETY: Strictly read-only `PROCESS_QUERY_LIMITED_INFORMATION` + `GetProcessTimes`.
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return 0;
+    };
+    let mut created = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if ok.is_ok() {
+        (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
+    } else {
+        0
+    }
+}
+
+/// Returns `true` if `pid` is still running and (when non-zero) matches `creation_time_100ns`.
+#[must_use]
+pub fn is_process_key_alive(pid: u32, creation_time_100ns: u64) -> bool {
+    const STILL_ACTIVE: u32 = 259;
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: Strictly read-only `PROCESS_QUERY_LIMITED_INFORMATION` handle.
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut exit_code = 0_u32;
+    let code_ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok();
+    let mut created = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let time_ok =
+        unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) }.is_ok();
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if !code_ok || exit_code != STILL_ACTIVE {
+        return false;
+    }
+    if creation_time_100ns != 0 && time_ok {
+        let actual = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        return actual == creation_time_100ns;
+    }
+    true
+}
+
+/// Detect the currently captured window process (`WindowTitleContains`) or a borderless/fullscreen
+/// foreground application process (`PrimaryMonitor`/`MonitorIndex`) for automatic `Game` stem
+/// classification in 7-track audio mode. Strictly read-only Win32 calls (zero injection).
+#[must_use]
+pub fn detect_active_game_candidate(target: &CaptureTarget) -> Option<ActiveGameCandidate> {
+    let self_pid = unsafe { GetCurrentProcessId() };
+    match target {
+        CaptureTarget::WindowTitleContains(needle) => {
+            let needle_lower = needle.trim().to_ascii_lowercase();
+            if needle_lower.is_empty() {
+                return None;
+            }
+            let win = enum_visible_windows(self_pid)
+                .into_iter()
+                .find(|w| w.title.to_ascii_lowercase().contains(&needle_lower))?;
+            let mut pid = 0_u32;
+            unsafe {
+                let _ = GetWindowThreadProcessId(win.hwnd, Some(&mut pid));
+            }
+            if pid == 0 || pid == self_pid {
+                return None;
+            }
+            Some(ActiveGameCandidate {
+                pid,
+                creation_time_100ns: query_process_creation_time_100ns(pid),
+                exe_name: win.exe_name.to_ascii_lowercase(),
+            })
+        }
+        CaptureTarget::PrimaryMonitor | CaptureTarget::MonitorIndex(_) => {
+            // SAFETY: Read-only foreground window + monitor bounds inspection.
+            let hwnd = unsafe { GetForegroundWindow() };
+            if hwnd.0.is_null() || unsafe { !IsWindowVisible(hwnd).as_bool() } {
+                return None;
+            }
+            if unsafe { IsIconic(hwnd).as_bool() } {
+                return None;
+            }
+            let mut pid = 0_u32;
+            unsafe {
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            if pid == 0 || pid == self_pid {
+                return None;
+            }
+            let mut win_rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err() {
+                return None;
+            }
+            let win_w = (win_rect.right - win_rect.left).max(0);
+            let win_h = (win_rect.bottom - win_rect.top).max(0);
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { !GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+                return None;
+            }
+            let mon_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
+            let mon_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
+            // Match exclusive fullscreen or borderless fullscreen windows covering >= 90% of screen.
+            if win_w * 10 < mon_w * 9 || win_h * 10 < mon_h * 9 {
+                return None;
+            }
+            let exe_name = query_process_basename(pid)?.to_ascii_lowercase();
+            Some(ActiveGameCandidate {
+                pid,
+                creation_time_100ns: query_process_creation_time_100ns(pid),
+                exe_name,
+            })
+        }
+    }
+}
+
+/// Enumerate all connected monitors and visible open application windows, each with a crisp
+/// 16:9 RGBA preview thumbnail (`320 × 180`).
+#[must_use]
+pub fn list_capture_sources_with_previews() -> Vec<CaptureSourcePreview> {
+    let mut out = Vec::new();
+    out.extend(enumerate_screen_previews());
+    out.extend(enumerate_window_previews());
+    out
+}
+
+struct StaComGuard {
+    should_uninit: bool,
+}
+
+impl StaComGuard {
+    fn enter() -> Self {
+        // SAFETY: Initializes STA COM on the current worker thread for Shell thumbnail handlers.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let should_uninit = hr.is_ok() && hr != RPC_E_CHANGED_MODE;
+        Self { should_uninit }
+    }
+}
+
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Balances `CoInitializeEx` on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Extract a hardware-accelerated video thumbnail for a saved `.mp4` clip using Windows Shell's
+/// native `IShellItemImageFactory` (zero external `ffmpeg` dependency).
+#[must_use]
+pub fn extract_video_thumbnail(path: &Path, width: u32, height: u32) -> Option<PreviewImage> {
+    let _sta = StaComGuard::enter();
+    let abs_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // Strip `\\?\` extended prefix if present so Shell parsing always succeeds cleanly.
+    let path_str = abs_path.to_string_lossy();
+    let clean = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+    let wide: Vec<u16> = OsStr::new(clean).encode_wide().chain(Some(0)).collect();
+
+    // SAFETY: Standard Shell COM query for a file's `IShellItemImageFactory`.
+    let factory: IShellItemImageFactory =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.ok()?;
+
+    let size = SIZE {
+        cx: width.clamp(64, 640) as i32,
+        cy: height.clamp(36, 360) as i32,
+    };
+
+    // First try video thumbnail extraction (`SIIGBF_THUMBNAILONLY`), falling back to general image.
+    let hbmp = unsafe { factory.GetImage(size, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK) }
+        .or_else(|_| unsafe { factory.GetImage(size, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK) })
+        .ok()?;
+
+    let img = hbitmap_to_preview_image(hbmp);
+    // SAFETY: Caller owns the `HBITMAP` returned by `IShellItemImageFactory::GetImage`.
+    unsafe {
+        let _ = DeleteObject(hbmp.into());
+    }
+    img
+}
+
+// ── Monitor Enumeration & Preview ────────────────────────────────────────────────────────────
+
+struct MonitorEntry {
+    hmon: HMONITOR,
+    rect: RECT,
+    is_primary: bool,
+    device_name: String,
+}
+
+unsafe extern "system" fn enum_monitors_cb(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = unsafe { &mut *(lparam.0 as *mut Vec<MonitorEntry>) };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(hmon, (&raw mut info.monitorInfo)) }.as_bool() {
+        let nul = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let name = String::from_utf16_lossy(&info.szDevice[..nul]);
+        list.push(MonitorEntry {
+            hmon,
+            rect: info.monitorInfo.rcMonitor,
+            is_primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            device_name: name,
+        });
+    }
+    BOOL(1)
+}
+
+fn enumerate_screen_previews() -> Vec<CaptureSourcePreview> {
+    enum_monitors()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let w = (m.rect.right - m.rect.left).max(1);
+            let h = (m.rect.bottom - m.rect.top).max(1);
+            let title = if m.is_primary {
+                format!("Display {} (Primary)", idx + 1)
+            } else {
+                format!("Display {}", idx + 1)
+            };
+            let subtitle = format!("{}x{} · {}", w, h, m.device_name);
+            let target = if m.is_primary {
+                CaptureTarget::PrimaryMonitor
+            } else {
+                CaptureTarget::MonitorIndex(idx)
+            };
+            let thumbnail = capture_screen_rect_thumb(m.rect);
+            CaptureSourcePreview {
+                id: format!("screen:{idx}"),
+                kind: CaptureSourceKind::Screen,
+                title,
+                subtitle,
+                target,
+                thumbnail,
+            }
+        })
+        .collect()
+}
+
+fn capture_screen_rect_thumb(rect: RECT) -> Option<PreviewImage> {
+    let src_w = rect.right - rect.left;
+    let src_h = rect.bottom - rect.top;
+    if src_w <= 0 || src_h <= 0 {
+        return None;
+    }
+
+    // SAFETY: Captures virtual desktop DC slice into a top-down 32-bit DIB, freeing all GDI handles.
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let img = stretch_dc_to_thumb(screen_dc, rect.left, rect.top, src_w, src_h);
+        let _ = ReleaseDC(None, screen_dc);
+        img
+    }
+}
+
+// ── Window Enumeration & Preview ─────────────────────────────────────────────────────────────
+
+struct WindowEntry {
+    hwnd: HWND,
+    title: String,
+    exe_name: String,
+    rect: RECT,
+}
+
+struct EnumWinCtx {
+    self_pid: u32,
+    entries: Vec<WindowEntry>,
+}
+
+unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut EnumWinCtx) };
+    if ctx.entries.len() >= MAX_WINDOW_SOURCES {
+        return BOOL(0);
+    }
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return BOOL(1);
+    }
+
+    // Skip DWM-cloaked background UWP apps.
+    let mut cloaked: u32 = 0;
+    let dwm_res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if dwm_res.is_ok() && cloaked != 0 {
+        return BOOL(1);
+    }
+
+    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+    if title_len <= 0 {
+        return BOOL(1);
+    }
+    let mut buf = vec![0_u16; (title_len as usize) + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&buf[..copied as usize])
+        .trim()
+        .to_string();
+    if title.is_empty()
+        || title == "Program Manager"
+        || title == "Windows Input Experience"
+        || title == "Wisp"
+        || title == "Wisp HUD"
+        || title == "Wisp Notification"
+        || title == "Instant Replay"
+    {
+        return BOOL(1);
+    }
+
+    let mut pid = 0_u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == ctx.self_pid || pid == 0 {
+        return BOOL(1);
+    }
+
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return BOOL(1);
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w < 160 || h < 100 {
+        return BOOL(1);
+    }
+
+    let exe_name = query_process_basename(pid).unwrap_or_else(|| "Application".into());
+    ctx.entries.push(WindowEntry {
+        hwnd,
+        title,
+        exe_name,
+        rect,
+    });
+    BOOL(1)
+}
+
+fn query_process_basename(pid: u32) -> Option<String> {
+    // SAFETY: Strictly read-only `PROCESS_QUERY_LIMITED_INFORMATION` metadata query (no memory read).
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = vec![0_u16; 512];
+    let mut len = buf.len() as u32;
+    let res = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    res.ok()?;
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    Path::new(&full)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+}
+
+fn enumerate_window_previews() -> Vec<CaptureSourcePreview> {
+    enum_visible_windows(unsafe { GetCurrentProcessId() })
+        .into_iter()
+        .map(|w| {
+            let width = (w.rect.right - w.rect.left).max(1);
+            let height = (w.rect.bottom - w.rect.top).max(1);
+            let thumbnail = capture_window_thumb(w.hwnd, w.rect);
+            let subtitle = format!("{} · {}x{}", w.exe_name, width, height);
+            let target = CaptureTarget::WindowTitleContains(w.title.clone());
+            CaptureSourcePreview {
+                id: format!("hwnd:{}", w.hwnd.0 as usize),
+                kind: CaptureSourceKind::Application,
+                title: w.title,
+                subtitle,
+                target,
+                thumbnail,
+            }
+        })
+        .collect()
+}
+
+fn capture_window_thumb(hwnd: HWND, rect: RECT) -> Option<PreviewImage> {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+
+    // SAFETY: Renders window snapshot into an offscreen compatible bitmap via `PrintWindow`
+    // (`PW_RENDERFULLCONTENT`), scales to `320×180`, and releases every GDI object cleanly.
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let src_dc = CreateCompatibleDC(Some(screen_dc));
+        let src_bmp = CreateCompatibleBitmap(screen_dc, w, h);
+        let old = SelectObject(src_dc, src_bmp.into());
+
+        let printed = PrintWindow(hwnd, src_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        let img = if printed {
+            stretch_dc_to_thumb(src_dc, 0, 0, w, h)
+        } else {
+            // Fallback to desktop region capture if the window declined `PrintWindow`.
+            stretch_dc_to_thumb(screen_dc, rect.left, rect.top, w, h)
+        };
+
+        SelectObject(src_dc, old);
+        let _ = DeleteObject(src_bmp.into());
+        let _ = DeleteDC(src_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        img
+    }
+}
+
+// ── GDI Scaling & DIB Conversion Helpers ─────────────────────────────────────────────────────
+
+/// Scale a source DC rectangle into a centered letterboxed `320 × 180` RGBA [`PreviewImage`].
+unsafe fn stretch_dc_to_thumb(
+    src_dc: HDC,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+) -> Option<PreviewImage> {
+    let mem_dc = unsafe { CreateCompatibleDC(Some(src_dc)) };
+    if mem_dc.is_invalid() {
+        return None;
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: THUMB_W,
+            biHeight: -THUMB_H, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let dib =
+        unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) };
+    let Ok(dib) = dib else {
+        unsafe {
+            let _ = DeleteDC(mem_dc);
+        }
+        return None;
+    };
+    if bits_ptr.is_null() {
+        unsafe {
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem_dc);
+        }
+        return None;
+    }
+
+    // Fill letterbox background with obsidian `#09090B` (BGRA: 0x0B, 0x09, 0x09, 0xFF).
+    let pixel_count = (THUMB_W as usize) * (THUMB_H as usize);
+    let bgra = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), pixel_count * 4) };
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px[0] = 11;
+        px[1] = 9;
+        px[2] = 9;
+        px[3] = 255;
+    }
+
+    let old = unsafe { SelectObject(mem_dc, dib.into()) };
+    unsafe {
+        let _ = SetStretchBltMode(mem_dc, HALFTONE);
+        let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
+    }
+
+    // Preserve aspect ratio inside `THUMB_W × THUMB_H`.
+    let scale = (THUMB_W as f64 / src_w as f64).min(THUMB_H as f64 / src_h as f64);
+    let dst_w = ((src_w as f64 * scale).round() as i32).clamp(1, THUMB_W);
+    let dst_h = ((src_h as f64 * scale).round() as i32).clamp(1, THUMB_H);
+    let dst_x = (THUMB_W - dst_w) / 2;
+    let dst_y = (THUMB_H - dst_h) / 2;
+
+    let ok = if dst_w == src_w && dst_h == src_h {
+        unsafe {
+            BitBlt(
+                mem_dc,
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                Some(src_dc),
+                src_x,
+                src_y,
+                SRCCOPY,
+            )
+        }
+        .is_ok()
+    } else {
+        unsafe {
+            StretchBlt(
+                mem_dc,
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                Some(src_dc),
+                src_x,
+                src_y,
+                src_w,
+                src_h,
+                SRCCOPY,
+            )
+        }
+        .as_bool()
+    };
+
+    let result = if ok {
+        // Ensure GDI has flushed all batched `StretchBlt` pixels into the DIB section memory.
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let mut rgba = Vec::with_capacity(pixel_count * 4);
+        for px in bgra.as_chunks::<4>().0 {
+            rgba.push(px[2]); // R
+            rgba.push(px[1]); // G
+            rgba.push(px[0]); // B
+            rgba.push(255); // opaque A
+        }
+        Some(PreviewImage {
+            width: THUMB_W as u32,
+            height: THUMB_H as u32,
+            rgba,
+        })
+    } else {
+        None
+    };
+
+    unsafe {
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem_dc);
+    }
+    result
+}
+
+fn hbitmap_to_preview_image(hbmp: HBITMAP) -> Option<PreviewImage> {
+    // SAFETY: Queries `BITMAP` dimensions and extracts top-down 32-bit BGRA scanlines via `GetDIBits`.
+    unsafe {
+        let mut bm = BITMAP::default();
+        let got = GetObjectW(
+            hbmp.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&raw mut bm).cast()),
+        );
+        if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+            return None;
+        }
+        let w = bm.bmWidth as usize;
+        let h = bm.bmHeight as usize;
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bm.bmWidth,
+                biHeight: -bm.bmHeight, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bgra = vec![0_u8; w * h * 4];
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let lines = GetDIBits(
+            screen_dc,
+            hbmp,
+            0,
+            bm.bmHeight as u32,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = ReleaseDC(None, screen_dc);
+        if lines == 0 {
+            return None;
+        }
+
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for px in bgra.as_chunks::<4>().0 {
+            rgba.push(px[2]);
+            rgba.push(px[1]);
+            rgba.push(px[0]);
+            rgba.push(255);
+        }
+        Some(PreviewImage {
+            width: w as u32,
+            height: h as u32,
+            rgba,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stretch_dc_to_thumb_scales_memory_dib_to_320x180_rgba() {
+        // Verify GDI scaling + `GdiFlush` + BGRA->RGBA conversion deterministically even on
+        // non-interactive WinStation desktops where `GetDC(None)` screen reads are isolated.
+        unsafe {
+            let src_dc = CreateCompatibleDC(None);
+            assert!(!src_dc.is_invalid());
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 640,
+                    biHeight: -360,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(Some(src_dc), &bmi, DIB_RGB_COLORS, &mut ptr, None, 0)
+                .expect("CreateDIBSection");
+            let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 640 * 360 * 4);
+            // Fill solid bright indigo-ish BGRA (B=241, G=102, R=99, A=255)
+            for px in slice.as_chunks_mut::<4>().0 {
+                px[0] = 241;
+                px[1] = 102;
+                px[2] = 99;
+                px[3] = 255;
+            }
+            let old = SelectObject(src_dc, dib.into());
+            let img = stretch_dc_to_thumb(src_dc, 0, 0, 640, 360).expect("scaled thumbnail");
+            SelectObject(src_dc, old);
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(src_dc);
+
+            assert_eq!(img.width, THUMB_W as u32);
+            assert_eq!(img.height, THUMB_H as u32);
+            assert_eq!(img.rgba.len(), (THUMB_W * THUMB_H * 4) as usize);
+            // Center pixel must match RGBA (99, 102, 241, 255)
+            let mid = ((90 * THUMB_W as usize) + 160) * 4;
+            assert!((i32::from(img.rgba[mid]) - 99).abs() <= 2);
+            assert!((i32::from(img.rgba[mid + 1]) - 102).abs() <= 2);
+            assert!((i32::from(img.rgba[mid + 2]) - 241).abs() <= 2);
+            assert_eq!(img.rgba[mid + 3], 255);
+        }
+    }
+
+    #[test]
+    fn enumerates_connected_monitors() {
+        let sources = list_capture_sources_with_previews();
+        let screens: Vec<_> = sources
+            .iter()
+            .filter(|s| s.kind == CaptureSourceKind::Screen)
+            .collect();
+        assert!(!screens.is_empty(), "expected at least one display monitor");
+        for scr in &screens {
+            if let Some(ref thumb) = scr.thumbnail {
+                assert_eq!(thumb.width, THUMB_W as u32);
+                assert_eq!(thumb.height, THUMB_H as u32);
+                assert_eq!(thumb.rgba.len(), (THUMB_W * THUMB_H * 4) as usize);
+            }
+        }
+    }
+}

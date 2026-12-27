@@ -1,0 +1,36 @@
+name: Windows Targeted Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Workspace crate to test (e.g., replay-app, replay-ui, wisp-install-common)"
+        required: true
+        default: "replay-app"
+      test_filter:
+        description: "Optional cargo test filter substring"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy crate
+        run: cargo clippy -p ${{ inputs.package }} --all-targets -- -D warnings
+      - name: Run targeted tests
+        shell: pwsh
+        run: |
+          if ("${{ inputs.test_filter }}".Trim()) {
+            cargo test -p "${{ inputs.package }}" "${{ inputs.test_filter }}" -- --nocapture
+          } else {
+            cargo test -p "${{ inputs.package }}"
+          }

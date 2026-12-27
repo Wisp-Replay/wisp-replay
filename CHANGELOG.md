@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to **Wisp Replay** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Open-source release of **Wisp Replay** (`Wisp-Replay/wisp-replay`) under `GPL-3.0-only`, with `crates/wisp-ipc` and `crates/wisp-install-common` licensed under `Apache-2.0`.
+- `crates/wisp-ipc` (`protocol_version = 1`): authenticated local loopback companion IPC protocol, atomic `<clip>.wisp.json` sidecar metadata (including QPC capture timing metadata), and `%LOCALAPPDATA%\Wisp\extensions\*.json` discovery.
+- `crates/replay-triggers`: zero-injection auto-clip triggers (CS2 Game State Integration local HTTP receiver and passive captured-frame highlight detection).
+- Modular `crates/replay-ui/src/views/` layout and *Settings → Extensions* panel for discovering and launching registered companion tools.
+- Native Windows installer and journaled in-place updater (`wisp-setup`, `wisp-maintenance`, `wisp-install-common`) with SHA-256 verification, atomic swap, and fail-closed rollback.
+- GitHub Releases auto-updater supporting `Stable` and `Public Preview` tracks.
+- Windows 10/11 hardware-accelerated Instant Replay (WGC/DXGI + NVENC/AMF/QSV + HDR-to-SDR), 7-track per-app WASAPI audio mixer with sandboxed VST3 effects, native DXVA clip player, lossless MP4 trimmer, and 1-click Discord `<10 MB` export.

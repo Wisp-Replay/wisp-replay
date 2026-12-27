@@ -1,0 +1,12 @@
+/target
+/dist/
+/clips/
+*.mp4
+*.mkv
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+__pycache__/
+*.pyc

@@ -1,0 +1,12 @@
+# Static anti-cheat zero-injection guard enforced by `cargo clippy -- -D warnings`.
+# Wisp strictly forbids DLL injection, process memory reads/writes, global hooks, and synthetic input.
+
+disallowed-methods = [
+    { path = "windows::Win32::System::Threading::CreateRemoteThread", reason = "Forbidden by zero-injection policy: no DLL injection.", allow-invalid = true },
+    { path = "windows::Win32::System::Threading::CreateRemoteThreadEx", reason = "Forbidden by zero-injection policy: no DLL injection.", allow-invalid = true },
+    { path = "windows::Win32::System::Diagnostics::Debug::ReadProcessMemory", reason = "Forbidden by zero-injection policy: no game process memory reads.", allow-invalid = true },
+    { path = "windows::Win32::System::Diagnostics::Debug::WriteProcessMemory", reason = "Forbidden by zero-injection policy: no game process memory writes.", allow-invalid = true },
+    { path = "windows::Win32::UI::WindowsAndMessaging::SetWindowsHookExW", reason = "Forbidden by zero-injection policy: no Windows hook injection.", allow-invalid = true },
+    { path = "windows::Win32::UI::WindowsAndMessaging::SetWindowsHookExA", reason = "Forbidden by zero-injection policy: no Windows hook injection.", allow-invalid = true },
+    { path = "windows::Win32::UI::Input::KeyboardAndMouse::SendInput", reason = "Forbidden by zero-injection policy: no synthetic gameplay input.", allow-invalid = true },
+]

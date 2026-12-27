@@ -1,0 +1,310 @@
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use wisp_ipc::{
+    ClipAudioTrackMeta, ClipBookmarkMeta, ClipClockMeta, ClipSidecar, CompanionAction,
+    CompanionClient, CompanionEnvelopeReq, CompanionEvent, CompanionRequest, CompanionResponse,
+    DaemonEndpointFile, ExtensionManifest, InstallFlavor, PROTOCOL_VERSION, clip_sidecar_path,
+    constant_time_eq, detect_vfr_drop_flag, discover_extensions, read_json_frame, read_sidecar,
+    write_json_frame, write_sidecar_atomic,
+};
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("wisp_ipc_{label}_{}_{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn daemon_endpoint_backward_compatible_with_legacy_toml() {
+    let legacy = r#"
+port = 51234
+token = "0123456789abcdef0123456789abcdef"
+pid = 4242
+install_dir = "C:\\Users\\Alice\\AppData\\Local\\Wisp"
+"#;
+    let parsed = DaemonEndpointFile::parse_toml(legacy).expect("legacy daemon.ipc parses");
+    assert_eq!(parsed.port, 51234);
+    assert_eq!(parsed.pid, 4242);
+    assert_eq!(parsed.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(parsed.companion_port, None);
+    assert_eq!(parsed.install_flavor, InstallFlavor::Oss);
+
+    let modern = DaemonEndpointFile {
+        port: 51234,
+        token: "0123456789abcdef0123456789abcdef".into(),
+        pid: 4242,
+        install_dir: Some("C:\\Wisp".into()),
+        protocol_version: PROTOCOL_VERSION,
+        companion_port: Some(51235),
+        app_version: Some("0.1.0".into()),
+        install_flavor: InstallFlavor::Official,
+    };
+    let text = modern
+        .to_toml_pretty()
+        .expect("serialize modern daemon.ipc");
+    let roundtrip = DaemonEndpointFile::parse_toml(&text).expect("roundtrip modern daemon.ipc");
+    assert_eq!(roundtrip, modern);
+}
+
+#[test]
+fn clip_sidecar_flattens_qpc_clock_metadata_and_roundtrips_atomically() {
+    let dir = unique_temp_dir("sidecar");
+    let clip_path = dir.join("Wisp_2026-12-27_09-30-00.mp4");
+    let sidecar_path = clip_sidecar_path(&clip_path);
+    assert_eq!(
+        sidecar_path.file_name().and_then(|s| s.to_str()),
+        Some("Wisp_2026-12-27_09-30-00.wisp.json")
+    );
+
+    let sidecar = ClipSidecar {
+        schema_version: 1,
+        clip_id: "Wisp_2026-12-27_09-30-00".into(),
+        filename: "Wisp_2026-12-27_09-30-00.mp4".into(),
+        game_exe: Some("VALORANT-Win64-Shipping.exe".into()),
+        game: Some("Valorant".into()),
+        game_mode: Some("Competitive".into()),
+        map_name: Some("Ascent".into()),
+        recorded_utc_ms: Some(1_765_714_500_000),
+        duration_ms: 30_000,
+        size_bytes: Some(18_500_000),
+        audio_tracks: vec![ClipAudioTrackMeta {
+            index: 0,
+            name: "Game Audio".into(),
+            sample_rate_hz: Some(48_000),
+            channels: Some(2),
+        }],
+        tags: vec!["3K".into()],
+        bookmarks: vec![ClipBookmarkMeta {
+            offset_ms: 14_250,
+            label: "Kill".into(),
+            source: Some("auto-clip".into()),
+        }],
+        match_id: Some("match-uuid-1234".into()),
+        round: Some(7),
+        local_agent: Some("Jett".into()),
+        clock: ClipClockMeta {
+            clip_start_qpc: Some(123_456_789_000),
+            qpc_freq: Some(10_000_000),
+            clip_start_unix_ms: Some(1_765_714_470_000),
+            fps_nom: Some(60),
+            vfr_drop_flag: Some(false),
+            resolution: Some([1920, 1080]),
+        },
+    };
+
+    write_sidecar_atomic(&sidecar_path, &sidecar).expect("write sidecar");
+    let raw_json = std::fs::read_to_string(&sidecar_path).expect("read raw json");
+    let val: serde_json::Value = serde_json::from_str(&raw_json).expect("valid json");
+    // Verify exact top-level QPC clock keys per Sync Contract #2.
+    assert_eq!(val["clip_start_qpc"], 123_456_789_000_i64);
+    assert_eq!(val["qpc_freq"], 10_000_000_i64);
+    assert_eq!(val["clip_start_unix_ms"], 1_765_714_470_000_i64);
+    assert_eq!(val["fps_nom"], 60);
+    assert_eq!(val["vfr_drop_flag"], false);
+    assert_eq!(val["resolution"], serde_json::json!([1920, 1080]));
+
+    let loaded = read_sidecar(&sidecar_path).expect("read sidecar");
+    assert_eq!(loaded, sidecar);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vfr_drop_flag_detects_missing_frames_without_false_positives() {
+    // 60 fps = 166,666 HNS per frame
+    let steady: Vec<i64> = (0..10).map(|i| i * 166_667).collect();
+    assert!(!detect_vfr_drop_flag(&steady, 60));
+
+    let mut dropped = steady;
+    dropped[5] += 200_000; // >1.75x frame gap
+    assert!(detect_vfr_drop_flag(&dropped, 60));
+}
+
+#[test]
+fn extension_manifest_discovery_filters_invalid_and_traversal_paths() {
+    let dir = unique_temp_dir("ext");
+    let abs_exe = dir.join("companion.exe");
+
+    let valid = ExtensionManifest {
+        schema_version: 1,
+        id: "match-review".into(),
+        display_name: "Match Review Companion".into(),
+        version: "0.1.0".into(),
+        executable_path: abs_exe.clone(),
+        default_args: vec!["--ipc".into()],
+        capabilities: vec!["match-review".into(), "aim-trace".into()],
+        min_protocol: 1,
+        max_protocol: Some(2),
+    };
+    std::fs::write(
+        dir.join("match-review.json"),
+        serde_json::to_string_pretty(&valid).unwrap(),
+    )
+    .unwrap();
+
+    // Bad traversal manifest must be rejected silently.
+    let bad = ExtensionManifest {
+        id: "evil".into(),
+        display_name: "Evil".into(),
+        executable_path: dir.join("..").join("evil.exe"),
+        ..valid.clone()
+    };
+    std::fs::write(
+        dir.join("evil.json"),
+        serde_json::to_string_pretty(&bad).unwrap(),
+    )
+    .unwrap();
+
+    // Bad slug manifest must be rejected silently.
+    let bad_slug = ExtensionManifest {
+        id: "../Escape".into(),
+        ..valid
+    };
+    std::fs::write(
+        dir.join("bad-slug.json"),
+        serde_json::to_string_pretty(&bad_slug).unwrap(),
+    )
+    .unwrap();
+
+    let found = discover_extensions(&dir, PROTOCOL_VERSION);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].manifest.id, "match-review");
+    assert!(found[0].protocol_compatible);
+    assert!(found[0].manifest.has_capability("match-review"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn companion_action_and_protocol_preserve_unknown_fields_and_custom_actions() {
+    let custom = CompanionAction::parse("future-v2-action");
+    assert_eq!(custom, CompanionAction::Custom("future-v2-action".into()));
+    let json = serde_json::to_string(&custom).unwrap();
+    assert_eq!(json, "\"future-v2-action\"");
+    let back: CompanionAction = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, custom);
+
+    // Unknown additive JSON fields must be ignored gracefully (forward-compat guarantee).
+    let future_sidecar = r#"{
+        "schema_version": 2,
+        "clip_id": "abc",
+        "filename": "abc.mp4",
+        "duration_ms": 15000,
+        "clip_start_qpc": 999,
+        "future_field_from_v2": {"nested": true}
+    }"#;
+    let parsed: ClipSidecar = serde_json::from_str(future_sidecar).expect("ignore unknown fields");
+    assert_eq!(parsed.clip_id, "abc");
+    assert_eq!(parsed.clock.clip_start_qpc, Some(999));
+}
+
+#[test]
+fn companion_client_roundtrip_rpc_and_event_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let token = "fedcba9876543210fedcba9876543210".to_string();
+    let server_token = token.clone();
+
+    let handle = thread::spawn(move || {
+        // Handle 1: Hello
+        let (mut s1, _) = listener.accept().unwrap();
+        let req1: CompanionEnvelopeReq = read_json_frame(&mut s1).unwrap();
+        assert!(constant_time_eq(
+            req1.token.as_bytes(),
+            server_token.as_bytes()
+        ));
+        assert!(matches!(req1.request, CompanionRequest::Hello { .. }));
+        write_json_frame(
+            &mut s1,
+            &CompanionResponse::HelloAck {
+                protocol_version: PROTOCOL_VERSION,
+                app_version: "0.1.0".into(),
+                install_flavor: InstallFlavor::Oss,
+                pid: 777,
+                capabilities: vec!["clips".into(), "events".into()],
+            },
+        )
+        .unwrap();
+
+        // Handle 2: SubscribeEvents + push ClipSaved + ShutdownRequested
+        let (mut s2, _) = listener.accept().unwrap();
+        let req2: CompanionEnvelopeReq = read_json_frame(&mut s2).unwrap();
+        assert!(matches!(
+            req2.request,
+            CompanionRequest::SubscribeEvents { .. }
+        ));
+        write_json_frame(
+            &mut s2,
+            &CompanionResponse::Subscribed {
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        write_json_frame(
+            &mut s2,
+            &CompanionResponse::Event {
+                seq: 1,
+                event: CompanionEvent::ClipSaved {
+                    clip_path: PathBuf::from("C:\\Clips\\test.mp4"),
+                    sidecar: Box::new(ClipSidecar {
+                        clip_id: "test".into(),
+                        filename: "test.mp4".into(),
+                        duration_ms: 12_000,
+                        clock: ClipClockMeta {
+                            clip_start_qpc: Some(500_000),
+                            qpc_freq: Some(10_000_000),
+                            clip_start_unix_ms: Some(1_700_000_000_000),
+                            fps_nom: Some(60),
+                            vfr_drop_flag: Some(false),
+                            resolution: Some([1920, 1080]),
+                        },
+                        ..ClipSidecar::default()
+                    }),
+                },
+            },
+        )
+        .unwrap();
+        write_json_frame(
+            &mut s2,
+            &CompanionResponse::Event {
+                seq: 2,
+                event: CompanionEvent::ShutdownRequested {
+                    reason: "upgrade".into(),
+                },
+            },
+        )
+        .unwrap();
+    });
+
+    let client = CompanionClient::new(port, token).with_timeout(Duration::from_secs(2));
+    let hello = client.hello("test-companion", "0.1.0").expect("hello");
+    assert_eq!(hello.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(hello.pid, 777);
+
+    let mut stream = client.subscribe_events(vec![]).expect("subscribe");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let (seq1, ev1) = stream.next_event().expect("clip saved event");
+    assert_eq!(seq1, 1);
+    assert_eq!(ev1.topic_name(), "clip-saved");
+    match ev1 {
+        CompanionEvent::ClipSaved { sidecar, .. } => {
+            assert_eq!(sidecar.clock.qpc_freq, Some(10_000_000));
+            assert_eq!(sidecar.clock.resolution, Some([1920, 1080]));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let (seq2, ev2) = stream.next_event().expect("shutdown event");
+    assert_eq!(seq2, 2);
+    assert_eq!(ev2.topic_name(), "shutdown-requested");
+
+    handle.join().expect("server thread finished");
+}

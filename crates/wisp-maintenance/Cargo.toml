@@ -1,0 +1,28 @@
+[package]
+name = "wisp-maintenance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Native pure-Rust maintenance helper for Wisp updates, migrations, and verified uninstallation"
+
+[[bin]]
+name = "wisp-maintenance"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+wisp-install-common.workspace = true
+windows-core.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true

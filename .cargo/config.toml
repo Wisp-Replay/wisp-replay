@@ -1,0 +1,5 @@
+# Statically link the MSVC C runtime (`libvcruntime` / `libcmt`) on Windows x64 so portable
+# `wisp.exe` launches cleanly on fresh Windows 10/11 installations without Visual C++ Redistributable
+# (`VCRUNTIME140.dll` / `MSVCP140.dll`).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

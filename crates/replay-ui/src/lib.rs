@@ -1,0 +1,4803 @@
+//! Minimalist obsidian-grid Settings & Control UI (`egui` + native Direct3D 11).
+//!
+//! Architectural dark aesthetic: deep obsidian canvas (`#09090B`), hairline grid borders
+//! (`#23232E`), high-contrast semantic controls (emerald LIVE/ON, crimson OFF, vivid indigo
+//! primary actions), Discord-style live capture source previews (Applications + Entire Screen),
+//! and native video preview thumbnails & in-app playback in the Clips gallery.
+
+mod d3d11_host;
+pub mod icons;
+pub mod theme;
+mod views;
+
+use views::clip_player::*;
+use views::clips_library::*;
+
+use icons::{
+    WispIcon, icon_button_styled, icon_only_button, icon_primary_button, icon_sharp_button,
+    icon_tinted_button, icon_widget, paint_icon_centered,
+};
+use theme::palette::*;
+use theme::{IconFill, UiTheme, active_theme, set_active_theme};
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+pub use d3d11_host::UiHostError;
+use d3d11_host::{D3d11EguiApp, WindowConfig, run_d3d11_window};
+use egui::{
+    self, Align, Color32, ColorImage, CornerRadius, FontId, Frame, Key, Layout, Margin, Rect,
+    RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand, pos2, vec2,
+};
+use replay_core::{
+    AppConfig, AudioDeviceInfo, AudioProfilePreset, AudioTrackMode, BufferStorageMode,
+    CaptureSourceKind, CaptureSourcePreview, CaptureTarget, ClipBookmark, ClipEventMeta,
+    ClipPlayerSession, ClipRemixProbe, ClipRemixRequest, ClipRemixSummary, Cs2GsiStatus,
+    CustomFolder, DEFAULT_TOAST_DURATION_MS, DISCORD_SHARE_PRESETS_MB, EngineCommand, EngineHandle,
+    EngineState, EngineStatus, LibraryMetadata, MAX_LOOKBACK_SECS, MAX_SHORT_CLIP_SECS,
+    MAX_TARGET_FPS, MAX_VST3_SLOTS, MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT, MIN_LONG_CLIP_SECS,
+    MIN_LOOKBACK_SECS, MIN_SHORT_CLIP_SECS, MicDspPreset, MicInputMode, MixerChannelId,
+    NoiseSuppressionMode, NotificationPosition, OutputResolution, PreviewImage, QualityPreset,
+    ReleaseSummaryEntry, RemixTrackGain, RemoteControlStatus, RunningAudioApp, SmartBitrateQuality,
+    SourceConfidence, SubmixBus, ToastAction, ToastMessage, ToastTone, UiThemePreset, UiWakeFn,
+    UpdateTrack, UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig,
+    Vst3SlotState, audio_manifest_sidecar_path, compute_clips_folder_usage, default_flat_eq_bands,
+    discord_hard_cap_bytes, format_mm_ss, parse_hotkey_spec, parse_ptt_key_vk,
+    preview_storage_retention, run_storage_retention, unique_derived_clip_path,
+};
+use serde::Deserialize;
+
+/// Callback invoked by the UI to open a clip or folder in Windows Explorer / default player.
+pub type ShellOpenFn = Arc<dyn Fn(&Path) + Send + Sync>;
+/// Callback invoked by the UI to open Windows Explorer highlighting a specific file (e.g. `.zip`).
+pub type RevealInExplorerFn = Arc<dyn Fn(&Path) + Send + Sync>;
+/// Callback invoked by the UI to trigger a manual save stamped with the current QPC clock.
+pub type ManualSaveFn = Arc<dyn Fn(&EngineHandle) + Send + Sync>;
+/// Callback returning `(playback_devices, microphone_devices)` from Windows WASAPI.
+pub type ListAudioDevicesFn =
+    Arc<dyn Fn() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) + Send + Sync>;
+/// Callback returning running audio-session and visible desktop apps for Custom App Assignment.
+pub type ListRunningAudioAppsFn = Arc<dyn Fn() -> Vec<RunningAudioApp> + Send + Sync>;
+/// Callback enumerating monitors & open windows with live preview thumbnails.
+pub type ListCaptureSourcesFn = Arc<dyn Fn() -> Vec<CaptureSourcePreview> + Send + Sync>;
+/// Fast callback listing connected monitors `(index, device_name, width, height, is_primary)`.
+pub type ListMonitorsFn = Arc<dyn Fn() -> Vec<(usize, String, u32, u32, bool)> + Send + Sync>;
+/// Callback extracting a video frame thumbnail for a saved MP4 clip.
+pub type LoadVideoThumbFn = Arc<dyn Fn(&Path) -> Option<PreviewImage> + Send + Sync>;
+/// Callback opening an in-app native Windows video & audio preview player for an MP4 clip.
+pub type OpenClipPlayerFn = Arc<
+    dyn Fn(&Path, Option<UiWakeFn>) -> Result<Box<dyn ClipPlayerSession>, String> + Send + Sync,
+>;
+/// Callback reading total duration (seconds) from a saved MP4 clip for the lossless trimmer.
+pub type ProbeDurationFn = Arc<dyn Fn(&Path) -> Result<f64, String> + Send + Sync>;
+/// Callback losslessly trimming `(src, dst, start_secs, end_secs)` -> `(actual_start_secs, duration_secs, bytes)`.
+pub type TrimClipFn =
+    Arc<dyn Fn(&Path, &Path, f64, f64) -> Result<(f64, f64, u64), String> + Send + Sync>;
+/// Callback probing all audio tracks + optional `.audio.json` manifest of a saved MP4 clip.
+pub type ProbeClipAudioFn = Arc<dyn Fn(&Path) -> Result<ClipRemixProbe, String> + Send + Sync>;
+/// Callback non-destructively exporting a remixed MP4 copy (pure-Rust AAC + lossless video copy).
+pub type ExportClipRemixFn =
+    Arc<dyn Fn(ClipRemixRequest) -> Result<ClipRemixSummary, String> + Send + Sync>;
+
+/// Parameters for 1-click "Copy for Discord" (`< 10/25/50/100 MB` + Windows `CF_HDROP` clipboard).
+#[derive(Clone, Debug)]
+pub struct DiscordShareRequest {
+    pub clip_path: PathBuf,
+    /// Optional trim range `(start_secs, end_secs)` when invoked from the Inline Trimmer.
+    pub range_secs: Option<(f64, f64)>,
+    /// Target file size cap in MB (e.g. `10`, `25`, `50`, `100`).
+    pub max_mb: u32,
+    /// Keep original HEVC/AV1 codec when already under cap instead of transcoding to H.264.
+    pub keep_original_codec: bool,
+}
+
+/// Result of a completed "Copy for Discord" fast-path or hardware-shrink operation.
+#[derive(Clone, Debug)]
+pub struct DiscordShareResult {
+    pub output_path: PathBuf,
+    pub output_bytes: u64,
+    pub max_mb: u32,
+    pub summary: String,
+    pub fast_path: bool,
+}
+
+/// Callback preparing a Discord-ready MP4 under `req.max_mb` and placing it onto `CF_HDROP`.
+pub type CopyForDiscordFn = Arc<
+    dyn Fn(
+            DiscordShareRequest,
+            Arc<AtomicU32>,
+            Arc<AtomicBool>,
+        ) -> Result<DiscordShareResult, String>
+        + Send
+        + Sync,
+>;
+/// Callback applying or removing `WDA_EXCLUDEFROMCAPTURE` on the native HUD & toast HWNDs.
+pub type SetCaptureExcludedFn = Arc<dyn Fn(bool) + Send + Sync>;
+/// Callback displaying the lightweight native Win32 Minimal Overlay HUD (`Alt+X`).
+pub type ShowOverlayFn = Arc<dyn Fn() + Send + Sync>;
+/// Callback displaying a self-dismissing (5s) floating Win32 pop-up notification.
+pub type ShowToastFn = Arc<dyn Fn(ToastMessage) + Send + Sync>;
+/// Callback syncing notification visibility, placement, and capture exclusion synchronously.
+pub type SyncToastSettingsFn =
+    Arc<dyn Fn(bool, NotificationPosition, Option<i32>, Option<i32>, bool) + Send + Sync>;
+/// Callback exporting a privacy-safe `.zip` diagnostics bundle for beta testers.
+pub type ExportDiagnosticsFn = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
+/// Callback building a concise clipboard-ready diagnostics summary string.
+pub type BuildDiagnosticsSummaryFn = Arc<dyn Fn() -> String + Send + Sync>;
+/// Callback reading the recent redacted tail of `replay.log` for the in-app viewer.
+pub type ReadLogTailFn = Arc<dyn Fn() -> String + Send + Sync>;
+/// Callback dispatching a companion action over `wisp-ipc` (or spawning the extension).
+pub type LaunchCompanionFn =
+    Arc<dyn Fn(String, wisp_ipc::CompanionAction, Option<PathBuf>, Option<u64>) + Send + Sync>;
+/// Callback opening an `https://` URL in the user's default system browser (zero WebView).
+pub type OpenUrlFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Callback triggering a daemon-side update check (optionally specifying a track override).
+pub type CheckUpdatesFn = Arc<dyn Fn(Option<UpdateTrack>) + Send + Sync>;
+/// Callback initiating verified in-app download + SHA-256 verification + installer/portable launch.
+pub type StartUpdateDownloadFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+/// Callback cancelling an active in-app update download.
+pub type CancelUpdateDownloadFn = Arc<dyn Fn() + Send + Sync>;
+/// Callback scanning installed Windows `.vst3` plugins inside an isolated worker process.
+pub type ScanVst3PluginsFn =
+    Arc<dyn Fn(&[PathBuf]) -> Result<Vec<Vst3PluginInfo>, String> + Send + Sync>;
+/// Callback generating a cryptographically random hex token for the localhost Control API.
+pub type GenerateControlTokenFn = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+
+/// Exact title of the standalone Settings & Clips desktop app window (used for single-window focus).
+pub const APP_WINDOW_TITLE: &str = "Wisp";
+
+/// Bundle of host OS callbacks passed into [`run_control_ui`] so `replay-ui` remains decoupled
+/// from raw Win32/COM/WASAPI crates.
+pub struct UiCallbacks {
+    pub on_manual_save: ManualSaveFn,
+    pub on_short_save: ManualSaveFn,
+    pub on_screenshot: ManualSaveFn,
+    pub on_bookmark: ManualSaveFn,
+    pub on_shell_open: ShellOpenFn,
+    pub on_reveal_in_explorer: RevealInExplorerFn,
+    pub on_open_url: OpenUrlFn,
+    pub on_list_audio_devices: ListAudioDevicesFn,
+    pub on_list_running_audio_apps: ListRunningAudioAppsFn,
+    pub on_list_capture_sources: ListCaptureSourcesFn,
+    pub on_list_monitors: ListMonitorsFn,
+    pub on_load_video_thumb: LoadVideoThumbFn,
+    pub on_open_clip_player: OpenClipPlayerFn,
+    pub on_probe_duration: ProbeDurationFn,
+    pub on_trim_clip: TrimClipFn,
+    pub on_probe_clip_audio: ProbeClipAudioFn,
+    pub on_export_clip_remix: ExportClipRemixFn,
+    pub on_copy_for_discord: CopyForDiscordFn,
+    pub on_set_capture_excluded: SetCaptureExcludedFn,
+    pub on_show_overlay: ShowOverlayFn,
+    pub on_show_toast: ShowToastFn,
+    pub on_sync_toast_settings: SyncToastSettingsFn,
+    pub on_export_diagnostics: ExportDiagnosticsFn,
+    pub on_build_diagnostics_summary: BuildDiagnosticsSummaryFn,
+    pub on_read_log_tail: ReadLogTailFn,
+    pub on_launch_companion: LaunchCompanionFn,
+    pub on_check_updates: CheckUpdatesFn,
+    pub on_start_update_download: StartUpdateDownloadFn,
+    pub on_cancel_update_download: CancelUpdateDownloadFn,
+    pub on_scan_vst3_plugins: ScanVst3PluginsFn,
+    pub on_generate_control_token: GenerateControlTokenFn,
+    pub log_file_path: PathBuf,
+    /// Shared hint controlling the IPC bridge polling period (ms) so idle/minimized UI stays near 0% CPU.
+    pub ipc_poll_interval_ms: Option<Arc<AtomicU32>>,
+}
+
+// ── Desktop App Window Dimensions ────────────────────────────────────────────────────────────
+const APP_W: f32 = 1280.0;
+const APP_H: f32 = 800.0;
+
+#[derive(Clone, Copy)]
+enum SegmentTone {
+    Indigo,
+    Emerald,
+    Crimson,
+    Amber,
+}
+
+impl SegmentTone {
+    const fn colors(self) -> (Color32, Color32, Color32) {
+        match self {
+            Self::Indigo => (INDIGO_TINT, INDIGO_BORDER, TEXT_WHITE),
+            Self::Emerald => (EMERALD_BG, EMERALD_BORDER, EMERALD),
+            Self::Crimson => (CRIMSON_BG, CRIMSON_BORDER, CRIMSON),
+            Self::Amber => (AMBER_BG, AMBER_BORDER, AMBER),
+        }
+    }
+}
+
+/// Initial destination when launching or focusing the standalone App Window.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InitialTab {
+    #[default]
+    Home,
+    Library,
+    Extensions,
+    Quality,
+    Audio,
+    Hotkeys,
+    Games,
+    AutoClips,
+    Storage,
+    AppSettings,
+    Diagnostics,
+}
+
+impl InitialTab {
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "home" => Self::Home,
+            "library" | "clips" | "screenshots" => Self::Library,
+            "extensions" | "companions" => Self::Extensions,
+            "quality" | "video" => Self::Quality,
+            "audio" => Self::Audio,
+            "hotkeys" | "capture-hotkeys" => Self::Hotkeys,
+            "games" => Self::Games,
+            "auto-clips" | "autoclips" => Self::AutoClips,
+            "storage" => Self::Storage,
+            "app" | "general" => Self::AppSettings,
+            "diagnostics" | "logs" => Self::Diagnostics,
+            _ => Self::Quality,
+        }
+    }
+}
+
+/// Launch the standalone resizable App Window (`Home`, `Library`, `Settings`) on demand
+/// using our native Direct3D 11 `egui` renderer (zero OpenGL / zero `nvoglv64.dll`).
+/// Closing this window exits the UI child process cleanly so Windows immediately reclaims 100%
+/// of UI / thumbnail memory while the background recorder continues uninterrupted.
+pub fn run_control_ui(
+    handle: EngineHandle,
+    callbacks: UiCallbacks,
+    initial_tab: InitialTab,
+    requested_tab_slot: Arc<Mutex<Option<String>>>,
+) -> Result<(), UiHostError> {
+    let icon = build_app_icon_data();
+    let cfg = WindowConfig {
+        title: APP_WINDOW_TITLE.to_string(),
+        width: f64::from(APP_W),
+        height: f64::from(APP_H),
+        min_width: 920.0,
+        min_height: 580.0,
+        icon_rgba: icon.rgba,
+        icon_width: icon.width,
+        icon_height: icon.height,
+    };
+
+    run_d3d11_window(cfg, move |egui_ctx, wake_fn| {
+        apply_obsidian_theme_preset(egui_ctx, handle.config().ui_theme);
+        handle.set_ui_wake(Arc::clone(&wake_fn));
+        ControlApp::new(handle, callbacks, initial_tab, requested_tab_slot, wake_fn)
+    })
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MainTab {
+    Home,
+    Library,
+    Settings,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SettingsTab {
+    // Companion Extensions (wisp-ipc)
+    Extensions,
+    // Recording
+    Quality,
+    Audio,
+    CaptureHotkeys,
+    Games,
+    AutoClips,
+    // Storage
+    Storage,
+    // App
+    AppSettings,
+    Diagnostics,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SourceSubTab {
+    Applications,
+    Screens,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MediaSubTab {
+    Clips,
+    Screenshots,
+    CloudTbd,
+    EditorTbd,
+    MontagesTbd,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LibraryFilter {
+    All,
+    Today,
+    ThisWeek,
+    Favourites,
+    Edited,
+    Folder(String),
+}
+
+impl LibraryFilter {
+    fn label(&self, meta: &LibraryMetadata) -> String {
+        match self {
+            Self::All => "ALL CLIPS".to_string(),
+            Self::Today => "TODAY".to_string(),
+            Self::ThisWeek => "THIS WEEK".to_string(),
+            Self::Favourites => "FAVOURITES".to_string(),
+            Self::Edited => "EDITED".to_string(),
+            Self::Folder(id) => meta
+                .folders
+                .iter()
+                .find(|f| f.id == *id)
+                .map_or_else(|| "FOLDER".to_string(), |f| f.name.to_uppercase()),
+        }
+    }
+
+    fn matches(&self, clip: &ClipEntry, now: SystemTime, meta: &LibraryMetadata) -> bool {
+        match self {
+            Self::All => true,
+            Self::Today => {
+                now.duration_since(clip.modified).unwrap_or_default()
+                    <= Duration::from_secs(24 * 3600)
+            }
+            Self::ThisWeek => {
+                now.duration_since(clip.modified).unwrap_or_default()
+                    <= Duration::from_secs(7 * 24 * 3600)
+            }
+            Self::Favourites => meta.is_favourite(&clip.name),
+            Self::Edited => is_edited_clip_name(&clip.name),
+            Self::Folder(id) => meta.clip_in_folder(id, &clip.name),
+        }
+    }
+}
+
+fn is_edited_clip_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("_trim") || lower.contains("_edit")
+}
+
+#[derive(Clone, Debug)]
+struct ClipEntry {
+    path: PathBuf,
+    name: String,
+    size_mb: f64,
+    modified: SystemTime,
+    bookmarks: Vec<ClipBookmark>,
+}
+
+#[derive(Clone, Debug)]
+struct ScreenshotEntry {
+    path: PathBuf,
+    name: String,
+    size_kb: f64,
+    modified: SystemTime,
+}
+
+struct LoadedSourceCard {
+    meta: CaptureSourcePreview,
+    texture: Option<TextureHandle>,
+}
+
+struct ActiveClipPreview {
+    path: PathBuf,
+    name: String,
+    bookmarks: Vec<ClipBookmark>,
+    session: Box<dyn ClipPlayerSession>,
+    texture: Option<TextureHandle>,
+    last_frame_seq: u64,
+    /// Exact video PTS (seconds) of the GPU frame currently held in `texture`, so synced COPE
+    /// playback stays 100% locked to the visible video frame across all speeds (`0.25x..2x`).
+    displayed_pts_secs: f64,
+    /// Active mouse drag-scrub PTS (seconds) while dragging the COPE velocity curve so the
+    /// curve tracks the cursor smoothly at 60+ FPS while video frames lockstep underneath.
+    scrub_pts_secs: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrimDragTarget {
+    Start,
+    End,
+    Playhead,
+}
+
+#[derive(Clone, Debug)]
+struct TrimModalState {
+    path: PathBuf,
+    duration_secs: f32,
+    start_secs: f32,
+    end_secs: f32,
+    active_drag: Option<TrimDragTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum BulkDeleteTarget {
+    Selected,
+    Group { key: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ClipCardAction {
+    None,
+    Play,
+    ExternalPlay,
+    Trim,
+    CopyForDiscord,
+    CancelDiscordShare,
+    ToggleFavourite,
+    ToggleSelect,
+    AssignFolder(Option<String>),
+    Folder,
+    RequestDelete,
+    ConfirmDelete,
+    CancelDelete,
+}
+
+/// Hard LRU cap on GPU-resident clip & screenshot thumbnail textures (`48 × 320×180×4 B ≈ 11 MB`).
+const MAX_CACHED_THUMBS: usize = 48;
+/// Cap concurrent queued thumbnail decodes so rapid gallery scrolling never backlogs off-screen work.
+const MAX_PENDING_THUMBS: usize = 12;
+
+struct ActiveDiscordShare {
+    clip_path: PathBuf,
+    clip_name: String,
+    max_mb: u32,
+    progress_pct: Arc<AtomicU32>,
+    cancel_flag: Arc<AtomicBool>,
+    rx: Receiver<Result<DiscordShareResult, String>>,
+}
+
+/// Target payload for the per-clip "Copy for Discord" size-cap modal.
+enum DiscordShareModalTarget {
+    /// Standard full-clip or trimmed `[IN..OUT]` range copy/shrink.
+    Clip {
+        clip_path: PathBuf,
+        clip_name: String,
+        file_size_bytes: Option<u64>,
+        range_secs: Option<(f64, f64)>,
+    },
+}
+
+struct DiscordShareModalState {
+    target: DiscordShareModalTarget,
+    max_mb: u32,
+    keep_original_codec: bool,
+}
+
+struct RemixPanelState {
+    path: PathBuf,
+    probe: ClipRemixProbe,
+    gains: Vec<RemixTrackGain>,
+    uncategorized_ack: bool,
+}
+
+impl RemixPanelState {
+    fn from_probe(path: PathBuf, probe: ClipRemixProbe) -> Self {
+        let gains = probe
+            .tracks
+            .iter()
+            .filter(|t| !t.is_aggregate)
+            .map(|t| RemixTrackGain::unity(t.label.clone()))
+            .collect();
+        Self {
+            path,
+            probe,
+            gains,
+            uncategorized_ack: false,
+        }
+    }
+}
+
+struct ActiveRemixExport {
+    clip_name: String,
+    rx: Receiver<Result<ClipRemixSummary, String>>,
+}
+
+/// Scrub raw paths (cross-drive, UNC, `%USERPROFILE%`) and secrets/tokens before displaying
+/// diagnostic error messages, file labels, or VST3 failure reasons in the UI.
+fn sanitize_ui_diagnostic_text(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0_usize;
+    let is_stop = |b: u8| {
+        b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'>' | b'<'
+            )
+    };
+    let is_boundary = |idx: usize| -> bool {
+        idx == 0
+            || bytes[idx - 1].is_ascii_whitespace()
+            || matches!(
+                bytes[idx - 1],
+                b'"' | b'\'' | b'(' | b'[' | b'{' | b':' | b'=' | b',' | b';'
+            )
+    };
+    while i < bytes.len() {
+        if is_boundary(i)
+            && ((i + 7 <= bytes.len()
+                && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+                && bytes[i + 6] == b' ')
+                || (i + 6 <= bytes.len()
+                    && bytes[i..i + 5].eq_ignore_ascii_case(b"basic")
+                    && bytes[i + 5] == b' '))
+        {
+            let sp = raw[i..].find(' ').unwrap_or(0) + i + 1;
+            let mut end = sp;
+            while end < bytes.len() && !is_stop(bytes[end]) {
+                end += 1;
+            }
+            out.push_str(&raw[i..sp]);
+            out.push_str("[REDACTED]");
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"wisp_at_") || bytes[i..].starts_with(b"wisp_rt_") {
+            let mut end = i + 8;
+            while end < bytes.len() && !is_stop(bytes[end]) {
+                end += 1;
+            }
+            out.push_str("[REDACTED_TOKEN]");
+            i = end;
+            continue;
+        }
+        if is_boundary(i)
+            && ((i + 3 <= bytes.len()
+                && bytes[i].is_ascii_alphabetic()
+                && bytes[i + 1] == b':'
+                && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/'))
+                || (i + 3 <= bytes.len()
+                    && bytes[i] == b'\\'
+                    && bytes[i + 1] == b'\\'
+                    && !is_stop(bytes[i + 2])))
+        {
+            let mut end = i + 2;
+            while end < bytes.len() && !is_stop(bytes[end]) {
+                end += 1;
+            }
+            let base = raw[i..end]
+                .rsplit(['\\', '/'])
+                .find(|s| !s.is_empty())
+                .unwrap_or("path");
+            out.push_str("[path]/");
+            out.push_str(base);
+            i = end;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().count() <= 320 {
+        trimmed.to_string()
+    } else {
+        let mut capped: String = trimmed.chars().take(320).collect();
+        capped.push_str("...");
+        capped
+    }
+}
+
+/// Format a local filesystem path for UI diagnostics display using only its basename so Windows
+/// usernames and full directory trees are never exposed on-screen (e.g. in streams/screenshots).
+fn ui_display_path_basename(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "file".to_string())
+}
+
+/// Non-blocking single-flight background task slot used by UI diagnostics actions (ZIP export,
+/// system summary collection, and bounded log-tail reads) so slow registry/DXGI/disk calls never
+/// stall the `egui` UI thread.
+///
+/// Tracks an atomic cancellation guard that flips on [`Drop`] so detached worker threads
+/// deterministically suppress late `wake()` (`egui::Context::request_repaint`) calls after UI
+/// teardown.
+struct SingleFlightJob<T> {
+    busy: bool,
+    rx: Option<Receiver<T>>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl<T> Drop for SingleFlightJob<T> {
+    fn drop(&mut self) {
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.rx = None;
+        self.busy = false;
+    }
+}
+
+impl<T: Send + 'static> SingleFlightJob<T> {
+    const fn new() -> Self {
+        Self {
+            busy: false,
+            rx: None,
+            cancel: None,
+        }
+    }
+
+    const fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    fn trigger(
+        &mut self,
+        thread_name: &str,
+        work: impl FnOnce() -> T + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Result<bool, String> {
+        if self.busy {
+            return Ok(false);
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(move || {
+                if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                let res = work();
+                if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                if tx.send(res).is_ok() && !cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    wake();
+                }
+            })
+            .map_err(|e| format!("spawn {thread_name}: {e}"))?;
+        self.busy = true;
+        self.rx = Some(rx);
+        self.cancel = Some(cancel);
+        Ok(true)
+    }
+
+    fn poll(&mut self) -> Option<Result<T, ()>> {
+        let rx = self.rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(val) => {
+                self.busy = false;
+                self.rx = None;
+                self.cancel = None;
+                Some(Ok(val))
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.busy = false;
+                self.rx = None;
+                self.cancel = None;
+                Some(Err(()))
+            }
+        }
+    }
+}
+
+struct ControlApp {
+    handle: EngineHandle,
+    callbacks: UiCallbacks,
+    requested_tab_slot: Arc<Mutex<Option<String>>>,
+    main_tab: MainTab,
+    settings_tab: SettingsTab,
+    source_sub_tab: SourceSubTab,
+    media_sub_tab: MediaSubTab,
+    library_filter: LibraryFilter,
+    show_source_picker: bool,
+    mic_monitor_on: bool,
+    draft: AppConfig,
+    manual_window_filter: String,
+    monitors: Vec<(usize, String, u32, u32, bool)>,
+    playback_devices: Vec<AudioDeviceInfo>,
+    mic_devices: Vec<AudioDeviceInfo>,
+    // Async capture source previews (Discord-style, loaded only when PICK WINDOW / SOURCE is opened)
+    source_cards: Vec<LoadedSourceCard>,
+    sources_loading: bool,
+    source_rx: Option<Receiver<Vec<CaptureSourcePreview>>>,
+    // Async MP4 clip & PNG screenshot thumbnails + inline delete confirmation & lossless trimmer
+    clips: Vec<ClipEntry>,
+    screenshots: Vec<ScreenshotEntry>,
+    last_clips_scan_dir: Option<PathBuf>,
+    clip_textures: HashMap<PathBuf, Option<TextureHandle>>,
+    clip_thumb_last_used: HashMap<PathBuf, u64>,
+    thumb_use_clock: u64,
+    clip_thumb_pending: HashSet<PathBuf>,
+    thumb_req_tx: Sender<PathBuf>,
+    thumb_res_rx: Receiver<(PathBuf, Option<PreviewImage>)>,
+    confirm_delete_clip: Option<PathBuf>,
+    trim_modal: Option<TrimModalState>,
+    /// Cached multi-track audio probes for opened clips (`P3-03` Post-Save Remixer).
+    clip_audio_probe_cache: HashMap<PathBuf, ClipRemixProbe>,
+    /// Inline Post-Save Audio Remixer state for the currently opened multi-track clip.
+    remix_panel: Option<RemixPanelState>,
+    /// In-flight background pure-Rust AAC remix export job.
+    remix_export_job: Option<ActiveRemixExport>,
+    /// Most recent completed remix export `(output_path, summary_text)` banner.
+    last_remix_export: Option<(PathBuf, String)>,
+    // Active in-app native MP4 video & audio preview player (shared by Library preview & Trimmer)
+    active_preview: Option<ActiveClipPreview>,
+    ui_wake: UiWakeFn,
+    // Favourites & custom folders metadata persisted to `<clips_dir>/.wisp-library.toml`
+    library_meta: LibraryMetadata,
+    /// Non-`None` when `.wisp-library.toml` could not be loaded for the active clips folder;
+    /// prevents overwriting an unreadable/locked metadata file with empty defaults.
+    library_meta_load_error: Option<String>,
+    library_meta_rev: std::cell::Cell<u64>,
+    library_group_by_match: bool,
+    collapsed_clip_groups: HashSet<String>,
+    selected_clips: HashSet<PathBuf>,
+    confirm_delete_bulk: Option<BulkDeleteTarget>,
+    adding_folder: bool,
+    new_folder_name: String,
+    renaming_folder: Option<(String, String)>,
+    // Diagnostics log tail cache & non-blocking single-flight background workers
+    diag_log_tail: String,
+    diag_log_loaded: bool,
+    diag_scenario_input: String,
+    diag_export_job: SingleFlightJob<Result<PathBuf, String>>,
+    diag_summary_job: SingleFlightJob<String>,
+    diag_log_job: SingleFlightJob<String>,
+    last_diag_export: Option<String>,
+    /// Theater mode expands the pinned clip player + synced COPE across 100% width (hides right clip rail).
+    player_theater_mode: bool,
+    /// Cached CS2 auto-detected installation directory (evaluated lazily once to avoid per-frame registry I/O).
+    cs2_detected_dir: Option<Option<PathBuf>>,
+    /// Editable localhost port buffer for CS2 GSI settings.
+    cs2_port_text: String,
+    /// In-flight background hardware-accelerated MP4 MALD / Aim Trail burn-in export job.
+    /// Most recent completed MALD export `(output_path, summary_text)` for quick reveal/share banner.
+    /// In-flight background 1-click "Copy for Discord" fast-path / HW shrink job.
+    discord_share_job: Option<ActiveDiscordShare>,
+    /// Most recent completed "Copy for Discord" `(output_path, summary_text)` banner.
+    last_discord_share: Option<(PathBuf, String)>,
+    /// Per-clip "Copy for Discord" size-cap & codec selection modal.
+    discord_share_modal: Option<DiscordShareModalState>,
+    /// Inline export layer selector bar visibility & user-selected burn-in layers.
+    /// Show the synchronized live AIM TRACE sidebar beside the video in Theater Mode.
+    /// In-app What's New / Release Notes modal state.
+    changelog_modal_open: bool,
+    changelog_selected_version: Option<String>,
+    /// Cached official Wisp logo texture (`assets/wisp_logo.png`) for the titlebar brand mark.
+    logo_texture: Option<TextureHandle>,
+    /// Input draft & live running-app list for Custom App Assignment inside the routing matrix.
+    custom_app_exe_input: String,
+    custom_app_channel: MixerChannelId,
+    running_audio_apps: Vec<RunningAudioApp>,
+    running_audio_apps_loaded: bool,
+    /// Out-of-process `P3-06` VST3 plugin scan & UI state (strictly on user click).
+    vst3_scan_busy: bool,
+    vst3_scan_rx: Option<Receiver<Result<Vec<Vst3PluginInfo>, String>>>,
+    vst3_discovered: Vec<Vst3PluginInfo>,
+    vst3_scan_error: Option<String>,
+    vst3_extra_dir_input: String,
+    vst3_expanded_slot: Option<usize>,
+    /// `P3-06` Localhost Control API UI state.
+    control_api_port_text: String,
+    control_api_show_token: bool,
+    /// Whether the collapsible "Advanced & Streamer Audio" drawer is open.
+    advanced_audio_expanded: bool,
+    /// User override to pin the 268 px Right Telemetry Rail open while in focus views (`Replays (MALD)` or Clip Player Theater Mode).
+    right_rail_pinned_in_focus: bool,
+    /// User override to collapse the 268 px Right Telemetry Rail in standard views (`Home`, `Clips`, `Settings`).
+    right_rail_hidden_in_normal: bool,
+}
+
+/// Poll an active background worker slot (`discord_share_job`, `cope_export_job`, or
+/// `remix_export_job`), returning `Some(Ok/Err)` when finished or when the worker
+/// panicked/disconnected. Callers clear `job_slot` once a result is returned.
+fn take_completed_worker_result<J, T>(
+    job_slot: &mut Option<J>,
+    rx_fn: impl FnOnce(&J) -> &mpsc::Receiver<Result<T, String>>,
+    disconnected_msg: &str,
+) -> Option<Result<T, String>> {
+    let recv = job_slot.as_ref().map(|j| rx_fn(j).try_recv())?;
+    match recv {
+        Err(mpsc::TryRecvError::Empty) => None,
+        Ok(res) => Some(res),
+        Err(mpsc::TryRecvError::Disconnected) => Some(Err(disconnected_msg.to_string())),
+    }
+}
+
+impl ControlApp {
+    fn new(
+        handle: EngineHandle,
+        callbacks: UiCallbacks,
+        initial_tab: InitialTab,
+        requested_tab_slot: Arc<Mutex<Option<String>>>,
+        ui_wake: UiWakeFn,
+    ) -> Self {
+        let draft = handle.config();
+        let cs2_port_text = draft.cs2_auto_clip.port.to_string();
+        let control_api_port_text = draft.remote_control.port.to_string();
+        let advanced_audio_expanded =
+            draft.routing_matrix.enabled || draft.vst3_rack.enabled || draft.remote_control.enabled;
+        let manual_window_filter = match &draft.target {
+            CaptureTarget::WindowTitleContains(s) => s.clone(),
+            _ => String::new(),
+        };
+        let monitors = (callbacks.on_list_monitors)();
+        let (playback_devices, mic_devices) = (callbacks.on_list_audio_devices)();
+        let clips = scan_clips_dir(&draft.clips_dir);
+        let screenshots = scan_screenshots_dir(&draft.clips_dir);
+        let (library_meta, library_meta_load_error) =
+            match LibraryMetadata::try_load(&draft.clips_dir) {
+                Ok(meta) => (meta, None),
+                Err(err) => (LibraryMetadata::default(), Some(err.to_string())),
+            };
+        let last_clips_scan_dir = Some(draft.clips_dir.clone());
+        let diag_log_tail = "Loading recent log tail...".to_string();
+
+        // Single lightweight background worker for MP4 & PNG thumbnails (blocks when idle = 0% CPU).
+        let (thumb_req_tx, thumb_req_rx) = mpsc::channel::<PathBuf>();
+        let (thumb_res_tx, thumb_res_rx) = mpsc::channel::<(PathBuf, Option<PreviewImage>)>();
+        let loader = Arc::clone(&callbacks.on_load_video_thumb);
+        let wake_for_thumbs = Arc::clone(&ui_wake);
+        let _ = thread::Builder::new()
+            .name("clip-thumbs".into())
+            .spawn(move || {
+                while let Ok(path) = thumb_req_rx.recv() {
+                    let is_png = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+                    let img = if is_png {
+                        load_png_thumbnail(&path, 320, 180)
+                    } else {
+                        loader(&path)
+                    };
+                    if thumb_res_tx.send((path, img)).is_err() {
+                        break;
+                    }
+                    (wake_for_thumbs)();
+                }
+            });
+
+        let (main_tab, settings_tab) = map_initial_tab(initial_tab);
+        let initial_media_sub = MediaSubTab::Clips;
+
+        let diag_scenario_input = handle.diag_scenario_id().unwrap_or_default();
+
+        Self {
+            handle,
+            callbacks,
+            requested_tab_slot,
+            main_tab,
+            settings_tab,
+            source_sub_tab: SourceSubTab::Applications,
+            media_sub_tab: initial_media_sub,
+            library_filter: LibraryFilter::All,
+            show_source_picker: false,
+            mic_monitor_on: false,
+            draft,
+            manual_window_filter,
+            monitors,
+            playback_devices,
+            mic_devices,
+            source_cards: Vec::new(),
+            sources_loading: false,
+            source_rx: None,
+            clips,
+            screenshots,
+            last_clips_scan_dir,
+            clip_textures: HashMap::new(),
+            clip_thumb_last_used: HashMap::new(),
+            thumb_use_clock: 0,
+            clip_thumb_pending: HashSet::new(),
+            thumb_req_tx,
+            thumb_res_rx,
+            confirm_delete_clip: None,
+            trim_modal: None,
+            clip_audio_probe_cache: HashMap::new(),
+            remix_panel: None,
+            remix_export_job: None,
+            last_remix_export: None,
+            active_preview: None,
+            ui_wake,
+            library_meta,
+            library_meta_load_error,
+            library_meta_rev: std::cell::Cell::new(0),
+            library_group_by_match: true,
+            collapsed_clip_groups: HashSet::new(),
+            selected_clips: HashSet::new(),
+            confirm_delete_bulk: None,
+            adding_folder: false,
+            new_folder_name: String::new(),
+            renaming_folder: None,
+            diag_log_tail,
+            diag_log_loaded: false,
+            diag_scenario_input,
+            diag_export_job: SingleFlightJob::new(),
+            diag_summary_job: SingleFlightJob::new(),
+            diag_log_job: SingleFlightJob::new(),
+            last_diag_export: None,
+            player_theater_mode: false,
+            cs2_detected_dir: None,
+            cs2_port_text,
+            discord_share_job: None,
+            last_discord_share: None,
+            discord_share_modal: None,
+            changelog_modal_open: false,
+            changelog_selected_version: None,
+            logo_texture: None,
+            custom_app_exe_input: String::new(),
+            custom_app_channel: MixerChannelId::Game,
+            running_audio_apps: Vec::new(),
+            running_audio_apps_loaded: false,
+            vst3_scan_busy: false,
+            vst3_scan_rx: None,
+            vst3_discovered: Vec::new(),
+            vst3_scan_error: None,
+            vst3_extra_dir_input: String::new(),
+            vst3_expanded_slot: None,
+            control_api_port_text,
+            control_api_show_token: false,
+            advanced_audio_expanded,
+            right_rail_pinned_in_focus: false,
+            right_rail_hidden_in_normal: false,
+        }
+    }
+
+    fn trigger_source_refresh(&mut self) {
+        if self.sources_loading {
+            return;
+        }
+        self.sources_loading = true;
+        let (tx, rx) = mpsc::channel();
+        self.source_rx = Some(rx);
+        let list_fn = Arc::clone(&self.callbacks.on_list_capture_sources);
+        let wake_for_sources = Arc::clone(&self.ui_wake);
+        let spawn_res = thread::Builder::new()
+            .name("source-previews".into())
+            .spawn(move || {
+                let list = list_fn();
+                let _ = tx.send(list);
+                (wake_for_sources)();
+            });
+        if spawn_res.is_err() {
+            self.sources_loading = false;
+            self.source_rx = None;
+        }
+    }
+
+    fn poll_async_textures(&mut self, ctx: &egui::Context) {
+        // 1. Poll async Discord-style capture source previews.
+        if let Some(ref rx) = self.source_rx {
+            match rx.try_recv() {
+                Ok(raw_sources) => {
+                    self.sources_loading = false;
+                    self.source_rx = None;
+                    self.source_cards = raw_sources
+                        .into_iter()
+                        .map(|mut meta| {
+                            let texture = meta.thumbnail.take().map(|img| {
+                                let ci = ColorImage::from_rgba_unmultiplied(
+                                    [img.width as usize, img.height as usize],
+                                    &img.rgba,
+                                );
+                                ctx.load_texture(
+                                    format!("src_{}", meta.id),
+                                    ci,
+                                    TextureOptions::LINEAR,
+                                )
+                            });
+                            LoadedSourceCard { meta, texture }
+                        })
+                        .collect();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.sources_loading = false;
+                    self.source_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // 2. Poll async MP4 clip video thumbnails.
+        while let Ok((path, img_opt)) = self.thumb_res_rx.try_recv() {
+            self.clip_thumb_pending.remove(&path);
+            let tex = img_opt.map(|img| {
+                let ci = ColorImage::from_rgba_unmultiplied(
+                    [img.width as usize, img.height as usize],
+                    &img.rgba,
+                );
+                ctx.load_texture(
+                    format!("clip_{}", path.display()),
+                    ci,
+                    TextureOptions::LINEAR,
+                )
+            });
+            self.thumb_use_clock = self.thumb_use_clock.saturating_add(1);
+            self.clip_thumb_last_used
+                .insert(path.clone(), self.thumb_use_clock);
+            self.clip_textures.insert(path, tex);
+        }
+    }
+
+    fn poll_remix_export(&mut self) {
+        let Some(res) = take_completed_worker_result(
+            &mut self.remix_export_job,
+            |job| &job.rx,
+            "Audio remix worker exited unexpectedly. Please retry.",
+        ) else {
+            return;
+        };
+        self.remix_export_job = None;
+        match res {
+            Ok(summary) => {
+                let fname = summary.output_path.file_name().map_or_else(
+                    || "clip_remix.mp4".into(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                let mb = summary.bytes_written as f64 / (1024.0 * 1024.0);
+                let tracks_desc = if summary.silent_export {
+                    "silent video-only".to_string()
+                } else {
+                    format!("{} stems", summary.mixed_sources.len())
+                };
+                let banner = format!(
+                    "{fname} · {tracks_desc} · {mb:.1} MB · lossless video ({:.0} ms)",
+                    summary.elapsed_ms
+                );
+                let folder = summary.output_path.parent().map(Path::to_path_buf);
+                (self.callbacks.on_show_toast)(ToastMessage {
+                    tone: ToastTone::Success,
+                    badge: "AUDIO REMIX".to_string(),
+                    title: format!("Saved remixed clip ({mb:.1} MB)"),
+                    subtitle: fname,
+                    primary_action: Some(ToastAction {
+                        label: "PLAY".to_string(),
+                        path: summary.output_path.clone(),
+                    }),
+                    folder_path: folder,
+                    force_show: true,
+                    duration_ms: DEFAULT_TOAST_DURATION_MS,
+                });
+                self.last_remix_export = Some((summary.output_path, banner));
+                self.refresh_clips();
+            }
+            Err(err) => {
+                self.show_error_toast("Audio Remix Failed", &err);
+            }
+        }
+    }
+
+    fn close_remix_panel(&mut self) {
+        self.remix_panel = None;
+        if let Some(ref preview) = self.active_preview {
+            preview.session.set_live_mix_gains(None);
+        }
+    }
+
+    fn probe_clip_audio_cached(&mut self, path: &Path) -> Option<ClipRemixProbe> {
+        if let Some(cached) = self.clip_audio_probe_cache.get(path) {
+            return Some(cached.clone());
+        }
+        match (self.callbacks.on_probe_clip_audio)(path) {
+            Ok(probe) => {
+                self.clip_audio_probe_cache
+                    .insert(path.to_path_buf(), probe.clone());
+                Some(probe)
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn open_discord_share_modal_for_clip(
+        &mut self,
+        clip_path: PathBuf,
+        range_secs: Option<(f64, f64)>,
+    ) {
+        if self.discord_share_job.is_some() {
+            self.show_info_toast(
+                "Discord Copy Busy",
+                "Another clip is already being prepared for Discord.",
+            );
+            return;
+        }
+        let clip_name = clip_path
+            .file_name()
+            .map_or_else(|| "clip.mp4".into(), |n| n.to_string_lossy().into_owned());
+        let file_size_bytes = fs::metadata(&clip_path).ok().map(|m| m.len());
+        self.discord_share_modal = Some(DiscordShareModalState {
+            target: DiscordShareModalTarget::Clip {
+                clip_path,
+                clip_name,
+                file_size_bytes,
+                range_secs,
+            },
+            max_mb: self.draft.discord_share_max_mb,
+            keep_original_codec: self.draft.discord_keep_original_codec,
+        });
+    }
+
+    fn start_discord_share(&mut self, req: DiscordShareRequest) {
+        if self.discord_share_job.is_some() {
+            self.show_info_toast(
+                "Discord Copy Busy",
+                "Another clip is already being prepared for Discord.",
+            );
+            return;
+        }
+        let clip_path = req.clip_path.clone();
+        let clip_name = clip_path
+            .file_name()
+            .map_or_else(|| "clip.mp4".into(), |n| n.to_string_lossy().into_owned());
+        let max_mb = req.max_mb;
+        let progress_pct = Arc::new(AtomicU32::new(0));
+        let pct_worker = Arc::clone(&progress_pct);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel_flag);
+        let (tx, rx) = mpsc::channel();
+        let copy_fn = Arc::clone(&self.callbacks.on_copy_for_discord);
+        let wake = Arc::clone(&self.ui_wake);
+        self.last_discord_share = None;
+        self.discord_share_job = Some(ActiveDiscordShare {
+            clip_path,
+            clip_name,
+            max_mb,
+            progress_pct,
+            cancel_flag,
+            rx,
+        });
+        if let Err(err) = thread::Builder::new()
+            .name("discord-share".into())
+            .spawn(move || {
+                let res = copy_fn(req, pct_worker, cancel_worker);
+                let _ = tx.send(res);
+                (wake)();
+            })
+        {
+            self.discord_share_job = None;
+            self.show_error_toast(
+                "Copy for Discord Failed",
+                &format!("Failed to start export thread: {err}"),
+            );
+        }
+    }
+
+    fn poll_discord_share(&mut self) {
+        let Some(res) = take_completed_worker_result(
+            &mut self.discord_share_job,
+            |j| &j.rx,
+            "Discord export worker exited unexpectedly. Please retry.",
+        ) else {
+            return;
+        };
+        self.discord_share_job = None;
+        match res {
+            Ok(done) => {
+                let folder = done.output_path.parent().map(Path::to_path_buf);
+                (self.callbacks.on_show_toast)(ToastMessage {
+                    tone: ToastTone::Success,
+                    badge: "DISCORD READY".to_string(),
+                    title: format!("Copied (<{} MB) — Hit Ctrl+V in Discord", done.max_mb),
+                    subtitle: done.summary.clone(),
+                    primary_action: Some(ToastAction {
+                        label: "PLAY".to_string(),
+                        path: done.output_path.clone(),
+                    }),
+                    folder_path: folder,
+                    force_show: true,
+                    duration_ms: DEFAULT_TOAST_DURATION_MS,
+                });
+                self.last_discord_share = Some((done.output_path, done.summary));
+            }
+            Err(err) if err == "Export cancelled." => {
+                self.show_info_toast("Discord Copy Cancelled", "Cancelled clip shrink cleanly.");
+            }
+            Err(err) => {
+                self.show_error_toast("Copy for Discord Failed", &err);
+            }
+        }
+    }
+    /// Lazily touch or enqueue a thumbnail decode ONLY when its card is visible in the viewport.
+    fn touch_or_request_thumb(&mut self, path: &Path) {
+        self.thumb_use_clock = self.thumb_use_clock.saturating_add(1);
+        self.clip_thumb_last_used
+            .insert(path.to_path_buf(), self.thumb_use_clock);
+        if !self.clip_textures.contains_key(path)
+            && self.clip_thumb_pending.len() < MAX_PENDING_THUMBS
+            && self.clip_thumb_pending.insert(path.to_path_buf())
+        {
+            let _ = self.thumb_req_tx.send(path.to_path_buf());
+        }
+    }
+
+    /// Evict least-recently-used GPU thumbnail textures beyond `MAX_CACHED_THUMBS`, preserving
+    /// every thumbnail currently visible in the active scroll viewport.
+    fn evict_lru_thumbs(&mut self, keep_visible: &HashSet<PathBuf>) {
+        if self.clip_textures.len() <= MAX_CACHED_THUMBS {
+            return;
+        }
+        let mut candidates: Vec<(u64, PathBuf)> = self
+            .clip_textures
+            .keys()
+            .filter(|p| !keep_visible.contains(*p))
+            .map(|p| {
+                (
+                    self.clip_thumb_last_used.get(p).copied().unwrap_or(0),
+                    p.clone(),
+                )
+            })
+            .collect();
+        candidates.sort_by_key(|(ts, _)| *ts);
+        let excess = self.clip_textures.len().saturating_sub(MAX_CACHED_THUMBS);
+        for (_, path) in candidates.into_iter().take(excess) {
+            self.clip_textures.remove(&path);
+            self.clip_thumb_last_used.remove(&path);
+        }
+    }
+
+    fn sync_draft_derived_fields(&mut self) {
+        self.draft.replay.sync_rate_control_from_smart();
+        self.draft.clamp_long_clip_to_buffer();
+    }
+
+    fn show_info_toast(&self, title: &str, subtitle: &str) {
+        (self.callbacks.on_show_toast)(ToastMessage::simple(
+            ToastTone::Info,
+            "INFO",
+            title,
+            subtitle,
+        ));
+    }
+
+    fn show_error_toast(&self, title: &str, subtitle: &str) {
+        let mut msg = ToastMessage::simple(ToastTone::Error, "ERROR", title, subtitle);
+        msg.force_show = true;
+        (self.callbacks.on_show_toast)(msg);
+    }
+
+    fn show_placement_preview_toast(&self) {
+        (self.callbacks.on_sync_toast_settings)(
+            self.draft.notifications_enabled,
+            self.draft.notification_position,
+            self.draft.notification_custom_x,
+            self.draft.notification_custom_y,
+            self.draft.exclude_overlay_from_capture,
+        );
+        let pos_label = match self.draft.notification_position {
+            NotificationPosition::Custom => match (
+                self.draft.notification_custom_x,
+                self.draft.notification_custom_y,
+            ) {
+                (Some(x), Some(y)) => format!("Custom ({x}, {y})"),
+                _ => "Custom".to_string(),
+            },
+            other => other.label().to_string(),
+        };
+        (self.callbacks.on_show_toast)(ToastMessage {
+            tone: ToastTone::Info,
+            badge: "PREVIEW".to_string(),
+            title: format!("Pop-up Position: {pos_label}"),
+            subtitle: "Drag this notification anywhere on screen · auto-hides in 5s".to_string(),
+            primary_action: None,
+            folder_path: None,
+            force_show: true,
+            duration_ms: DEFAULT_TOAST_DURATION_MS,
+        });
+    }
+
+    fn commit_config_now(&mut self, msg: Option<&str>) {
+        self.sync_draft_derived_fields();
+        if let CaptureTarget::WindowTitleContains(ref s) = self.draft.target
+            && s.trim().is_empty()
+        {
+            self.show_error_toast("Invalid Source", "Window title filter cannot be empty.");
+            return;
+        }
+        if self.handle.status().is_recording {
+            let active = self.handle.config();
+            let audio_endpoints_changed = self.draft.capture_desktop_audio
+                != active.capture_desktop_audio
+                || self.draft.audio_output_device != active.audio_output_device
+                || self.draft.mic_mode.is_enabled() != active.mic_mode.is_enabled()
+                || self.draft.audio_mic_device != active.audio_mic_device
+                || self.draft.audio_bitrate_kbps != active.audio_bitrate_kbps
+                || self.draft.audio_track_mode != active.audio_track_mode;
+            if self.video_settings_dirty() || audio_endpoints_changed {
+                // Keep UI draft aligned with the live engine while continuous recording holds
+                // the single hardware encoder & audio track layout open.
+                self.draft.replay.fps = active.replay.fps;
+                self.draft.replay.resolution = active.replay.resolution;
+                self.draft.replay.codec = active.replay.codec;
+                self.draft.replay.hdr_10bit = active.replay.hdr_10bit;
+                self.draft.replay.bitrate_mbps = active.replay.bitrate_mbps;
+                self.draft.replay.smart_bitrate = active.replay.smart_bitrate;
+                self.draft.replay.smart_bitrate_quality = active.replay.smart_bitrate_quality;
+                self.draft.replay.gop_secs = active.replay.gop_secs;
+                self.draft.replay.capture_cursor = active.replay.capture_cursor;
+                self.draft.target = active.target;
+                self.draft.capture_desktop_audio = active.capture_desktop_audio;
+                self.draft.audio_output_device = active.audio_output_device;
+                self.draft.mic_mode = active.mic_mode;
+                self.draft.audio_mic_device = active.audio_mic_device;
+                self.draft.audio_bitrate_kbps = active.audio_bitrate_kbps;
+                self.draft.audio_track_mode = active.audio_track_mode;
+                self.show_error_toast(
+                    "Recording Active",
+                    "Stop active recording before changing video quality, source, or audio track layout.",
+                );
+                return;
+            }
+        }
+        if let Err(err) = self.draft.validate() {
+            self.show_error_toast("Invalid Setting", &err.to_string());
+            return;
+        }
+        if let Err(err) = self
+            .handle
+            .send(EngineCommand::ApplyConfig(Box::new(self.draft.clone())))
+        {
+            self.show_error_toast("Engine Error", &format!("Engine channel error: {err}"));
+        } else if let Some(text) = msg {
+            self.show_info_toast(text, "Saved · auto-closes in 5s");
+        }
+    }
+
+    fn push_live_audio_mix(&self) {
+        let mut mix = self.draft.audio_mix_params();
+        mix.mic_monitor = self.mic_monitor_on && self.draft.mic_mode.is_enabled();
+        let _ = self.handle.send(EngineCommand::UpdateAudioMix(mix));
+    }
+
+    /// True only when capture source, resolution, FPS, codec, smart bitrate, or cursor changed
+    /// (buffer duration & RAM cap resize live immediately without restarting capture!).
+    fn video_settings_dirty(&self) -> bool {
+        let active = self.handle.config();
+        self.draft.replay.fps != active.replay.fps
+            || self.draft.replay.resolution != active.replay.resolution
+            || self.draft.replay.codec != active.replay.codec
+            || self.draft.replay.hdr_10bit != active.replay.hdr_10bit
+            || self.draft.replay.bitrate_mbps != active.replay.bitrate_mbps
+            || self.draft.replay.smart_bitrate != active.replay.smart_bitrate
+            || self.draft.replay.smart_bitrate_quality != active.replay.smart_bitrate_quality
+            || self.draft.replay.gop_secs != active.replay.gop_secs
+            || self.draft.replay.capture_cursor != active.replay.capture_cursor
+            || self.draft.target != active.target
+    }
+
+    /// Commit buffer length / RAM cap / storage mode changes directly.
+    fn commit_buffer_limits_live(&mut self) {
+        self.draft.clamp_long_clip_to_buffer();
+        let mut next = self.handle.config();
+        next.replay.lookback_secs = self.draft.replay.lookback_secs;
+        next.replay.buffer_max_ram_mb = self.draft.replay.buffer_max_ram_mb;
+        next.replay.buffer_storage = self.draft.replay.buffer_storage;
+        next.long_clip_secs = self.draft.long_clip_secs.min(next.replay.lookback_secs);
+        if let Err(err) = next.validate() {
+            self.show_error_toast("Invalid Buffer Setting", &err.to_string());
+            return;
+        }
+        let _ = self.handle.send(EngineCommand::ApplyConfig(Box::new(next)));
+    }
+
+    /// Commit ONLY Discord Share default cap & codec compatibility preferences live onto the
+    /// active config without applying any unapplied capture/encoder/audio edits in `self.draft`
+    /// (so changing a sharing preference can never restart Instant Replay or discard footage).
+    fn commit_discord_prefs_live(&mut self, max_mb: u32, keep_original_codec: bool) {
+        if let Err(err) = commit_discord_prefs_on_handle(
+            &mut self.draft,
+            &self.handle,
+            max_mb,
+            keep_original_codec,
+        ) {
+            self.show_error_toast("Invalid Discord Setting", &err);
+        }
+    }
+
+    fn refresh_clips(&mut self) {
+        let dir = self.handle.config().clips_dir;
+        self.clips = scan_clips_dir(&dir);
+        self.screenshots = scan_screenshots_dir(&dir);
+        match LibraryMetadata::try_load(&dir) {
+            Ok(meta) => {
+                self.library_meta = meta;
+                self.library_meta_load_error = None;
+            }
+            Err(err) => {
+                if self.last_clips_scan_dir.as_ref() != Some(&dir) {
+                    self.library_meta = LibraryMetadata::default();
+                    self.library_meta_load_error = Some(err.to_string());
+                }
+                self.show_error_toast(
+                    "Library Metadata Read Failed",
+                    &format!("Preserving current library state: {err}"),
+                );
+            }
+        }
+        self.library_meta_rev
+            .set(self.library_meta_rev.get().wrapping_add(1));
+        self.last_clips_scan_dir = Some(dir);
+        // Prune deleted clip & screenshot textures from GPU cache.
+        let keep: HashSet<&PathBuf> = self
+            .clips
+            .iter()
+            .map(|c| &c.path)
+            .chain(self.screenshots.iter().map(|s| &s.path))
+            .collect();
+        self.clip_textures.retain(|p, _| keep.contains(p));
+        self.clip_thumb_last_used.retain(|p, _| keep.contains(p));
+        // Thumbnails load lazily on visibility inside Library galleries (zero eager decode spikes).
+    }
+
+    fn open_clip_preview(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        bookmarks: Vec<ClipBookmark>,
+        autoplay: bool,
+    ) {
+        self.confirm_delete_clip = None;
+        self.confirm_delete_bulk = None;
+        if let Some(ref existing) = self.active_preview
+            && existing.path == path
+        {
+            existing.session.set_loop_range(None);
+            existing.session.set_playing(autoplay);
+            return;
+        }
+        // Close any previous player & remix panel first so old audio/decoder handles free immediately.
+        self.close_remix_panel();
+        self.active_preview = None;
+        let _ = self.probe_clip_audio_cached(&path);
+        match (self.callbacks.on_open_clip_player)(&path, Some(Arc::clone(&self.ui_wake))) {
+            Ok(session) => {
+                if autoplay {
+                    session.set_playing(true);
+                }
+                self.active_preview = Some(ActiveClipPreview {
+                    path,
+                    name,
+                    bookmarks,
+                    session,
+                    texture: None,
+                    last_frame_seq: 0,
+                    displayed_pts_secs: 0.0,
+                    scrub_pts_secs: None,
+                });
+            }
+            Err(err) => {
+                self.show_error_toast("Preview Unavailable", &err);
+            }
+        }
+    }
+
+    fn close_clip_preview(&mut self) {
+        self.close_remix_panel();
+        self.active_preview = None;
+    }
+
+    fn poll_clip_preview_texture(&mut self, ctx: &egui::Context) {
+        let Some(ref mut preview) = self.active_preview else {
+            return;
+        };
+        if let Some((seq, pts, img)) = preview.session.take_latest_frame(preview.last_frame_seq) {
+            preview.last_frame_seq = seq;
+            preview.displayed_pts_secs = pts;
+            let ci = ColorImage::from_rgba_unmultiplied(
+                [img.width as usize, img.height as usize],
+                &img.rgba,
+            );
+            preview.session.recycle_frame_buffer(img.rgba);
+            if let Some(ref mut tex) = preview.texture {
+                tex.set(ci, TextureOptions::LINEAR);
+            } else {
+                preview.texture =
+                    Some(ctx.load_texture("clip_preview_frame", ci, TextureOptions::LINEAR));
+            }
+        }
+    }
+
+    fn save_library_meta(&self) {
+        self.library_meta_rev
+            .set(self.library_meta_rev.get().wrapping_add(1));
+        if let Some(ref reason) = self.library_meta_load_error {
+            self.show_error_toast(
+                "Library Save Blocked",
+                &format!("Refusing to overwrite .wisp-library.toml after load error: {reason}"),
+            );
+            return;
+        }
+        let dir = self.handle.config().clips_dir;
+        if let Err(err) = self.library_meta.save(&dir) {
+            self.show_error_toast("Library Save Failed", &err.to_string());
+        }
+    }
+
+    fn delete_clips_bulk(&mut self, targets: Vec<(PathBuf, String)>) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut deleted = 0_usize;
+        let mut freed_bytes = 0_u64;
+        let mut failed = 0_usize;
+
+        for (path, name) in targets {
+            if self.trim_modal.as_ref().is_some_and(|t| t.path == path) {
+                self.trim_modal = None;
+            }
+            if self.remix_panel.as_ref().is_some_and(|r| r.path == path) {
+                self.close_remix_panel();
+            }
+            if self.active_preview.as_ref().is_some_and(|p| p.path == path) {
+                self.close_clip_preview();
+            }
+            let bytes = fs::metadata(&path).map_or(0, |m| m.len());
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(path.with_extension("bookmarks.toml"));
+                    let _ = fs::remove_file(audio_manifest_sidecar_path(&path));
+                    self.library_meta.remove_clip(&name);
+                    self.clip_audio_probe_cache.remove(&path);
+                    self.clip_textures.remove(&path);
+                    self.clip_thumb_last_used.remove(&path);
+                    self.clip_thumb_pending.remove(&path);
+                    self.selected_clips.remove(&path);
+                    deleted += 1;
+                    freed_bytes = freed_bytes.saturating_add(bytes);
+                }
+                Err(_) => {
+                    failed += 1;
+                }
+            }
+        }
+
+        self.confirm_delete_clip = None;
+        self.confirm_delete_bulk = None;
+
+        if deleted > 0 {
+            self.save_library_meta();
+            self.refresh_clips();
+            let freed_mb = freed_bytes as f64 / (1024.0 * 1024.0);
+            let title = if deleted == 1 {
+                "1 Clip Deleted".to_string()
+            } else {
+                format!("{deleted} Clips Deleted")
+            };
+            let detail = if failed > 0 {
+                format!("{freed_mb:.1} MB freed · {failed} failed")
+            } else {
+                format!("{freed_mb:.1} MB freed")
+            };
+            self.show_info_toast(&title, &detail);
+        } else if failed > 0 {
+            self.show_error_toast(
+                "Delete Failed",
+                &format!("Could not remove {failed} clip file(s)."),
+            );
+        }
+    }
+}
+
+impl D3d11EguiApp for ControlApp {
+    fn clear_color(&self) -> [f32; 4] {
+        [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0]
+    }
+
+    fn should_exit(&self) -> bool {
+        self.handle.is_quit_requested()
+    }
+
+    fn on_exit(&mut self) {
+        self.active_preview = None;
+        if self.mic_monitor_on {
+            self.mic_monitor_on = false;
+            self.push_live_audio_mix();
+        }
+    }
+
+    fn update(&mut self, ctx: &egui::Context) {
+        if self.handle.is_quit_requested() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        self.poll_diagnostics_jobs(ctx);
+
+        // Switch tab on demand if the Minimal HUD or tray requested e.g. LIBRARY or QUALITY.
+        let req_tab = self
+            .requested_tab_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(req_tab) = req_tab {
+            let parsed = InitialTab::parse(&req_tab);
+            let (m, s) = map_initial_tab(parsed);
+            self.main_tab = m;
+            self.settings_tab = s;
+            if self.main_tab == MainTab::Library {
+                self.refresh_clips();
+            } else if self.main_tab == MainTab::Settings
+                && self.settings_tab == SettingsTab::Diagnostics
+            {
+                self.trigger_refresh_log_tail(ctx);
+            }
+        }
+
+        // Pressing Escape cleanly dismisses open modals/pickers/trimmers/previews/delete confirmations.
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.changelog_modal_open {
+                self.changelog_modal_open = false;
+            } else if self.discord_share_modal.is_some() {
+                self.discord_share_modal = None;
+            } else if self.show_source_picker {
+                self.show_source_picker = false;
+                self.source_cards.clear();
+            } else if self.remix_panel.is_some() {
+                self.close_remix_panel();
+            } else if self.trim_modal.is_some() {
+                self.trim_modal = None;
+                if let Some(ref preview) = self.active_preview {
+                    preview.session.set_loop_range(None);
+                }
+            } else if self.active_preview.is_some() {
+                self.close_clip_preview();
+            } else if self.confirm_delete_bulk.is_some() {
+                self.confirm_delete_bulk = None;
+            } else if !self.selected_clips.is_empty() {
+                self.selected_clips.clear();
+            } else if self.confirm_delete_clip.is_some() {
+                self.confirm_delete_clip = None;
+            }
+        }
+
+        // Pressing Space toggles Play/Pause once cleanly (consuming the key so a previously
+        // clicked button cannot also fire and double-toggle playback!).
+        if !ctx.wants_keyboard_input()
+            && !self.changelog_modal_open
+            && self.discord_share_modal.is_none()
+            && self.main_tab == MainTab::Library
+            && self.media_sub_tab == MediaSubTab::Clips
+            && self.active_preview.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Space))
+            && let Some(ref preview) = self.active_preview
+        {
+            let snap = preview.session.snapshot();
+            if snap.is_playing {
+                preview.session.set_playing(false);
+            } else {
+                if let Some(ref tm) = self.trim_modal
+                    && tm.path == preview.path
+                    && (snap.position_secs < f64::from(tm.start_secs)
+                        || snap.position_secs >= f64::from(tm.end_secs) - 0.1)
+                {
+                    preview.session.seek(f64::from(tm.start_secs));
+                }
+                preview.session.set_playing(true);
+            }
+        }
+
+        // Pause preview audio cleanly if user switches away from Library.
+        if self.main_tab != MainTab::Library
+            && let Some(ref preview) = self.active_preview
+        {
+            let snap = preview.session.snapshot();
+            if snap.is_playing {
+                preview.session.set_playing(false);
+            }
+        }
+
+        self.poll_async_textures(ctx);
+        self.poll_clip_preview_texture(ctx);
+        self.poll_remix_export();
+        self.poll_discord_share();
+
+        // Adaptive repaint + IPC polling cadence:
+        // - Minimized: 0 Hz UI repaint, 1.5 s IPC heartbeat (0.00% CPU).
+        // - Focused Audio tab (live VU meters): 10 Hz UI + 100 ms IPC.
+        // - Loading visible async thumbnails/sources: ~6.7 Hz UI until loaded.
+        // - Home dashboard (buffer clock + 1 Hz telemetry): 1 Hz focused, 0.5 Hz unfocused.
+        // - Static tabs (Quality, Hotkeys, Auto-Clips, Storage, App, Diagnostics, paused Library):
+        //   true 0 Hz event-driven idle (zero idle GPU/CPU repaints; wakes instantaneously on input,
+        //   thumbnail completion, or IPC status events).
+        let (is_minimized, is_focused) = ctx.input(|i| {
+            (
+                i.viewport().minimized.unwrap_or(false),
+                i.viewport().focused.unwrap_or(true),
+            )
+        });
+        let status = self.handle.status();
+        let updater_busy = self.handle.updater().is_busy();
+        let is_running = matches!(status.state, EngineState::Running | EngineState::Starting);
+        let is_recording = status.is_recording;
+
+        let live_meters_visible =
+            self.main_tab == MainTab::Settings && self.settings_tab == SettingsTab::Audio;
+        let async_loading =
+            self.sources_loading || !self.clip_thumb_pending.is_empty() || updater_busy;
+        let home_visible = self.main_tab == MainTab::Home;
+
+        let ipc_ms: u32 = if is_minimized {
+            1500
+        } else if is_focused && live_meters_visible {
+            100
+        } else if updater_busy {
+            200
+        } else if is_recording {
+            500
+        } else if is_focused {
+            1000
+        } else {
+            1500
+        };
+        if let Some(ref hint) = self.callbacks.ipc_poll_interval_ms {
+            hint.store(ipc_ms, Ordering::Relaxed);
+        }
+
+        let preview_playing = self.main_tab == MainTab::Library
+            && self
+                .active_preview
+                .as_ref()
+                .is_some_and(|p| p.session.snapshot().is_playing);
+        let export_busy = self.discord_share_job.is_some();
+        let remix_busy = self.remix_export_job.is_some();
+
+        if !is_minimized {
+            let repaint_interval = if export_busy || remix_busy {
+                Some(Duration::from_millis(100))
+            } else if preview_playing {
+                // `player.rs` wakes the UI directly on every new ~30 FPS decoded frame; keep only
+                // a gentle 120 ms fallback so we never double-fire repaints mid-frame.
+                Some(Duration::from_millis(120))
+            } else if async_loading {
+                Some(Duration::from_millis(150))
+            } else if is_focused && live_meters_visible {
+                Some(Duration::from_millis(100))
+            } else if is_recording {
+                // Keep elapsed recording timer ticking smoothly across all tabs.
+                Some(Duration::from_millis(500))
+            } else if home_visible {
+                Some(Duration::from_millis(if is_focused { 1000 } else { 2000 }))
+            } else {
+                // Static tabs (Settings, paused Library): true 0 Hz event-driven idle.
+                None
+            };
+            if let Some(interval) = repaint_interval {
+                ctx.request_repaint_after(interval);
+            }
+        }
+
+        // Reflect live notification drag-to-place coordinates saved from the Win32 popup window.
+        let live_cfg = self.handle.config();
+        if live_cfg.notification_position == NotificationPosition::Custom
+            && (self.draft.notification_custom_x != live_cfg.notification_custom_x
+                || self.draft.notification_custom_y != live_cfg.notification_custom_y)
+        {
+            self.draft.notification_position = live_cfg.notification_position;
+            self.draft.notification_custom_x = live_cfg.notification_custom_x;
+            self.draft.notification_custom_y = live_cfg.notification_custom_y;
+        }
+        // Keep Quick Mic toggle changes made on the Minimal HUD reflected here too.
+        if self.draft.mic_mode != live_cfg.mic_mode {
+            self.draft.mic_mode = live_cfg.mic_mode;
+            if !self.draft.mic_mode.is_enabled() {
+                self.mic_monitor_on = false;
+            }
+        }
+
+        if let Some(ref saved) = status.last_saved_clip
+            && !self.clips.iter().any(|c| c.path == saved.path)
+        {
+            self.refresh_clips();
+        }
+        if let Some(ref shot) = status.last_screenshot
+            && !self.screenshots.iter().any(|s| s.path == shot.path)
+        {
+            self.refresh_clips();
+        }
+
+        if active_theme(ctx).id != self.draft.ui_theme {
+            apply_obsidian_theme_preset(ctx, self.draft.ui_theme);
+        }
+
+        self.render_app_window(ctx, &status, is_running);
+    }
+}
+
+impl ControlApp {
+    fn render_app_window(&mut self, ctx: &egui::Context, status: &EngineStatus, is_running: bool) {
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if !is_maximized {
+            handle_frameless_resize_edges(ctx);
+        }
+
+        // Focus views (`Replays (MALD)` & Theater clip player) auto-hide the 268 px Right Telemetry
+        // Rail to reclaim +268 px (+35%) of canvas width while keeping a 1-click toggle chip in the titlebar.
+        let in_focus_canvas = self.main_tab == MainTab::Library
+            && self.media_sub_tab == MediaSubTab::Clips
+            && self.active_preview.is_some()
+            && self.player_theater_mode;
+        let screen_w = ctx.screen_rect().width();
+        let can_show_rail = screen_w >= 1040.0;
+        let show_rail = should_show_right_rail(
+            screen_w,
+            in_focus_canvas,
+            self.right_rail_pinned_in_focus,
+            self.right_rail_hidden_in_normal,
+        );
+
+        // ── Integrated Frameless Obsidian Titlebar (Brand + Breadcrumb + Quick Actions + ─ □ ×)
+        egui::TopBottomPanel::top("wisp_titlebar")
+            .exact_height(44.0)
+            .frame(Frame::NONE.fill(BG_SURFACE).inner_margin(Margin::ZERO))
+            .show(ctx, |ui| {
+                let bar_rect = ui.max_rect();
+
+                // Background drag / double-click-to-maximize zone across the entire titlebar
+                // (drawn first in lower interact layer so buttons placed on top receive clicks).
+                let drag_resp = ui.interact(
+                    bar_rect,
+                    ui.id().with("titlebar_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.double_clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+                } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(bar_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        // Left brand zone aligned exactly with the 214px left sidebar.
+                        ui.allocate_ui_with_layout(
+                            vec2(214.0, 44.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add_space(12.0);
+                                if self.logo_texture.is_none() {
+                                    self.logo_texture = load_wisp_logo_texture(ctx);
+                                }
+                                paint_wisp_mini_badge(ui, self.logo_texture.as_ref(), is_running);
+                                ui.add_space(8.0);
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.label(
+                                    RichText::new("wisp")
+                                        .font(FontId::proportional(17.5))
+                                        .strong()
+                                        .color(TEXT_WHITE),
+                                );
+                                let dot_brand_col =
+                                    if active_theme(ctx).id == UiThemePreset::ObsidianPrism {
+                                        CYAN
+                                    } else {
+                                        INDIGO_BORDER
+                                    };
+                                ui.label(
+                                    RichText::new(".")
+                                        .font(FontId::proportional(17.5))
+                                        .strong()
+                                        .color(dot_brand_col),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_space(12.0);
+                                    let (dot_col, txt) = if status.is_recording {
+                                        (
+                                            RED,
+                                            if status.recording_starting {
+                                                "● REC…".to_string()
+                                            } else {
+                                                format!(
+                                                    "● REC {}",
+                                                    format_rec_elapsed(
+                                                        status.recording_elapsed_secs
+                                                    )
+                                                )
+                                            },
+                                        )
+                                    } else if status.replay_buffering {
+                                        (EMERALD, "● LIVE".to_string())
+                                    } else {
+                                        (CRIMSON, "● OFF".to_string())
+                                    };
+                                    ui.label(
+                                        RichText::new(txt)
+                                            .font(FontId::monospace(9.5))
+                                            .strong()
+                                            .color(dot_col),
+                                    );
+                                });
+                            },
+                        );
+
+                        // Vertical seam matching the left sidebar border.
+                        ui.painter().line_segment(
+                            [
+                                pos2(bar_rect.left() + 214.0, bar_rect.top()),
+                                pos2(bar_rect.left() + 214.0, bar_rect.bottom()),
+                            ],
+                            Stroke::new(1.0_f32, BORDER_GRID),
+                        );
+
+                        // Center breadcrumb + Right quick capture actions + Window controls (`─ □ ×`)
+                        let rem_w = (bar_rect.width() - 214.0).max(200.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(rem_w, 44.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add_space(16.0);
+                                let (crumb, is_tbd): (String, bool) = match self.main_tab {
+                                    MainTab::Home => ("HOME".to_string(), false),
+                                    MainTab::Library => match self.media_sub_tab {
+                                        MediaSubTab::Clips => (
+                                            format!(
+                                                "LIBRARY / {}",
+                                                self.library_filter.label(&self.library_meta)
+                                            ),
+                                            false,
+                                        ),
+                                        MediaSubTab::Screenshots => {
+                                            ("LIBRARY / SCREENSHOTS".to_string(), false)
+                                        }
+                                        MediaSubTab::CloudTbd => {
+                                            ("LIBRARY / CLOUD".to_string(), true)
+                                        }
+                                        MediaSubTab::EditorTbd => {
+                                            ("LIBRARY / CLIP EDITOR".to_string(), true)
+                                        }
+                                        MediaSubTab::MontagesTbd => {
+                                            ("LIBRARY / MONTAGES".to_string(), true)
+                                        }
+                                    },
+                                    MainTab::Settings => match self.settings_tab {
+                                        SettingsTab::Extensions => {
+                                            ("SETTINGS / EXTENSIONS".to_string(), false)
+                                        }
+                                        SettingsTab::Quality => {
+                                            ("SETTINGS / QUALITY".to_string(), false)
+                                        }
+                                        SettingsTab::Audio => {
+                                            ("SETTINGS / AUDIO".to_string(), false)
+                                        }
+                                        SettingsTab::CaptureHotkeys => {
+                                            ("SETTINGS / CAPTURE HOTKEYS".to_string(), false)
+                                        }
+                                        SettingsTab::Games => {
+                                            ("SETTINGS / GAMES".to_string(), true)
+                                        }
+                                        SettingsTab::AutoClips => {
+                                            ("SETTINGS / AUTO-CLIPS".to_string(), false)
+                                        }
+                                        SettingsTab::Storage => {
+                                            ("SETTINGS / STORAGE".to_string(), false)
+                                        }
+                                        SettingsTab::AppSettings => {
+                                            ("SETTINGS / APP SETTINGS".to_string(), false)
+                                        }
+                                        SettingsTab::Diagnostics => {
+                                            ("SETTINGS / DIAGNOSTICS".to_string(), false)
+                                        }
+                                    },
+                                };
+                                ui.label(
+                                    RichText::new(crumb)
+                                        .font(FontId::monospace(11.5))
+                                        .strong()
+                                        .color(TEXT_WHITE),
+                                );
+                                if is_tbd {
+                                    ui.add_space(6.0);
+                                    incomplete_badge(ui, "INCOMPLETE");
+                                }
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    // Native-style frameless window controls (Rune Icons + stroke-matched Maximize)
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    if titlebar_chrome_btn(ui, WispIcon::Close, true, "Close")
+                                        .clicked()
+                                    {
+                                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                                    }
+                                    let (max_icon, max_tip) = if is_maximized {
+                                        (WispIcon::Restore, "Restore")
+                                    } else {
+                                        (WispIcon::Maximize, "Maximize")
+                                    };
+                                    if titlebar_chrome_btn(ui, max_icon, false, max_tip).clicked() {
+                                        ctx.send_viewport_cmd(ViewportCommand::Maximized(
+                                            !is_maximized,
+                                        ));
+                                    }
+                                    if titlebar_chrome_btn(
+                                        ui,
+                                        WispIcon::Minimize,
+                                        false,
+                                        "Minimize",
+                                    )
+                                    .clicked()
+                                    {
+                                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                                    }
+
+                                    // Vertical separator between capture actions and window buttons
+                                    ui.add_space(8.0);
+                                    let (sep_r, _) =
+                                        ui.allocate_exact_size(vec2(1.0, 20.0), Sense::hover());
+                                    ui.painter().line_segment(
+                                        [sep_r.center_top(), sep_r.center_bottom()],
+                                        Stroke::new(1.0_f32, BORDER_GRID),
+                                    );
+                                    ui.add_space(10.0);
+
+                                    // Quick capture controls: [● LIVE | OFF], [● REC], [SHORT], [LONG], [SHOT], [Bookmark]
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let cfg_now = self.handle.config();
+                                    let save_enabled = matches!(status.state, EngineState::Running)
+                                        && status.replay_buffering;
+                                    let mark_enabled = matches!(status.state, EngineState::Running);
+                                    let clip_save_enabled = save_enabled
+                                        && status.buffer_gop_count > 0
+                                        && status.buffered_secs >= 0.5;
+                                    let ui_theme = active_theme(ctx);
+
+                                    if ui
+                                        .add_enabled_ui(mark_enabled, |ui| {
+                                            icon_button_styled(
+                                                ui,
+                                                WispIcon::BookmarkFilled,
+                                                13.0,
+                                                "",
+                                                10.0,
+                                                if mark_enabled {
+                                                    ui_theme.icon_warning
+                                                } else {
+                                                    IconFill::solid(TEXT_LABEL)
+                                                },
+                                                AMBER,
+                                                if mark_enabled { AMBER_BG } else { BG_CELL },
+                                                Color32::from_rgb(56, 36, 12),
+                                                if mark_enabled {
+                                                    AMBER_BORDER
+                                                } else {
+                                                    BORDER_GRID
+                                                },
+                                                AMBER,
+                                                vec2(28.0, 26.0),
+                                            )
+                                        })
+                                        .inner
+                                        .on_hover_text(format!(
+                                            "Add Bookmark ({})",
+                                            cfg_now.bookmark_hotkey
+                                        ))
+                                        .clicked()
+                                    {
+                                        (self.callbacks.on_bookmark)(&self.handle);
+                                    }
+
+                                    if icon_sharp_button(
+                                        ui,
+                                        WispIcon::Camera,
+                                        "SHOT",
+                                        false,
+                                        vec2(62.0, 26.0),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Take Screenshot ({})",
+                                        cfg_now.screenshot_hotkey
+                                    ))
+                                    .clicked()
+                                    {
+                                        (self.callbacks.on_screenshot)(&self.handle);
+                                    }
+
+                                    let quick_save_btn =
+                                        |ui: &mut egui::Ui,
+                                         label: String,
+                                         active_fill: Color32,
+                                         min_w: f32,
+                                         enabled_tip: String|
+                                         -> bool {
+                                            ui.add_enabled(
+                                                clip_save_enabled,
+                                                egui::Button::new(
+                                                    RichText::new(label)
+                                                        .font(FontId::monospace(10.0))
+                                                        .strong()
+                                                        .color(if clip_save_enabled {
+                                                            TEXT_WHITE
+                                                        } else {
+                                                            TEXT_LABEL
+                                                        }),
+                                                )
+                                                .fill(if clip_save_enabled {
+                                                    active_fill
+                                                } else {
+                                                    BG_CELL
+                                                })
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    if clip_save_enabled {
+                                                        INDIGO_BORDER
+                                                    } else {
+                                                        BORDER_GRID
+                                                    },
+                                                ))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(vec2(min_w, 26.0)),
+                                            )
+                                            .on_hover_text(if clip_save_enabled {
+                                                enabled_tip
+                                            } else if save_enabled {
+                                                "Buffering fresh footage after clip save..."
+                                                    .to_string()
+                                            } else {
+                                                "Start Instant Replay to save clips".to_string()
+                                            })
+                                            .clicked()
+                                        };
+
+                                    let long_secs = cfg_now.effective_long_clip_secs();
+                                    if quick_save_btn(
+                                        ui,
+                                        format!("LONG {}", format_compact_dur(long_secs)),
+                                        INDIGO_TINT,
+                                        70.0,
+                                        format!(
+                                            "Save Long Clip ({} · {})",
+                                            format_mm_ss(long_secs),
+                                            cfg_now.save_hotkey
+                                        ),
+                                    ) {
+                                        (self.callbacks.on_manual_save)(&self.handle);
+                                    }
+
+                                    if quick_save_btn(
+                                        ui,
+                                        format!("SHORT {}S", cfg_now.short_clip_secs),
+                                        INDIGO_SOLID,
+                                        78.0,
+                                        format!(
+                                            "Save Short Clip & reset buffer ({}s · {})",
+                                            cfg_now.short_clip_secs, cfg_now.short_clip_hotkey
+                                        ),
+                                    ) {
+                                        (self.callbacks.on_short_save)(&self.handle);
+                                    }
+
+                                    // Continuous Recording toggle (`● REC` / `■ MM:SS`)
+                                    let is_rec = status.is_recording;
+                                    let rec_lbl = if is_rec {
+                                        if status.recording_starting {
+                                            "● REC…".to_string()
+                                        } else {
+                                            format!(
+                                                "■ {}",
+                                                format_rec_elapsed(status.recording_elapsed_secs)
+                                            )
+                                        }
+                                    } else {
+                                        "● REC".to_string()
+                                    };
+                                    let rec_tip = if is_rec {
+                                        format!(
+                                            "Stop Continuous Recording ({:.1} MB written · {})",
+                                            status.recording_bytes as f64 / (1024.0 * 1024.0),
+                                            cfg_now.record_hotkey
+                                        )
+                                    } else {
+                                        format!(
+                                            "Start Continuous Recording to MP4 ({} · shares single HW encoder)",
+                                            cfg_now.record_hotkey
+                                        )
+                                    };
+                                    if ui
+                                        .add_sized(
+                                            vec2(74.0, 26.0),
+                                            egui::Button::new(
+                                                RichText::new(rec_lbl)
+                                                    .font(FontId::monospace(10.0))
+                                                    .strong()
+                                                    .color(if is_rec { TEXT_WHITE } else { CRIMSON }),
+                                            )
+                                            .fill(if is_rec {
+                                                Color32::from_rgb(153, 27, 27)
+                                            } else {
+                                                CRIMSON_BG
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if is_rec { RED } else { CRIMSON_BORDER },
+                                            ))
+                                            .corner_radius(CornerRadius::same(4)),
+                                        )
+                                        .on_hover_text(rec_tip)
+                                        .clicked()
+                                    {
+                                        let _ = self.handle.send(EngineCommand::ToggleRecording);
+                                    }
+
+                                    let mut mode_idx = usize::from(!status.replay_buffering);
+                                    if segmented_group_toned(
+                                        ui,
+                                        &mut mode_idx,
+                                        &[
+                                            ("● LIVE", SegmentTone::Emerald),
+                                            ("OFF", SegmentTone::Crimson),
+                                        ],
+                                        52.0,
+                                        26.0,
+                                    ) {
+                                        let cmd = if mode_idx == 0 {
+                                            EngineCommand::StartReplay
+                                        } else {
+                                            EngineCommand::StopReplay
+                                        };
+                                        let _ = self.handle.send(cmd);
+                                    }
+
+                                    // Compact 1-click Telemetry Rail toggle chip (shows live buffer/CPU when rail auto-hides)
+                                    if can_show_rail {
+                                        let rail_tip = format!(
+                                            "Buffer {} / {} ({:.1} MB) · CPU {:.1}% · RAM {:.0}M · VRAM {:.0}M\nClick to {} Telemetry Rail ({})",
+                                            format_mm_ss(status.buffered_secs as u16),
+                                            format_mm_ss(status.target_lookback_secs),
+                                            status.buffer_mb,
+                                            status.cpu_pct,
+                                            status.ram_mb,
+                                            status.vram_mb,
+                                            if show_rail { "collapse" } else { "expand" },
+                                            if show_rail {
+                                                "+268 px canvas"
+                                            } else {
+                                                "auto-hidden on focus views"
+                                            }
+                                        );
+                                        let (rail_lbl, rail_w) = if show_rail {
+                                            ("▶".to_string(), 24.0)
+                                        } else if rem_w >= 1020.0 {
+                                            (
+                                                format!(
+                                                    "◀ {} · {:.1}%",
+                                                    format_mm_ss(status.buffered_secs as u16),
+                                                    status.cpu_pct
+                                                ),
+                                                96.0,
+                                            )
+                                        } else {
+                                            ("◀ RAIL".to_string(), 56.0)
+                                        };
+                                        let rail_fg = if show_rail {
+                                            TEXT_SECONDARY
+                                        } else if status.replay_buffering {
+                                            EMERALD
+                                        } else {
+                                            TEXT_SECONDARY
+                                        };
+                                        if ui
+                                            .add_sized(
+                                                vec2(rail_w, 26.0),
+                                                egui::Button::new(
+                                                    RichText::new(rail_lbl)
+                                                        .font(FontId::monospace(9.0))
+                                                        .strong()
+                                                        .color(rail_fg),
+                                                )
+                                                .fill(BG_CELL)
+                                                .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+                                                .corner_radius(CornerRadius::same(4)),
+                                            )
+                                            .on_hover_text(rail_tip)
+                                            .clicked()
+                                        {
+                                            if in_focus_canvas {
+                                                self.right_rail_pinned_in_focus =
+                                                    !self.right_rail_pinned_in_focus;
+                                            } else {
+                                                self.right_rail_hidden_in_normal =
+                                                    !self.right_rail_hidden_in_normal;
+                                            }
+                                        }
+                                    }
+                                });
+                            },
+                        );
+                    },
+                );
+
+                // Crisp bottom border under the integrated titlebar
+                ui.painter().line_segment(
+                    [bar_rect.left_bottom(), bar_rect.right_bottom()],
+                    Stroke::new(1.0_f32, BORDER_GRID),
+                );
+            });
+
+        // ── Left Navigation Sidebar (`Home`, `Library`, `Settings` + Categorized Settings) ─
+        egui::SidePanel::left("obs_sidebar")
+            .exact_width(214.0)
+            .resizable(false)
+            .frame(
+                Frame::NONE
+                    .fill(BG_SURFACE)
+                    .inner_margin(Margin::symmetric(12, 12)),
+            )
+            .show(ctx, |ui| {
+                // Right hairline border
+                let sr = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        pos2(sr.right() + 12.0, sr.top() - 12.0),
+                        pos2(sr.right() + 12.0, sr.bottom() + 12.0),
+                    ],
+                    Stroke::new(1.0_f32, BORDER_GRID),
+                );
+
+                // Primary Main Navigation (`Home`, `Library`, `Settings`)
+                if sidebar_nav_item(
+                    ui,
+                    WispIcon::House,
+                    "Home",
+                    self.main_tab == MainTab::Home,
+                    None,
+                    false,
+                ) {
+                    self.main_tab = MainTab::Home;
+                }
+                ui.add_space(3.0);
+                let lib_count = self.clips.len() + self.screenshots.len();
+                let lib_badge = (lib_count > 0).then(|| lib_count.to_string());
+                if sidebar_nav_item(
+                    ui,
+                    WispIcon::Library,
+                    "Library",
+                    self.main_tab == MainTab::Library,
+                    lib_badge.as_deref(),
+                    false,
+                ) {
+                    self.main_tab = MainTab::Library;
+                    self.refresh_clips();
+                }
+                ui.add_space(3.0);
+                let has_update_badge = self.handle.updater().has_available_update();
+                if paint_sidebar_row(
+                    ui,
+                    SidebarRowStyle::Primary,
+                    Some(WispIcon::Settings),
+                    None,
+                    "Settings",
+                    self.main_tab == MainTab::Settings,
+                    None,
+                    if has_update_badge {
+                        SidebarPill::UpdateDot
+                    } else {
+                        SidebarPill::None
+                    },
+                ) {
+                    self.main_tab = MainTab::Settings;
+                }
+
+                ui.add_space(10.0);
+                obs_divider(ui);
+
+                // Context-Aware Sub-Navigation (changes dynamically for Home / Library / Settings)
+                egui::ScrollArea::vertical()
+                    .id_salt(("sidebar_sub_scroll", self.main_tab as u8))
+                    .auto_shrink([false, false])
+                    .max_height((ui.available_height() - 48.0).max(120.0))
+                    .show(ui, |ui| match self.main_tab {
+                        MainTab::Home => {
+                            sidebar_section_header(ui, "OVERVIEW");
+                            let _ = sidebar_sub_item(
+                                ui,
+                                WispIcon::House,
+                                "Dashboard",
+                                true,
+                                None,
+                                false,
+                            );
+                            ui.add_space(2.0);
+                            let all_cnt = self.clips.len().to_string();
+                            if sidebar_sub_item(
+                                ui,
+                                WispIcon::Film,
+                                "All clips",
+                                false,
+                                Some(all_cnt.as_str()),
+                                false,
+                            ) {
+                                self.main_tab = MainTab::Library;
+                                self.media_sub_tab = MediaSubTab::Clips;
+                                self.library_filter = LibraryFilter::All;
+                                self.refresh_clips();
+                            }
+                            ui.add_space(2.0);
+                            let shot_cnt = self.screenshots.len().to_string();
+                            if sidebar_sub_item(
+                                ui,
+                                WispIcon::Image,
+                                "Screenshots",
+                                false,
+                                Some(shot_cnt.as_str()),
+                                false,
+                            ) {
+                                self.main_tab = MainTab::Library;
+                                self.media_sub_tab = MediaSubTab::Screenshots;
+                                self.refresh_clips();
+                            }
+
+                            ui.add_space(8.0);
+                            sidebar_section_header(ui, "QUICK SETTINGS");
+                            for (tab, icon, label) in [
+                                (SettingsTab::Quality, WispIcon::Sliders, "Quality & Codec"),
+                                (SettingsTab::Audio, WispIcon::Mic, "Audio & Mic"),
+                                (
+                                    SettingsTab::CaptureHotkeys,
+                                    WispIcon::Terminal,
+                                    "Capture Hotkeys",
+                                ),
+                                (SettingsTab::Storage, WispIcon::Archive, "Storage & Buffer"),
+                                (
+                                    SettingsTab::Diagnostics,
+                                    WispIcon::ShieldCheck,
+                                    "Diagnostics & Logs",
+                                ),
+                            ] {
+                                if sidebar_sub_item(ui, icon, label, false, None, false) {
+                                    self.main_tab = MainTab::Settings;
+                                    self.settings_tab = tab;
+                                    if tab == SettingsTab::Diagnostics {
+                                        self.trigger_refresh_log_tail(ui.ctx());
+                                    }
+                                }
+                                ui.add_space(2.0);
+                            }
+                        }
+                        MainTab::Library => {
+                            let now = SystemTime::now();
+                            let all_n = self.clips.len();
+                            let today_n = self
+                                .clips
+                                .iter()
+                                .filter(|c| {
+                                    LibraryFilter::Today.matches(c, now, &self.library_meta)
+                                })
+                                .count();
+                            let week_n = self
+                                .clips
+                                .iter()
+                                .filter(|c| {
+                                    LibraryFilter::ThisWeek.matches(c, now, &self.library_meta)
+                                })
+                                .count();
+                            let fav_n = self
+                                .clips
+                                .iter()
+                                .filter(|c| {
+                                    LibraryFilter::Favourites.matches(c, now, &self.library_meta)
+                                })
+                                .count();
+                            let edited_n = self
+                                .clips
+                                .iter()
+                                .filter(|c| {
+                                    LibraryFilter::Edited.matches(c, now, &self.library_meta)
+                                })
+                                .count();
+                            let shots_n = self.screenshots.len();
+                            let ui_theme = active_theme(ui.ctx());
+
+                            sidebar_section_header(ui, "CLIPS");
+                            for (filter, icon, tint, label, count) in [
+                                (LibraryFilter::All, WispIcon::Film, None, "All clips", all_n),
+                                (
+                                    LibraryFilter::Today,
+                                    WispIcon::Clock,
+                                    None,
+                                    "Today",
+                                    today_n,
+                                ),
+                                (
+                                    LibraryFilter::ThisWeek,
+                                    WispIcon::Clock,
+                                    None,
+                                    "This week",
+                                    week_n,
+                                ),
+                                (
+                                    LibraryFilter::Favourites,
+                                    WispIcon::StarFilled,
+                                    Some(ui_theme.icon_warning),
+                                    "Favourites",
+                                    fav_n,
+                                ),
+                                (
+                                    LibraryFilter::Edited,
+                                    WispIcon::Scissors,
+                                    None,
+                                    "Edited",
+                                    edited_n,
+                                ),
+                            ] {
+                                let cnt_str = count.to_string();
+                                let active = self.media_sub_tab == MediaSubTab::Clips
+                                    && self.library_filter == filter;
+                                if paint_sidebar_row(
+                                    ui,
+                                    SidebarRowStyle::Sub,
+                                    Some(icon),
+                                    tint,
+                                    label,
+                                    active,
+                                    Some(cnt_str.as_str()),
+                                    SidebarPill::None,
+                                ) {
+                                    self.media_sub_tab = MediaSubTab::Clips;
+                                    self.library_filter = filter;
+                                    self.confirm_delete_clip = None;
+                                    self.renaming_folder = None;
+                                }
+                                ui.add_space(2.0);
+                            }
+
+                            if sidebar_sub_item(
+                                ui,
+                                WispIcon::Cloud,
+                                "Cloud",
+                                self.media_sub_tab == MediaSubTab::CloudTbd,
+                                None,
+                                true,
+                            ) {
+                                self.media_sub_tab = MediaSubTab::CloudTbd;
+                                self.confirm_delete_clip = None;
+                            }
+                            ui.add_space(2.0);
+
+                            let shots_str = shots_n.to_string();
+                            if sidebar_sub_item(
+                                ui,
+                                WispIcon::Image,
+                                "Screenshots",
+                                self.media_sub_tab == MediaSubTab::Screenshots,
+                                Some(shots_str.as_str()),
+                                false,
+                            ) {
+                                self.media_sub_tab = MediaSubTab::Screenshots;
+                                self.confirm_delete_clip = None;
+                            }
+                            ui.add_space(2.0);
+                            ui.add_space(8.0);
+                            sidebar_section_header(ui, "CREATE");
+                            if sidebar_sub_item(
+                                ui,
+                                WispIcon::Scissors,
+                                "Clip Editor",
+                                self.media_sub_tab == MediaSubTab::EditorTbd,
+                                None,
+                                true,
+                            ) {
+                                self.media_sub_tab = MediaSubTab::EditorTbd;
+                            }
+                            ui.add_space(2.0);
+                            if sidebar_sub_item(
+                                ui,
+                                WispIcon::Clapperboard,
+                                "Montages",
+                                self.media_sub_tab == MediaSubTab::MontagesTbd,
+                                None,
+                                true,
+                            ) {
+                                self.media_sub_tab = MediaSubTab::MontagesTbd;
+                            }
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("FOLDERS")
+                                        .font(FontId::monospace(9.5))
+                                        .strong()
+                                        .color(TEXT_LABEL),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let add_resp = icon_only_button(
+                                        ui,
+                                        if self.adding_folder {
+                                            WispIcon::Close
+                                        } else {
+                                            WispIcon::FolderPlus
+                                        },
+                                        12.0,
+                                        if self.adding_folder {
+                                            ui_theme.icon_warning
+                                        } else {
+                                            ui_theme.icon_accent
+                                        },
+                                        false,
+                                        vec2(22.0, 20.0),
+                                    )
+                                    .on_hover_text("Create a custom clip folder");
+                                    if add_resp.clicked() {
+                                        self.adding_folder = !self.adding_folder;
+                                        self.new_folder_name.clear();
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            if self.adding_folder {
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut self.new_folder_name)
+                                        .hint_text("Folder name...")
+                                        .font(FontId::monospace(10.5))
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.add_space(3.0);
+                                let enter =
+                                    edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                let create_clicked = ui
+                                    .horizontal(|ui| {
+                                        let c = primary_mini_button(ui, "CREATE", vec2(66.0, 22.0))
+                                            .clicked();
+                                        if sharp_button(ui, "CANCEL", false, vec2(60.0, 22.0))
+                                            .clicked()
+                                        {
+                                            self.adding_folder = false;
+                                            self.new_folder_name.clear();
+                                        }
+                                        c
+                                    })
+                                    .inner;
+                                if enter || create_clicked {
+                                    let candidate = self.new_folder_name.trim().to_string();
+                                    if let Some(fid) = self.library_meta.create_folder(&candidate) {
+                                        self.save_library_meta();
+                                        self.adding_folder = false;
+                                        self.new_folder_name.clear();
+                                        self.media_sub_tab = MediaSubTab::Clips;
+                                        self.library_filter = LibraryFilter::Folder(fid);
+                                        self.show_info_toast("Folder Created", &candidate);
+                                    } else if !candidate.is_empty() {
+                                        self.show_error_toast(
+                                            "Folder Exists",
+                                            &format!(
+                                                "A folder named \"{candidate}\" already exists."
+                                            ),
+                                        );
+                                    }
+                                }
+                                ui.add_space(4.0);
+                            }
+
+                            if self.library_meta.folders.is_empty() {
+                                ui.label(
+                                    RichText::new("Click + to add custom folders")
+                                        .font(FontId::monospace(9.5))
+                                        .color(TEXT_LABEL),
+                                );
+                            } else {
+                                let folders_snapshot: Vec<(String, String, usize)> = self
+                                    .library_meta
+                                    .folders
+                                    .iter()
+                                    .map(|f| {
+                                        let cnt = self
+                                            .clips
+                                            .iter()
+                                            .filter(|c| {
+                                                self.library_meta.clip_in_folder(&f.id, &c.name)
+                                            })
+                                            .count();
+                                        (f.id.clone(), f.name.clone(), cnt)
+                                    })
+                                    .collect();
+                                for (fid, fname, cnt) in folders_snapshot {
+                                    let cnt_str = cnt.to_string();
+                                    let target_filter = LibraryFilter::Folder(fid.clone());
+                                    let active = self.media_sub_tab == MediaSubTab::Clips
+                                        && self.library_filter == target_filter;
+                                    if sidebar_sub_item(
+                                        ui,
+                                        WispIcon::Folder,
+                                        &fname,
+                                        active,
+                                        Some(cnt_str.as_str()),
+                                        false,
+                                    ) {
+                                        self.media_sub_tab = MediaSubTab::Clips;
+                                        self.library_filter = target_filter;
+                                        self.confirm_delete_clip = None;
+                                        self.renaming_folder = None;
+                                    }
+                                    ui.add_space(2.0);
+                                }
+                            }
+                        }
+                        MainTab::Settings => {
+                            sidebar_section_header(ui, "COMPANIONS");
+                            if sidebar_sub_item(
+                                ui,
+                                WispIcon::Sliders,
+                                "Extensions",
+                                self.settings_tab == SettingsTab::Extensions,
+                                None,
+                                false,
+                            ) {
+                                self.settings_tab = SettingsTab::Extensions;
+                            }
+                            ui.add_space(8.0);
+                            sidebar_section_header(ui, "RECORDING");
+                            for (tab, icon, label, is_tbd) in [
+                                (SettingsTab::Quality, WispIcon::Sliders, "Quality", false),
+                                (SettingsTab::Audio, WispIcon::Mic, "Audio", false),
+                                (
+                                    SettingsTab::CaptureHotkeys,
+                                    WispIcon::Terminal,
+                                    "Capture Hotkeys",
+                                    false,
+                                ),
+                                (SettingsTab::Games, WispIcon::Video, "Games", true),
+                                (
+                                    SettingsTab::AutoClips,
+                                    WispIcon::Sparkles,
+                                    "Auto-clips",
+                                    false,
+                                ),
+                            ] {
+                                let active = self.settings_tab == tab;
+                                if sidebar_sub_item(ui, icon, label, active, None, is_tbd) {
+                                    self.settings_tab = tab;
+                                }
+                                ui.add_space(2.0);
+                            }
+
+                            ui.add_space(8.0);
+                            sidebar_section_header(ui, "STORAGE");
+                            if sidebar_sub_item(
+                                ui,
+                                WispIcon::Archive,
+                                "Storage & Buffer",
+                                self.settings_tab == SettingsTab::Storage,
+                                None,
+                                false,
+                            ) {
+                                self.settings_tab = SettingsTab::Storage;
+                            }
+
+                            ui.add_space(8.0);
+                            sidebar_section_header(ui, "APP SETTINGS");
+                            let app_upd_dot = self.handle.updater().has_available_update();
+                            for (tab, icon, label) in [
+                                (SettingsTab::AppSettings, WispIcon::Monitor, "App Settings"),
+                                (
+                                    SettingsTab::Diagnostics,
+                                    WispIcon::ShieldCheck,
+                                    "Diagnostics & Logs",
+                                ),
+                            ] {
+                                let active = self.settings_tab == tab;
+                                let pill = if tab == SettingsTab::AppSettings && app_upd_dot {
+                                    SidebarPill::UpdateDot
+                                } else {
+                                    SidebarPill::None
+                                };
+                                if paint_sidebar_row(
+                                    ui,
+                                    SidebarRowStyle::Sub,
+                                    Some(icon),
+                                    None,
+                                    label,
+                                    active,
+                                    None,
+                                    pill,
+                                ) {
+                                    self.settings_tab = tab;
+                                    if tab == SettingsTab::Diagnostics {
+                                        self.trigger_refresh_log_tail(ui.ctx());
+                                    }
+                                }
+                                ui.add_space(2.0);
+                            }
+                        }
+                    });
+
+                // Bottom-pinned SHOW OVERLAY trigger
+                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                    let w = ui.available_width();
+                    if icon_sharp_button(
+                        ui,
+                        WispIcon::Monitor,
+                        "SHOW OVERLAY",
+                        false,
+                        vec2(w, 30.0),
+                    )
+                    .on_hover_text(format!(
+                        "Show lightweight floating HUD ({})",
+                        self.handle.config().overlay_hotkey
+                    ))
+                    .clicked()
+                    {
+                        (self.callbacks.on_show_overlay)();
+                    }
+                });
+            });
+
+        // ── Right Telemetry & Live Signal Rail (auto-hides on Replays & Theater for +268 px canvas!) ──
+        if show_rail {
+            egui::SidePanel::right("obs_right_rail")
+                .exact_width(268.0)
+                .resizable(false)
+                .frame(
+                    Frame::NONE
+                        .fill(BG_OBSIDIAN)
+                        .inner_margin(Margin::symmetric(14, 14)),
+                )
+                .show(ctx, |ui| {
+                    let r = ui.max_rect();
+                    ui.painter().line_segment(
+                        [
+                            pos2(r.left() - 14.0, r.top() - 14.0),
+                            pos2(r.left() - 14.0, r.bottom() + 14.0),
+                        ],
+                        Stroke::new(1.0_f32, BORDER_GRID),
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("rail_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_right_rail(ui, status);
+                        });
+                });
+        }
+
+        // ── Main Content Canvas (with architectural dot grid, zero inline banner clutter) ──
+        // Keep padding INSIDE `main_scroll` so the floating scrollbar sits flush at the outer
+        // window edge instead of floating inward like a vertical wall right next to roster cards.
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(BG_OBSIDIAN))
+            .show(ctx, |ui| {
+                paint_dot_grid(ui);
+
+                // Keep Library → Clips pinned (In-App Player stays fixed on top while clips
+                // scroll independently underneath); other tabs use the standard full-page scroll.
+                if self.main_tab == MainTab::Library && self.media_sub_tab == MediaSubTab::Clips {
+                    Frame::NONE
+                        .inner_margin(Margin::symmetric(18, 14))
+                        .show(ui, |ui| {
+                            self.render_clips_tab(ui);
+                        });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("main_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            Frame::NONE
+                                .inner_margin(Margin::symmetric(18, 14))
+                                .show(ui, |ui| {
+                                    match self.main_tab {
+                                        MainTab::Home => {
+                                            self.render_home_tab(ui, status, is_running)
+                                        }
+                                        MainTab::Library => self.render_clips_tab(ui),
+                                        MainTab::Settings => match self.settings_tab {
+                                            SettingsTab::Extensions => {
+                                                self.render_extensions_tab(ui)
+                                            }
+                                            SettingsTab::Quality => {
+                                                self.render_quality_tab(ui, status)
+                                            }
+                                            SettingsTab::Audio => self.render_audio_tab(ui, status),
+                                            SettingsTab::CaptureHotkeys => {
+                                                self.render_hotkeys_tab(ui, status)
+                                            }
+                                            SettingsTab::Games => self.render_tbd_games_tab(ui),
+                                            SettingsTab::AutoClips => {
+                                                self.render_autoclips_tab(ui, status)
+                                            }
+                                            SettingsTab::Storage => {
+                                                self.render_storage_tab(ui, status)
+                                            }
+                                            SettingsTab::AppSettings => {
+                                                self.render_app_settings_tab(ui, status)
+                                            }
+                                            SettingsTab::Diagnostics => {
+                                                self.render_diagnostics_tab(ctx, ui, status)
+                                            }
+                                        },
+                                    }
+                                    ui.add_space(16.0);
+                                });
+                        });
+                }
+            });
+
+        self.render_discord_share_modal(ctx);
+
+        // In-app What's New & Patch Notes modal overlay
+        if self.changelog_modal_open {
+            self.render_changelog_modal(ctx, status);
+        }
+
+        // Subtle 1px architectural window frame when not maximized (crisp border on Win10 & Win11).
+        if !is_maximized {
+            let sr = ctx.screen_rect();
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("wisp_outer_frame"),
+            ))
+            .rect_stroke(
+                sr.shrink(0.5),
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, Color32::from_rgb(46, 46, 62)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+// ── Visual Preview Cards ─────────────────────────────────────────────────────────────────────
+
+fn render_source_preview_card(
+    ui: &mut egui::Ui,
+    card: &LoadedSourceCard,
+    card_w: f32,
+    is_selected: bool,
+    is_active: bool,
+) -> bool {
+    let mut clicked = false;
+    let border_col = if is_active && is_selected {
+        EMERALD_BORDER
+    } else if is_selected {
+        INDIGO_BORDER
+    } else {
+        BORDER_GRID
+    };
+    let bg_col = if is_selected { INDIGO_TINT } else { BG_CELL };
+
+    Frame::NONE
+        .fill(bg_col)
+        .stroke(Stroke::new(
+            if is_selected { 1.5_f32 } else { 1.0_f32 },
+            border_col,
+        ))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            let inner_w = (card_w - 18.0).max(120.0);
+            ui.vertical(|ui| {
+                ui.set_width(inner_w);
+                let thumb_h = (inner_w * 9.0 / 16.0).round();
+                let (rect, resp) = ui.allocate_exact_size(vec2(inner_w, thumb_h), Sense::click());
+                if resp.clicked() {
+                    clicked = true;
+                }
+
+                let p = ui.painter();
+                p.rect_filled(rect, CornerRadius::same(2), BG_OBSIDIAN);
+                if let Some(ref tex) = card.texture {
+                    p.image(
+                        tex.id(),
+                        rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    p.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "NO PREVIEW",
+                        FontId::monospace(10.0),
+                        TEXT_LABEL,
+                    );
+                }
+
+                if resp.hovered() {
+                    p.rect_stroke(
+                        rect,
+                        CornerRadius::same(2),
+                        Stroke::new(1.5_f32, INDIGO_BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                // Active / Selected corner badge
+                if is_active || is_selected {
+                    let (badge_txt, badge_bg, badge_col) = if is_active {
+                        ("LIVE", EMERALD_BG, EMERALD)
+                    } else {
+                        ("SELECTED", INDIGO_SOLID, TEXT_WHITE)
+                    };
+                    let badge_rect = Rect::from_min_size(
+                        pos2(rect.left() + 6.0, rect.top() + 6.0),
+                        vec2(if is_active { 42.0 } else { 66.0 }, 18.0),
+                    );
+                    p.rect_filled(badge_rect, CornerRadius::same(2), badge_bg);
+                    p.text(
+                        badge_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        badge_txt,
+                        FontId::monospace(9.5),
+                        badge_col,
+                    );
+                }
+
+                ui.add_space(6.0);
+                let max_chars = ((inner_w / 7.2) as usize).max(16);
+                let title_resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(truncate_label(&card.meta.title, max_chars))
+                            .font(FontId::proportional(12.5))
+                            .strong()
+                            .color(TEXT_WHITE),
+                    )
+                    .sense(Sense::click()),
+                );
+                if title_resp.clicked() {
+                    clicked = true;
+                }
+                ui.label(
+                    RichText::new(truncate_label(&card.meta.subtitle, max_chars + 4))
+                        .font(FontId::monospace(10.0))
+                        .color(TEXT_LABEL),
+                );
+            });
+        });
+    clicked
+}
+
+fn render_job_progress_banner(
+    ui: &mut egui::Ui,
+    colors: (Color32, Color32, Color32, Color32),
+    label: &str,
+    pct: u32,
+    cancelling: bool,
+    cancel_w: f32,
+    cancel_tip: Option<&str>,
+) -> bool {
+    let (bg, border, fg, bar_color) = colors;
+    let mut cancel_clicked = false;
+    Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.spinner();
+                ui.label(
+                    RichText::new(label)
+                        .font(FontId::monospace(9.5))
+                        .strong()
+                        .color(fg),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !cancelling {
+                        let mut btn = icon_tinted_button(
+                            ui,
+                            WispIcon::Close,
+                            "CANCEL",
+                            CRIMSON,
+                            CRIMSON,
+                            CRIMSON_BG,
+                            CRIMSON_BORDER,
+                            vec2(cancel_w, 20.0),
+                        );
+                        if let Some(tip) = cancel_tip {
+                            btn = btn.on_hover_text(tip);
+                        }
+                        if btn.clicked() {
+                            cancel_clicked = true;
+                        }
+                    }
+                    let bar_w = (ui.available_width() - 10.0).clamp(60.0, 180.0);
+                    let (bar_r, _) = ui.allocate_exact_size(vec2(bar_w, 6.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(bar_r, CornerRadius::same(1), BG_OBSIDIAN);
+                    let fill_r = Rect::from_min_size(
+                        bar_r.min,
+                        vec2(bar_r.width() * (pct as f32 / 100.0), bar_r.height()),
+                    );
+                    p.rect_filled(fill_r, CornerRadius::same(1), bar_color);
+                });
+            });
+        });
+    cancel_clicked
+}
+
+fn render_bulk_delete_confirm_buttons<'a>(
+    ui: &mut egui::Ui,
+    clips: impl Iterator<Item = &'a ClipEntry> + Clone,
+    lib_meta: &LibraryMetadata,
+    delete_all_w: f32,
+) -> (Option<Vec<(PathBuf, String)>>, bool) {
+    let total = clips.clone().count();
+    let fav_count = clips
+        .clone()
+        .filter(|c| lib_meta.is_favourite(&c.name))
+        .count();
+    let mut delete_targets = None;
+    let mut cancelled = false;
+    if fav_count > 0 && fav_count < total {
+        let unstarred = total - fav_count;
+        if icon_tinted_button(
+            ui,
+            WispIcon::Trash,
+            &format!("DELETE {unstarred} UNSTARRED (KEEP FAV)"),
+            active_theme(ui.ctx()).icon_danger,
+            CRIMSON,
+            CRIMSON_BG,
+            CRIMSON_BORDER,
+            vec2(204.0, 22.0),
+        )
+        .clicked()
+        {
+            delete_targets = Some(
+                clips
+                    .clone()
+                    .filter(|c| !lib_meta.is_favourite(&c.name))
+                    .map(|c| (c.path.clone(), c.name.clone()))
+                    .collect(),
+            );
+        }
+    }
+    if icon_tinted_button(
+        ui,
+        WispIcon::Trash,
+        &format!("DELETE ALL {total}"),
+        active_theme(ui.ctx()).icon_danger,
+        CRIMSON,
+        CRIMSON_BG,
+        CRIMSON_BORDER,
+        vec2(delete_all_w, 22.0),
+    )
+    .clicked()
+    {
+        delete_targets = Some(clips.map(|c| (c.path.clone(), c.name.clone())).collect());
+    }
+    if sharp_button(ui, "CANCEL", false, vec2(60.0, 22.0)).clicked() {
+        cancelled = true;
+    }
+    (delete_targets, cancelled)
+}
+
+fn obs_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    format_readout: impl FnOnce(f32) -> String,
+) -> egui::Response {
+    let min = *range.start();
+    let max = *range.end();
+    let total_w = ui.available_width();
+    let readout_w = 62.0_f32;
+    let slider_w = (total_w - readout_w - 10.0).max(100.0);
+
+    ui.horizontal(|ui| {
+        let (rect, mut resp) =
+            ui.allocate_exact_size(vec2(slider_w, 22.0), Sense::click_and_drag());
+        if (resp.dragged() || resp.clicked())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let next = min + t * (max - min);
+            if (next - *value).abs() > f32::EPSILON {
+                *value = next;
+                resp.mark_changed();
+            }
+        }
+        let readout = format_readout(*value);
+        let t = ((*value - min) / (max - min).max(f32::EPSILON)).clamp(0.0, 1.0);
+        let cy = rect.center().y;
+        let thumb_x = rect.left() + t * rect.width();
+        let p = ui.painter();
+        p.line_segment(
+            [pos2(rect.left(), cy), pos2(rect.right(), cy)],
+            Stroke::new(2.0_f32, BORDER_GRID),
+        );
+        p.line_segment(
+            [pos2(rect.left(), cy), pos2(thumb_x, cy)],
+            Stroke::new(2.0_f32, INDIGO_BORDER),
+        );
+        let thumb_h = if resp.hovered() || resp.dragged() {
+            14.0
+        } else {
+            12.0
+        };
+        let thumb_rect = Rect::from_center_size(pos2(thumb_x, cy), vec2(5.0, thumb_h));
+        p.rect_filled(thumb_rect, CornerRadius::same(1), TEXT_WHITE);
+
+        ui.add_space(6.0);
+        let (r_rect, _) = ui.allocate_exact_size(vec2(readout_w, 22.0), Sense::hover());
+        ui.painter().rect(
+            r_rect,
+            CornerRadius::same(2),
+            BG_CELL,
+            Stroke::new(1.0_f32, BORDER_GRID),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            r_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            readout,
+            FontId::monospace(11.0),
+            TEXT_WHITE,
+        );
+        resp
+    })
+    .inner
+}
+
+fn paint_segmented_ticks(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    ticks: usize,
+    mut tick_color: impl FnMut(usize) -> Option<Color32>,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let p = ui.painter();
+    let gap = 2.0_f32;
+    let tick_w = ((width - gap * (ticks.saturating_sub(1) as f32)) / ticks as f32).max(2.0);
+    let unlit = Color32::from_rgb(24, 24, 34);
+
+    for i in 0..ticks {
+        let x0 = rect.left() + (i as f32) * (tick_w + gap);
+        let r = Rect::from_min_size(pos2(x0, rect.top()), vec2(tick_w, height));
+        let col = tick_color(i).unwrap_or(unlit);
+        p.rect_filled(r, CornerRadius::ZERO, col);
+    }
+}
+
+fn mini_segmented_bar(ui: &mut egui::Ui, frac: f32, ticks: usize, width: f32, height: f32) {
+    let lit = ((frac.clamp(0.0, 1.0) * ticks as f32).round() as usize).min(ticks);
+    paint_segmented_ticks(ui, width, height, ticks, |i| {
+        (i < lit).then(|| {
+            let u = i as f32 / (ticks.max(1) as f32);
+            theme::lerp_color32(INDIGO_SOLID, TEXT_WHITE, u * u)
+        })
+    });
+}
+
+fn segmented_audio_ticks(ui: &mut egui::Ui, db: f32, active: bool, ticks: usize, height: f32) {
+    let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let lit = ((frac * ticks as f32).round() as usize).min(ticks);
+    let w = ui.available_width();
+    paint_segmented_ticks(ui, w, height, ticks, |i| {
+        (i < lit).then(|| {
+            let u = i as f32 / (ticks.max(1) as f32);
+            if !active {
+                Color32::from_rgb(84, 84, 102)
+            } else if u > 0.90 {
+                RED
+            } else if u > 0.78 {
+                AMBER
+            } else if u > 0.40 {
+                EMERALD
+            } else {
+                INDIGO_BORDER
+            }
+        })
+    });
+}
+
+fn full_meter_row(ui: &mut egui::Ui, label: &str, db: f32, active: bool) {
+    ui.horizontal(|ui| {
+        field_label(ui, label);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let db_text = if db <= -90.0 {
+                "SILENT".to_string()
+            } else {
+                format!("{db:.0} dB")
+            };
+            ui.label(
+                RichText::new(db_text)
+                    .font(FontId::monospace(10.5))
+                    .strong()
+                    .color(if db > -6.0 && active {
+                        AMBER
+                    } else if db > -90.0 && active {
+                        EMERALD
+                    } else {
+                        TEXT_LABEL
+                    }),
+            );
+        });
+    });
+    ui.add_space(4.0);
+    segmented_audio_ticks(ui, db, active, 44, 8.0);
+}
+
+fn gain_reduction_meter_row(ui: &mut egui::Ui, label: &str, gr_db: f32, max_db: f32, active: bool) {
+    let clamped = gr_db.min(0.0);
+    ui.horizontal(|ui| {
+        field_label(ui, label);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let txt = if clamped > -0.15 {
+                "0.0 dB".to_string()
+            } else {
+                format!("{clamped:.1} dB")
+            };
+            ui.label(
+                RichText::new(txt)
+                    .font(FontId::monospace(10.5))
+                    .strong()
+                    .color(if !active || clamped > -0.15 {
+                        TEXT_LABEL
+                    } else if clamped <= -(max_db * 0.6) {
+                        RED
+                    } else {
+                        AMBER
+                    }),
+            );
+        });
+    });
+    ui.add_space(4.0);
+    let ticks = 36_usize;
+    let frac = ((-clamped) / max_db.max(1.0)).clamp(0.0, 1.0);
+    let lit = ((frac * ticks as f32).round() as usize).min(ticks);
+    let w = ui.available_width();
+    // Broadcast-style right-to-left gain reduction bar
+    paint_segmented_ticks(ui, w, 6.0, ticks, |i| {
+        let from_right = ticks - 1 - i;
+        (active && from_right < lit).then(|| {
+            let u = from_right as f32 / (ticks.max(1) as f32);
+            if u > 0.65 { RED } else { AMBER }
+        })
+    });
+}
+
+fn rail_audio_meter(ui: &mut egui::Ui, title: &str, db: f32, active: bool, device: &str) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title)
+                .font(FontId::monospace(10.0))
+                .color(TEXT_SECONDARY),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let txt = if db <= -90.0 {
+                "—".to_string()
+            } else {
+                format!("{db:.0} dB")
+            };
+            ui.label(
+                RichText::new(txt)
+                    .font(FontId::monospace(10.0))
+                    .strong()
+                    .color(if db > -90.0 && active {
+                        EMERALD
+                    } else {
+                        TEXT_LABEL
+                    }),
+            );
+        });
+    });
+    ui.add_space(4.0);
+    segmented_audio_ticks(ui, db, active, 26, 7.0);
+    ui.add_space(3.0);
+    ui.label(
+        RichText::new(truncate_label(device, 30))
+            .font(FontId::monospace(9.5))
+            .color(TEXT_LABEL),
+    );
+}
+
+/// Strictly vertical KPI mini cell sized to its column width — never overflows horizontally!
+fn kpi_mini_cell(ui: &mut egui::Ui, label: &str, value: &str, bar_frac: f32) {
+    Frame::NONE
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(7, 7))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(label)
+                        .font(FontId::monospace(9.5))
+                        .color(TEXT_LABEL),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(value)
+                        .font(FontId::proportional(14.0))
+                        .strong()
+                        .color(TEXT_WHITE),
+                );
+                ui.add_space(5.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 2.5), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(rect, CornerRadius::ZERO, BORDER_GRID);
+                let fill = Rect::from_min_size(
+                    rect.min,
+                    vec2(rect.width() * bar_frac.clamp(0.08, 1.0), rect.height()),
+                );
+                p.rect_filled(fill, CornerRadius::ZERO, INDIGO_BORDER);
+            });
+        });
+}
+
+fn render_spec_row(
+    ui: &mut egui::Ui,
+    key: &str,
+    val: &str,
+    val_color: Color32,
+    bold_key: bool,
+    max_chars: Option<usize>,
+    bottom_gap: f32,
+) {
+    ui.horizontal(|ui| {
+        let mut key_rt = RichText::new(key)
+            .font(FontId::monospace(10.0))
+            .color(TEXT_LABEL);
+        if bold_key {
+            key_rt = key_rt.strong();
+        }
+        ui.label(key_rt);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let val_text =
+                max_chars.map_or_else(|| val.to_string(), |limit| truncate_label(val, limit));
+            ui.label(
+                RichText::new(val_text)
+                    .font(FontId::monospace(10.5))
+                    .color(val_color),
+            );
+        });
+    });
+    ui.add_space(bottom_gap);
+}
+
+fn spec_row(ui: &mut egui::Ui, key: &str, val: &str, val_color: Color32) {
+    render_spec_row(ui, key, val, val_color, false, Some(20), 4.0);
+}
+
+/// Full-width Settings key/value row without the narrow 20-char right-rail truncation.
+fn wide_spec_row(ui: &mut egui::Ui, key: &str, val: &str, val_color: Color32) {
+    render_spec_row(ui, key, val, val_color, true, None, 5.0);
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn decode_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0_u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => buf[..info.buffer_size()]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        _ => return None,
+    };
+    Some((rgba, info.width, info.height))
+}
+
+fn build_app_icon_data() -> egui::IconData {
+    if let Some((rgba, width, height)) = decode_png_rgba(WISP_LOGO_PNG_BYTES) {
+        return egui::IconData {
+            rgba,
+            width,
+            height,
+        };
+    }
+    const W: usize = 32;
+    const H: usize = 32;
+    let mut px = vec![[9_u8, 9, 11, 255]; W * H];
+
+    for y in 0..H {
+        for x in 0..W {
+            if !(2..W - 2).contains(&x) || !(2..H - 2).contains(&y) {
+                px[y * W + x] = [99, 102, 241, 255];
+            } else if x == 2 || x == W - 3 || y == 2 || y == H - 3 {
+                px[y * W + x] = [24, 24, 48, 255];
+            }
+        }
+    }
+    let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 0.0 {
+            (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cx = ax + t * vx;
+        let cy = ay + t * vy;
+        ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
+    };
+    let white = [248, 248, 252, 255];
+    let strokes = [
+        (6.0_f32, 9.5_f32, 9.0_f32, 22.0_f32),
+        (9.0, 22.0, 13.0, 14.0),
+        (13.0, 14.0, 17.0, 22.0),
+        (17.0, 22.0, 20.0, 9.5),
+    ];
+    for y in 7..=25 {
+        for x in 4..=22 {
+            let fx = x as f32;
+            let fy = y as f32;
+            let d = strokes
+                .iter()
+                .map(|&(ax, ay, bx, by)| seg_dist(fx, fy, ax, ay, bx, by))
+                .fold(f32::INFINITY, f32::min);
+            if d <= 1.45 {
+                px[y * W + x] = white;
+            }
+        }
+    }
+    let emerald = [34, 197, 94, 255];
+    for y in 18..=26 {
+        for x in 21..=28 {
+            let dx = x as f32 - 24.5;
+            let dy = y as f32 - 21.5;
+            if dx * dx + dy * dy <= 9.0 {
+                px[y * W + x] = emerald;
+            }
+        }
+    }
+
+    let mut rgba = Vec::with_capacity(W * H * 4);
+    for c in px {
+        rgba.extend_from_slice(&c);
+    }
+    egui::IconData {
+        rgba,
+        width: W as u32,
+        height: H as u32,
+    }
+}
+
+fn describe_capture_target(target: &CaptureTarget) -> (&'static str, String) {
+    match target {
+        CaptureTarget::PrimaryMonitor => ("SCREEN", "Primary Display (Full Screen)".to_string()),
+        CaptureTarget::MonitorIndex(i) => ("SCREEN", format!("Display #{}", i + 1)),
+        CaptureTarget::WindowTitleContains(s) => ("WINDOW", s.clone()),
+    }
+}
+
+fn format_rec_elapsed(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn format_compact_dur(secs: u16) -> String {
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{}M", secs / 60)
+    } else {
+        format!("{secs}S")
+    }
+}
+
+fn render_hotkey_row_inner(
+    ui: &mut egui::Ui,
+    title: &str,
+    tip: Option<&str>,
+    registered: bool,
+    optional: bool,
+    value: &mut String,
+    presets: &[&str],
+) -> bool {
+    let mut committed = false;
+    let is_empty = value.trim().is_empty();
+    ui.horizontal(|ui| {
+        if let Some(tip) = tip {
+            field_label_tip(ui, title, tip);
+        } else {
+            field_label(ui, title);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (txt, col) = if optional && is_empty {
+                ("○ UNBOUND", TEXT_LABEL)
+            } else if registered {
+                ("● REGISTERED", EMERALD)
+            } else if optional {
+                ("● CONFLICT", AMBER)
+            } else {
+                ("● CONFLICT (IN USE)", AMBER)
+            };
+            ui.label(
+                RichText::new(txt)
+                    .font(FontId::monospace(10.0))
+                    .strong()
+                    .color(col),
+            );
+        });
+    });
+    if !optional && !registered {
+        ui.label(
+            RichText::new(
+                "Already claimed by another app — pick a preset or enter a free shortcut.",
+            )
+            .font(FontId::monospace(9.5))
+            .color(AMBER),
+        );
+    }
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        let mut te = egui::TextEdit::singleline(value)
+            .font(FontId::monospace(11.5))
+            .desired_width(136.0);
+        if optional {
+            te = te.hint_text("Unbound (optional)");
+        }
+        let edit = ui.add(te);
+        if edit.lost_focus() {
+            if optional {
+                if value.trim().is_empty() || parse_hotkey_spec(value).is_ok() {
+                    *value = value.trim().to_string();
+                    committed = true;
+                }
+            } else if parse_hotkey_spec(value).is_ok() {
+                committed = true;
+            }
+        }
+        for &preset in presets {
+            let sel = value.eq_ignore_ascii_case(preset);
+            if sharp_button(ui, &preset.to_ascii_uppercase(), sel, vec2(0.0, 24.0)).clicked() {
+                *value = preset.to_string();
+                committed = true;
+            }
+        }
+        if optional && !is_empty && sharp_button(ui, "CLEAR", false, vec2(0.0, 24.0)).clicked() {
+            value.clear();
+            committed = true;
+        }
+    });
+    committed
+}
+
+fn render_hotkey_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    registered: bool,
+    value: &mut String,
+    presets: &[&str],
+) -> bool {
+    render_hotkey_row_inner(ui, title, None, registered, false, value, presets)
+}
+
+fn render_optional_hotkey_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    tip: &str,
+    registered: bool,
+    value: &mut String,
+    presets: &[&str],
+) -> bool {
+    render_hotkey_row_inner(ui, title, Some(tip), registered, true, value, presets)
+}
+
+fn paint_card_thumbnail(
+    p: &egui::Painter,
+    rect: Rect,
+    texture: Option<&TextureHandle>,
+    loading_text: &str,
+) {
+    p.rect_filled(rect, CornerRadius::same(2), BG_OBSIDIAN);
+    if let Some(tex) = texture {
+        p.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            loading_text,
+            FontId::monospace(10.0),
+            TEXT_LABEL,
+        );
+    }
+}
+
+fn paint_card_size_badge(p: &egui::Painter, rect: Rect, size_txt: &str) {
+    let badge_rect = Rect::from_min_size(
+        pos2(rect.right() - 62.0, rect.bottom() - 22.0),
+        vec2(56.0, 17.0),
+    );
+    p.rect_filled(
+        badge_rect,
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(9, 9, 11, 215),
+    );
+    p.text(
+        badge_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        size_txt,
+        FontId::monospace(9.5),
+        TEXT_WHITE,
+    );
+}
+
+fn should_show_right_rail(
+    screen_w: f32,
+    focus_mode: bool,
+    pinned_in_focus: bool,
+    hidden_in_normal: bool,
+) -> bool {
+    if screen_w < 1040.0 {
+        return false;
+    }
+    if focus_mode {
+        pinned_in_focus
+    } else {
+        !hidden_in_normal
+    }
+}
+
+fn paint_update_progress_bar(ui: &mut egui::Ui, frac: f32) {
+    let w = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 5.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(3), BG_CELL);
+        let fill_w = (rect.width() * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { 4.0 } else { 0.0 });
+        if fill_w > 0.0 {
+            let fill_rect = Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+            p.rect_filled(fill_rect, CornerRadius::same(3), INDIGO_BORDER);
+        }
+    }
+}
+
+fn format_update_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_published_date(iso: &str) -> Option<String> {
+    let trimmed = iso.trim();
+    if trimmed.len() >= 10
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+        && trimmed[..4].bytes().all(|b| b.is_ascii_digit())
+        && trimmed[5..7].bytes().all(|b| b.is_ascii_digit())
+        && trimmed[8..10].bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(trimmed[..10].to_string())
+    } else {
+        None
+    }
+}
+
+fn release_note_badge_colors(badge: &str) -> (Color32, Color32, Color32) {
+    match badge.trim().to_ascii_lowercase().as_str() {
+        "new" | "added" => (EMERALD_BG, EMERALD_BORDER, EMERALD),
+        "fix" | "fixed" => (AMBER_BG, AMBER_BORDER, AMBER),
+        "improved" | "changed" | "perf" | "performance" => (INDIGO_TINT, INDIGO_BORDER, TEXT_WHITE),
+        "windows" | "security" => (CYAN_BG, CYAN_BORDER, CYAN),
+        _ => (BG_CELL, BORDER_GRID, TEXT_SECONDARY),
+    }
+}
+
+fn render_release_notes_body(ui: &mut egui::Ui, entry: &ReleaseSummaryEntry) {
+    if let Some(ref summary) = entry.summary
+        && !summary.trim().is_empty()
+    {
+        ui.label(
+            RichText::new(summary.trim())
+                .font(FontId::proportional(13.0))
+                .color(TEXT_WHITE),
+        );
+        ui.add_space(12.0);
+    }
+
+    if !entry.items.is_empty() {
+        for (idx, item) in entry.items.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(7.0);
+            }
+            let badge_raw = if item.badge.trim().is_empty() {
+                "Note"
+            } else {
+                item.badge.trim()
+            };
+            let (bg, bd, fg) = release_note_badge_colors(badge_raw);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                Frame::NONE
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0_f32, bd))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.set_min_width(54.0);
+                        ui.with_layout(
+                            Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(badge_raw.to_ascii_uppercase())
+                                        .font(FontId::monospace(8.5))
+                                        .strong()
+                                        .color(fg),
+                                );
+                            },
+                        );
+                    });
+                ui.label(
+                    RichText::new(item.text.trim())
+                        .font(FontId::proportional(12.0))
+                        .color(TEXT_SECONDARY),
+                );
+            });
+        }
+    } else if !entry.release_notes.trim().is_empty() {
+        for line in entry.release_notes.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                ui.add_space(6.0);
+                continue;
+            }
+            if let Some(bullet) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("• "))
+            {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new("•")
+                            .font(FontId::proportional(12.0))
+                            .strong()
+                            .color(INDIGO_BORDER),
+                    );
+                    ui.label(
+                        RichText::new(bullet.trim())
+                            .font(FontId::proportional(12.0))
+                            .color(TEXT_SECONDARY),
+                    );
+                });
+                ui.add_space(3.0);
+            } else if let Some(heading) = trimmed
+                .strip_prefix("### ")
+                .or_else(|| trimmed.strip_prefix("## "))
+            {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(heading.trim())
+                        .font(FontId::proportional(12.5))
+                        .strong()
+                        .color(TEXT_WHITE),
+                );
+                ui.add_space(3.0);
+            } else {
+                ui.label(
+                    RichText::new(trimmed)
+                        .font(FontId::proportional(12.0))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(3.0);
+            }
+        }
+    } else {
+        ui.label(
+            RichText::new("No detailed patch notes were provided for this release.")
+                .font(FontId::proportional(12.0))
+                .color(TEXT_LABEL),
+        );
+    }
+}
+
+fn apply_obsidian_theme_preset(ctx: &egui::Context, preset: UiThemePreset) {
+    set_active_theme(ctx, UiTheme::from_preset(preset));
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG_OBSIDIAN;
+    visuals.window_fill = BG_SURFACE;
+    visuals.extreme_bg_color = BG_CELL;
+    visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_WHITE);
+    visuals.widgets.inactive.bg_fill = BG_CELL;
+    visuals.widgets.inactive.weak_bg_fill = BG_CELL;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_GRID);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.hovered.bg_fill = BG_CELL_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = BG_CELL_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, INDIGO_SOLID_HOVER);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+    visuals.widgets.active.bg_fill = INDIGO_TINT;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, INDIGO_BORDER);
+    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+    visuals.selection.bg_fill = INDIGO_TINT;
+    visuals.selection.stroke = Stroke::new(1.0_f32, INDIGO_BORDER);
+    ctx.set_visuals(visuals);
+
+    // Calm, non-intrusive floating scrollbar: zero permanent vertical track wall and invisible
+    // while interacting with the canvas; fades in cleanly only when hovering/dragging the far edge.
+    ctx.style_mut(|style| {
+        let mut scroll = egui::style::ScrollStyle::floating();
+        scroll.bar_width = 7.0;
+        scroll.floating_width = 3.0;
+        scroll.bar_outer_margin = 2.0;
+        scroll.foreground_color = true;
+        scroll.dormant_background_opacity = 0.0;
+        scroll.active_background_opacity = 0.0;
+        scroll.interact_background_opacity = 0.14;
+        scroll.dormant_handle_opacity = 0.0;
+        scroll.active_handle_opacity = 0.0;
+        scroll.interact_handle_opacity = 0.55;
+        style.spacing.scroll = scroll;
+    });
+}
+
+fn map_initial_tab(tab: InitialTab) -> (MainTab, SettingsTab) {
+    match tab {
+        InitialTab::Home => (MainTab::Home, SettingsTab::Quality),
+        InitialTab::Library => (MainTab::Library, SettingsTab::Quality),
+        InitialTab::Extensions => (MainTab::Settings, SettingsTab::Extensions),
+        InitialTab::Quality => (MainTab::Settings, SettingsTab::Quality),
+        InitialTab::Audio => (MainTab::Settings, SettingsTab::Audio),
+        InitialTab::Hotkeys => (MainTab::Settings, SettingsTab::CaptureHotkeys),
+        InitialTab::Games => (MainTab::Settings, SettingsTab::Games),
+        InitialTab::AutoClips => (MainTab::Settings, SettingsTab::AutoClips),
+        InitialTab::Storage => (MainTab::Settings, SettingsTab::Storage),
+        InitialTab::AppSettings => (MainTab::Settings, SettingsTab::AppSettings),
+        InitialTab::Diagnostics => (MainTab::Settings, SettingsTab::Diagnostics),
+    }
+}
+
+fn status_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    bg: Color32,
+    border: Color32,
+    fg: Color32,
+) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(text)
+                .font(FontId::monospace(8.5))
+                .strong()
+                .color(fg),
+        )
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(4))
+        .sense(Sense::hover()),
+    )
+}
+
+fn incomplete_badge(ui: &mut egui::Ui, label: &str) {
+    status_pill(ui, label, AMBER_BG, AMBER_BORDER, AMBER);
+}
+
+fn sidebar_section_header(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(title)
+            .font(FontId::monospace(9.5))
+            .strong()
+            .color(TEXT_LABEL),
+    );
+    ui.add_space(4.0);
+}
+
+#[derive(Clone, Copy)]
+enum SidebarRowStyle {
+    Primary,
+    Sub,
+}
+
+#[derive(Clone, Copy)]
+enum SidebarPill {
+    None,
+    Planned,
+    UpdateDot,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_sidebar_row(
+    ui: &mut egui::Ui,
+    style: SidebarRowStyle,
+    icon: Option<WispIcon>,
+    icon_fill_override: Option<IconFill>,
+    label: &str,
+    active: bool,
+    badge: Option<&str>,
+    pill: SidebarPill,
+) -> bool {
+    let (font, height, active_fill, icon_sz) = match style {
+        SidebarRowStyle::Primary => (FontId::proportional(13.5), 32.0, INDIGO_TINT, 15.0),
+        SidebarRowStyle::Sub => (FontId::monospace(11.0), 26.0, BG_CELL_HOVER, 13.0),
+    };
+    let w = ui.available_width().max(80.0);
+    // Single full-row `allocate_exact_size(..., Sense::click())` painted directly via `Painter`
+    // guarantees clicks register everywhere on the row — including directly over the text letters!
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let theme = active_theme(ui.ctx());
+        let (fill, stroke, txt_col) = if active {
+            (active_fill, INDIGO_BORDER, TEXT_WHITE)
+        } else if hovered {
+            (BG_CELL, BORDER_GRID, TEXT_WHITE)
+        } else {
+            (Color32::TRANSPARENT, Color32::TRANSPARENT, TEXT_SECONDARY)
+        };
+        if fill != Color32::TRANSPARENT {
+            p.rect_filled(rect, CornerRadius::same(4), fill);
+        }
+        if stroke != Color32::TRANSPARENT {
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, stroke),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let text_left = if let Some(ic) = icon {
+            let ic_fill = icon_fill_override.unwrap_or(if active {
+                theme.icon_accent
+            } else if hovered {
+                theme.icon_default
+            } else {
+                theme.icon_muted
+            });
+            paint_icon_centered(
+                p,
+                ui.ctx(),
+                pos2(rect.left() + 10.0 + icon_sz * 0.5, rect.center().y),
+                icon_sz,
+                ic,
+                ic_fill,
+            );
+            rect.left() + 10.0 + icon_sz + 8.0
+        } else {
+            rect.left() + 10.0
+        };
+
+        p.text(
+            pos2(text_left, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            txt_col,
+        );
+
+        match pill {
+            SidebarPill::Planned => {
+                let (pill_txt, pill_w) = ("PLANNED", 48.0_f32);
+                let pill_h = 15.0_f32;
+                let pill_rect = Rect::from_min_size(
+                    pos2(rect.right() - pill_w - 8.0, rect.center().y - pill_h * 0.5),
+                    vec2(pill_w, pill_h),
+                );
+                p.rect_filled(pill_rect, CornerRadius::same(2), AMBER_BG);
+                p.rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0_f32, AMBER_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                p.text(
+                    pill_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    pill_txt,
+                    FontId::monospace(8.0),
+                    AMBER,
+                );
+            }
+            SidebarPill::UpdateDot => {
+                let dot_center = pos2(rect.right() - 12.0, rect.center().y);
+                p.circle_filled(
+                    dot_center,
+                    5.5,
+                    Color32::from_rgba_unmultiplied(52, 211, 153, 55),
+                );
+                p.circle_filled(dot_center, 3.2, EMERALD);
+            }
+            SidebarPill::None => {
+                if let Some(b) = badge {
+                    p.text(
+                        pos2(rect.right() - 10.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        b,
+                        FontId::monospace(10.0),
+                        if active { TEXT_SECONDARY } else { TEXT_LABEL },
+                    );
+                }
+            }
+        }
+    }
+
+    resp.clicked()
+}
+
+fn sidebar_nav_item(
+    ui: &mut egui::Ui,
+    icon: WispIcon,
+    label: &str,
+    active: bool,
+    badge: Option<&str>,
+    is_tbd: bool,
+) -> bool {
+    paint_sidebar_row(
+        ui,
+        SidebarRowStyle::Primary,
+        Some(icon),
+        None,
+        label,
+        active,
+        badge,
+        if is_tbd {
+            SidebarPill::Planned
+        } else {
+            SidebarPill::None
+        },
+    )
+}
+
+fn sidebar_sub_item(
+    ui: &mut egui::Ui,
+    icon: WispIcon,
+    label: &str,
+    active: bool,
+    badge: Option<&str>,
+    is_tbd: bool,
+) -> bool {
+    paint_sidebar_row(
+        ui,
+        SidebarRowStyle::Sub,
+        Some(icon),
+        None,
+        label,
+        active,
+        badge,
+        if is_tbd {
+            SidebarPill::Planned
+        } else {
+            SidebarPill::None
+        },
+    )
+}
+
+fn render_roadmap_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    badge_label: &str,
+    subtitle: &str,
+    bullets: &[&str],
+) {
+    grid_panel(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            mono_label(ui, title);
+            ui.add_space(6.0);
+            incomplete_badge(ui, badge_label);
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(subtitle)
+                .font(FontId::proportional(13.0))
+                .color(TEXT_SECONDARY),
+        );
+        obs_divider(ui);
+        for item in bullets {
+            ui.horizontal(|ui| {
+                icon_widget(
+                    ui,
+                    WispIcon::ChevronRight,
+                    11.5,
+                    active_theme(ui.ctx()).icon_warning,
+                );
+                ui.label(
+                    RichText::new(*item)
+                        .font(FontId::monospace(10.5))
+                        .color(TEXT_WHITE),
+                );
+            });
+            ui.add_space(4.0);
+        }
+    });
+}
+
+#[derive(Deserialize)]
+struct BookmarkSidecarRead {
+    #[serde(default)]
+    bookmark: Vec<ClipBookmark>,
+}
+
+fn load_clip_bookmarks(mp4_path: &Path) -> Vec<ClipBookmark> {
+    let sidecar = mp4_path.with_extension("bookmarks.toml");
+    let Ok(text) = fs::read_to_string(&sidecar) else {
+        return Vec::new();
+    };
+    toml::from_str::<BookmarkSidecarRead>(&text)
+        .map(|s| s.bookmark)
+        .unwrap_or_default()
+}
+
+fn scan_media_dir<T>(
+    dir: &Path,
+    ext: &str,
+    mut build: impl FnMut(PathBuf, String, u64, SystemTime) -> T,
+    modified_of: impl Fn(&T) -> SystemTime,
+) -> Vec<T> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<T> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let path = e.path();
+            let matches_ext = path
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case(ext));
+            if !matches_ext {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            let name = path.file_name()?.to_string_lossy().to_string();
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            Some(build(path, name, meta.len(), modified))
+        })
+        .collect();
+    items.sort_by_key(|a| std::cmp::Reverse(modified_of(a)));
+    items.truncate(50);
+    items
+}
+
+fn scan_clips_dir(dir: &Path) -> Vec<ClipEntry> {
+    scan_media_dir(
+        dir,
+        "mp4",
+        |path, name, len, modified| {
+            let bookmarks = load_clip_bookmarks(&path);
+            ClipEntry {
+                path,
+                name,
+                size_mb: len as f64 / (1024.0 * 1024.0),
+                modified,
+                bookmarks,
+            }
+        },
+        |c| c.modified,
+    )
+}
+
+fn scan_screenshots_dir(clips_dir: &Path) -> Vec<ScreenshotEntry> {
+    let dir = clips_dir.join("Screenshots");
+    scan_media_dir(
+        &dir,
+        "png",
+        |path, name, len, modified| ScreenshotEntry {
+            path,
+            name,
+            size_kb: len as f64 / 1024.0,
+            modified,
+        },
+        |s| s.modified,
+    )
+}
+
+fn load_png_thumbnail(path: &Path, max_w: u32, max_h: u32) -> Option<PreviewImage> {
+    let file = fs::File::open(path).ok()?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_len = reader.output_buffer_size()?;
+    let mut buf = vec![0_u8; buf_len];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let src_w = info.width;
+    let src_h = info.height;
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+
+    let scale = (max_w as f32 / src_w as f32)
+        .min(max_h as f32 / src_h as f32)
+        .min(1.0);
+    let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
+    let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
+    let bytes = &buf[..info.buffer_size()];
+
+    let mut rgba = vec![0_u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for dy in 0..dst_h {
+        let sy = ((dy as u64 * src_h as u64) / dst_h as u64) as usize;
+        for dx in 0..dst_w {
+            let sx = ((dx as u64 * src_w as u64) / dst_w as u64) as usize;
+            let dst_off = ((dy * dst_w + dx) as usize) * 4;
+            match info.color_type {
+                png::ColorType::Rgba => {
+                    let s = (sy * src_w as usize + sx) * 4;
+                    rgba[dst_off..dst_off + 4].copy_from_slice(&bytes[s..s + 4]);
+                }
+                png::ColorType::Rgb => {
+                    let s = (sy * src_w as usize + sx) * 3;
+                    rgba[dst_off] = bytes[s];
+                    rgba[dst_off + 1] = bytes[s + 1];
+                    rgba[dst_off + 2] = bytes[s + 2];
+                    rgba[dst_off + 3] = 255;
+                }
+                png::ColorType::GrayscaleAlpha => {
+                    let s = (sy * src_w as usize + sx) * 2;
+                    let g = bytes[s];
+                    rgba[dst_off] = g;
+                    rgba[dst_off + 1] = g;
+                    rgba[dst_off + 2] = g;
+                    rgba[dst_off + 3] = bytes[s + 1];
+                }
+                png::ColorType::Grayscale => {
+                    let g = bytes[sy * src_w as usize + sx];
+                    rgba[dst_off] = g;
+                    rgba[dst_off + 1] = g;
+                    rgba[dst_off + 2] = g;
+                    rgba[dst_off + 3] = 255;
+                }
+                png::ColorType::Indexed => return None,
+            }
+        }
+    }
+
+    Some(PreviewImage {
+        width: dst_w,
+        height: dst_h,
+        rgba,
+    })
+}
+
+/// Apply ONLY Discord Share defaults onto a clone of the live active config without inheriting
+/// unrelated unapplied edits from `self.draft` (never restarts capture or discards replay buffer).
+fn apply_discord_prefs_to_config(
+    active: &AppConfig,
+    max_mb: u32,
+    keep_original_codec: bool,
+) -> Result<AppConfig, String> {
+    let mut next = active.clone();
+    next.discord_share_max_mb = max_mb;
+    next.discord_keep_original_codec = keep_original_codec;
+    next.validate().map_err(|e| e.to_string())?;
+    Ok(next)
+}
+
+fn commit_discord_prefs_on_handle(
+    draft: &mut AppConfig,
+    handle: &EngineHandle,
+    max_mb: u32,
+    keep_original_codec: bool,
+) -> Result<(), String> {
+    let active = handle.config();
+    let next = apply_discord_prefs_to_config(&active, max_mb, keep_original_codec)?;
+    draft.discord_share_max_mb = max_mb;
+    draft.discord_keep_original_codec = keep_original_codec;
+    let _ = handle.send(EngineCommand::ApplyConfig(Box::new(next)));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_clip(name: &str, bookmarks: Vec<&str>) -> ClipEntry {
+        ClipEntry {
+            path: PathBuf::from(name),
+            name: name.to_string(),
+            size_mb: 50.0,
+            modified: SystemTime::UNIX_EPOCH,
+            bookmarks: bookmarks
+                .into_iter()
+                .map(|lbl| ClipBookmark {
+                    offset_secs: 10.0,
+                    label: lbl.to_string(),
+                    created_label: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn groups_clips_by_match_mode_and_game_cleanly() {
+        let mut meta = LibraryMetadata::default();
+        meta.set_clip_meta(
+            "wisp_20261209_205503_valorant-3k.mp4",
+            ClipEventMeta {
+                game: Some("Valorant".into()),
+                game_mode: None,
+                map_name: None,
+                tags: vec!["3K".into()],
+                match_id: Some("bbd09923-c9cd-4a14-b650-696e3989c3bb".into()),
+                round: None,
+                vrf_offset_ms: None,
+                vrf_player_slot: None,
+                ..ClipEventMeta::default()
+            },
+        );
+        meta.set_clip_meta(
+            "wisp_20261209_205317_valorant-kill.mp4",
+            ClipEventMeta {
+                game: Some("Valorant".into()),
+                game_mode: None,
+                map_name: None,
+                tags: vec!["KILL".into()],
+                match_id: Some("bbd09923-c9cd-4a14-b650-696e3989c3bb".into()),
+                round: None,
+                vrf_offset_ms: None,
+                vrf_player_slot: None,
+                ..ClipEventMeta::default()
+            },
+        );
+        meta.set_clip_meta(
+            "wisp_20261209_211500_valorant-ace.mp4",
+            ClipEventMeta {
+                game: Some("Valorant".into()),
+                game_mode: Some("Swiftplay".into()),
+                map_name: Some("Bind".into()),
+                tags: vec!["ACE".into()],
+                match_id: Some("11111111-2222-3333-4444-555555555555".into()),
+                round: Some(4),
+                vrf_offset_ms: None,
+                vrf_player_slot: None,
+                ..ClipEventMeta::default()
+            },
+        );
+
+        let clips = vec![
+            mk_clip("wisp_20261209_211500_valorant-ace.mp4", vec!["R4 ACE"]),
+            mk_clip("wisp_20261209_205503_valorant-3k.mp4", vec!["DM 3K"]),
+            mk_clip("wisp_20261209_205317_valorant-kill.mp4", vec!["DM KILL"]),
+            mk_clip("wisp_20261209_065906_manual.mp4", vec![]),
+        ];
+
+        let groups = build_clip_groups(&clips, &meta);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].game_badge, "VALORANT");
+        assert_eq!(groups[0].title, "SWIFTPLAY · BIND");
+        assert_eq!(groups[0].clips.len(), 1);
+        assert_eq!(groups[0].top_tags, vec![("ACE".to_string(), 1)]);
+
+        assert_eq!(groups[1].game_badge, "VALORANT");
+        assert_eq!(groups[1].title, "DEATHMATCH");
+        assert_eq!(groups[1].clips.len(), 2);
+        assert!(groups[1].subtitle.contains("20:53–20:55"));
+        assert!(groups[1].subtitle.contains("#bbd09923"));
+
+        assert_eq!(groups[2].game_badge, "MANUAL");
+        assert_eq!(groups[2].clips.len(), 1);
+    }
+
+    #[test]
+    fn classifies_kill_headshot_death_assist_and_manual_timeline_markers() {
+        assert_eq!(
+            classify_timeline_marker("R4 KILL [HS]"),
+            TimelineMarkerKind::HeadshotKill
+        );
+        assert_eq!(
+            classify_timeline_marker("DM 3K [HS]"),
+            TimelineMarkerKind::HeadshotKill
+        );
+        assert_eq!(
+            classify_timeline_marker("R4 KILL"),
+            TimelineMarkerKind::Kill
+        );
+        assert_eq!(classify_timeline_marker("R4 2K"), TimelineMarkerKind::Kill);
+        assert_eq!(classify_timeline_marker("R4 ACE"), TimelineMarkerKind::Kill);
+        assert_eq!(
+            classify_timeline_marker("DM 6K (KNIFE)"),
+            TimelineMarkerKind::Kill
+        );
+        assert_eq!(
+            classify_timeline_marker("R4 DEATH"),
+            TimelineMarkerKind::Death
+        );
+        assert_eq!(
+            classify_timeline_marker("R4 ASSIST"),
+            TimelineMarkerKind::Assist
+        );
+        assert_eq!(
+            classify_timeline_marker("Bookmark #1"),
+            TimelineMarkerKind::Manual
+        );
+    }
+
+    #[test]
+    fn formats_friendly_clip_titles_for_legacy_and_subsecond_filenames() {
+        assert_eq!(
+            friendly_clip_title("wisp_20261208_133508_manual.mp4"),
+            "2026-12-08 13:35:08 · manual"
+        );
+        assert_eq!(
+            friendly_clip_title("wisp_20261215_143012_456-0001_rec.mp4"),
+            "2026-12-15 14:30:12 · rec"
+        );
+        assert_eq!(
+            friendly_clip_title("wisp_20261215_143012_456-0002_rec_2.mp4"),
+            "2026-12-15 14:30:12 · rec_2"
+        );
+        assert_eq!(
+            parse_clip_date_time("wisp_20261215_143012_456-0001_rec.mp4"),
+            Some(("2026-12-15".to_string(), "14:30".to_string()))
+        );
+    }
+
+    #[test]
+    fn single_flight_ui_diagnostics_jobs_never_block_while_summary_and_log_workers_run() {
+        use std::time::Instant;
+
+        let mut summary_job: SingleFlightJob<String> = SingleFlightJob::new();
+        let mut log_job: SingleFlightJob<String> = SingleFlightJob::new();
+
+        let (sum_enter_tx, sum_enter_rx) = mpsc::sync_channel::<()>(1);
+        let (sum_rel_tx, sum_rel_rx) = mpsc::sync_channel::<()>(1);
+        let (log_enter_tx, log_enter_rx) = mpsc::sync_channel::<()>(1);
+        let (log_rel_tx, log_rel_rx) = mpsc::sync_channel::<()>(1);
+
+        let t0 = Instant::now();
+        assert!(
+            summary_job
+                .trigger(
+                    "test-ui-summary",
+                    move || {
+                        let _ = sum_enter_tx.send(());
+                        let _ = sum_rel_rx.recv_timeout(Duration::from_secs(5));
+                        "=== Wisp Diagnostics Summary ===".to_string()
+                    },
+                    || {},
+                )
+                .unwrap()
+        );
+        assert!(
+            log_job
+                .trigger(
+                    "test-ui-logs",
+                    move || {
+                        let _ = log_enter_tx.send(());
+                        let _ = log_rel_rx.recv_timeout(Duration::from_secs(5));
+                        "INFO scrubbed tail".to_string()
+                    },
+                    || {},
+                )
+                .unwrap()
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "launching UI diagnostics workers must return immediately"
+        );
+
+        sum_enter_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        log_enter_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // While both workers are blocked mid-collection, duplicate triggers return false and
+        // non-blocking UI frame polls return None immediately.
+        let t_poll = Instant::now();
+        assert!(!summary_job.trigger("dup", String::new, || {}).unwrap());
+        assert!(!log_job.trigger("dup", String::new, || {}).unwrap());
+        assert!(summary_job.poll().is_none());
+        assert!(log_job.poll().is_none());
+        assert!(t_poll.elapsed() < Duration::from_millis(50));
+
+        // Release both workers and confirm completion + busy reset.
+        sum_rel_tx.send(()).unwrap();
+        log_rel_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_sum = None;
+        let mut got_log = None;
+        while (got_sum.is_none() || got_log.is_none()) && Instant::now() < deadline {
+            if got_sum.is_none() {
+                got_sum = summary_job.poll();
+            }
+            if got_log.is_none() {
+                got_log = log_job.poll();
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            got_sum,
+            Some(Ok("=== Wisp Diagnostics Summary ===".to_string()))
+        );
+        assert_eq!(got_log, Some(Ok("INFO scrubbed tail".to_string())));
+        assert!(!summary_job.is_busy());
+        assert!(!log_job.is_busy());
+    }
+
+    #[test]
+    fn ui_diagnostic_sanitizer_scrubs_paths_tokens_and_extracts_basenames() {
+        let raw = concat!(
+            r"Failed loading D:\SecretStudio\ClientA\MyEq.vst3 from \\nas01\private\share.dll ",
+            "Authorization: Bearer tok_super_99 wisp_at_secret42",
+        );
+        let cleaned = sanitize_ui_diagnostic_text(raw);
+        for leaked in [
+            "SecretStudio",
+            "ClientA",
+            "nas01",
+            "tok_super_99",
+            "wisp_at_secret42",
+        ] {
+            assert!(
+                !cleaned.contains(leaked),
+                "UI diagnostic text leaked `{leaked}`: {cleaned}"
+            );
+        }
+        assert!(cleaned.contains("[path]/MyEq.vst3"));
+        assert!(cleaned.contains("Bearer [REDACTED]"));
+        assert_eq!(
+            ui_display_path_basename(Path::new(
+                r"C:\Users\Alice\AppData\Roaming\Wisp\logs\wisp.log"
+            )),
+            "wisp.log"
+        );
+    }
+
+    #[test]
+    fn single_flight_job_suppresses_late_wake_after_teardown() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let wake_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake_flag = Arc::clone(&wake_called);
+
+        let mut job: SingleFlightJob<String> = SingleFlightJob::new();
+        assert_eq!(
+            job.trigger(
+                "wisp-diag-drop-test",
+                move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = finished_tx.send(());
+                    "late summary".to_string()
+                },
+                move || {
+                    wake_flag.store(true, std::sync::atomic::Ordering::Release);
+                },
+            ),
+            Ok(true)
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker started");
+
+        // Simulate UI window teardown while the background job is still running.
+        drop(job);
+        let _ = release_tx.send(());
+        finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker exited");
+        // Give the worker a brief moment past `work()` to confirm `wake()` is never reached.
+        thread::sleep(Duration::from_millis(25));
+        assert!(
+            !wake_called.load(std::sync::atomic::Ordering::Acquire),
+            "egui wake/repaint callback MUST be suppressed after SingleFlightJob teardown"
+        );
+    }
+
+    #[test]
+    fn right_rail_auto_hides_on_focus_views_and_respects_user_overrides() {
+        // Below 1040px: always hidden regardless of mode or override.
+        assert!(!should_show_right_rail(980.0, false, true, false));
+        assert!(!should_show_right_rail(1039.0, true, true, false));
+
+        // Standard views (Home / Clips / Settings): open by default, collapsible by user.
+        assert!(should_show_right_rail(1280.0, false, false, false));
+        assert!(!should_show_right_rail(1280.0, false, false, true));
+
+        // Focus views (Replays MALD & Theater Mode): auto-hidden by default (+268 px canvas),
+        // expandable via titlebar live chip without affecting normal tabs.
+        assert!(!should_show_right_rail(1280.0, true, false, false));
+        assert!(should_show_right_rail(1280.0, true, true, false));
+        assert!(should_show_right_rail(1280.0, true, true, true));
+    }
+
+    #[test]
+    fn panicking_discord_worker_disconnect_clears_busy_state_instead_of_hanging() {
+        let (tx, rx) = mpsc::channel::<Result<DiscordShareResult, String>>();
+        let mut job = Some(ActiveDiscordShare {
+            clip_path: PathBuf::from("clip.mp4"),
+            clip_name: "clip.mp4".to_string(),
+            max_mb: 10,
+            progress_pct: Arc::new(AtomicU32::new(10)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            rx,
+        });
+
+        // While worker is still running, poll returns None and keeps job active.
+        assert!(take_completed_worker_result(&mut job, |j| &j.rx, "worker panicked").is_none());
+        assert!(job.is_some());
+
+        // Simulate worker thread panicking before sending a result (dropping `tx`).
+        let handle = thread::spawn(move || {
+            let _sender = tx;
+            panic!("simulated worker panic");
+        });
+        assert!(handle.join().is_err());
+
+        // Polling must surface Err (never None) so `poll_discord_share` clears the job!
+        let polled = take_completed_worker_result(&mut job, |j| &j.rx, "worker panicked");
+        assert!(matches!(polled, Some(Err(ref msg)) if msg == "worker panicked"));
+    }
+
+    #[test]
+    fn discord_prefs_live_commit_preserves_active_capture_settings_and_ignores_dirty_draft() {
+        let mut active = AppConfig::default();
+        active.replay.fps = 60;
+        active.replay.bitrate_mbps = 35;
+        active.discord_share_max_mb = 10;
+        active.discord_keep_original_codec = false;
+
+        let (tx, rx) = mpsc::sync_channel(4);
+        let handle = EngineHandle::new(
+            tx,
+            Arc::new(Mutex::new(EngineStatus::default())),
+            Arc::new(Mutex::new(active.clone())),
+        );
+
+        // Simulate unapplied encoder edits sitting in `self.draft` while user changes Discord cap.
+        let mut draft = active.clone();
+        draft.replay.fps = 120;
+        draft.replay.bitrate_mbps = 80;
+
+        commit_discord_prefs_on_handle(&mut draft, &handle, 50, true)
+            .expect("valid Discord prefs update");
+
+        let submitted = match rx.try_recv().expect("ApplyConfig command queued") {
+            EngineCommand::ApplyConfig(cfg) => *cfg,
+            other => panic!("expected ApplyConfig, got {other:?}"),
+        };
+        assert_eq!(submitted.discord_share_max_mb, 50);
+        assert!(submitted.discord_keep_original_codec);
+        // Must NOT inherit unapplied draft capture/encoder changes (which would restart capture).
+        assert_eq!(submitted.replay.fps, 60);
+        assert_eq!(submitted.replay.bitrate_mbps, 35);
+        // Draft updates its Discord prefs while keeping unapplied encoder edits intact.
+        assert_eq!(draft.discord_share_max_mb, 50);
+        assert!(draft.discord_keep_original_codec);
+        assert_eq!(draft.replay.fps, 120);
+        assert_eq!(draft.replay.bitrate_mbps, 80);
+
+        // Invalid Discord cap must be rejected without sending a command or mutating draft.
+        assert!(commit_discord_prefs_on_handle(&mut draft, &handle, 0, false).is_err());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(draft.discord_share_max_mb, 50);
+        assert!(draft.discord_keep_original_codec);
+    }
+
+    #[test]
+    fn updater_ui_helpers_format_bytes_and_dates_cleanly() {
+        assert_eq!(format_update_bytes(512), "512 B");
+        assert_eq!(format_update_bytes(10 * 1024), "10 KB");
+        assert_eq!(format_update_bytes(15 * 1024 * 1024), "15.0 MB");
+        assert_eq!(
+            format_published_date("2026-12-22T12:00:00Z").as_deref(),
+            Some("2026-12-22")
+        );
+        assert_eq!(format_published_date("invalid"), None);
+    }
+}

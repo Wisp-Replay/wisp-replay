@@ -1,0 +1,30 @@
+# Normalize text files cleanly across Windows and Linux
+* text=auto eol=lf
+
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+
+# Windows scripts and installer definitions
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.iss text eol=crlf
+
+# Binary assets
+*.png binary
+*.ico binary
+*.bin binary
+*.zip binary
+*.exe binary
+*.pdb binary
+*.mp4 binary
+*.mkv binary
+*.vrf binary
+*.dem binary

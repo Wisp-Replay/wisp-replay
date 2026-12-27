@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g., v0.1.0 or v0.2.0-beta.1)"
+        required: true
+      prerelease:
+        description: "Publish as Public Preview prerelease"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ startsWith(github.ref_name, 'v') && contains(github.ref_name, '-') && 'preview' || (inputs.prerelease && 'preview' || 'stable') }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Resolve release metadata & run preflight
+        id: meta
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          if [[ "$TAG" == *-* ]]; then PRE="true"; else PRE="${{ inputs.prerelease || 'false' }}"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
+          MODE=$( [ "$PRE" = "true" ] && echo "preview" || echo "stable" )
+          node .github/scripts/check-nightly-release.cjs "$MODE"
+
+  build-and-publish:
+    needs: preflight
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build release binaries
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p replay-app --bin wisp
+          cargo build --release --locked -p wisp-maintenance --bin wisp-maintenance
+          cargo build --release --locked -p wisp-setup --bin wisp-setup
+          $sizeMb = [Math]::Round((Get-Item target\release\wisp.exe).Length / 1MB, 2)
+          Write-Host "wisp.exe release size: $sizeMb MB"
+          if ($sizeMb -gt 20.0) {
+            throw "wisp.exe exceeded 20 MB binary budget ($sizeMb MB)"
+          }
+      - name: Package portable ZIP, installer & SHA256SUMS.txt
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Path dist\portable -Force | Out-Null
+          Copy-Item target\release\wisp.exe dist\portable\wisp.exe
+          Copy-Item target\release\wisp-maintenance.exe dist\portable\wisp-maintenance.exe
+          Copy-Item LICENSE dist\portable\LICENSE.txt
+          $zipPath = "dist\Wisp-v$env:VERSION-win64.zip"
+          $setupPath = "dist\Wisp-Setup-v$env:VERSION-win64.exe"
+          Compress-Archive -Path dist\portable\* -DestinationPath $zipPath -Force
+          Copy-Item target\release\wisp-setup.exe $setupPath
+          $hashes = @(
+            "$((Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant())  $(Split-Path -Leaf $zipPath)",
+            "$((Get-FileHash -Algorithm SHA256 $setupPath).Hash.ToLowerInvariant())  $(Split-Path -Leaf $setupPath)"
+          )
+          $hashes | Set-Content -Encoding ascii dist\SHA256SUMS.txt
+      - name: Atomic draft-then-publish GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PRE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          node .github/scripts/publish-release.cjs \
+            --tag "$TAG" \
+            --name "Wisp Replay $TAG" \
+            --prerelease "$PRE" \
+            --asset "dist/Wisp-v${VERSION}-win64.zip" \
+            --asset "dist/Wisp-Setup-v${VERSION}-win64.exe" \
+            --asset "dist/SHA256SUMS.txt"

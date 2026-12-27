@@ -183,6 +183,21 @@ struct ApiErrorDetail {
 }
 
 #[derive(Clone, Debug)]
+enum TokenRefreshError {
+    SessionInvalid(String),
+    Transient(String),
+}
+
+#[cfg(test)]
+impl TokenRefreshError {
+    fn into_message(self) -> String {
+        match self {
+            Self::SessionInvalid(msg) | Self::Transient(msg) => msg,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct AuthEndpoints {
     app_url: String,
     api_url: String,
@@ -243,11 +258,11 @@ impl AccountAddonManager {
         };
         if let Ok(Some(tokens)) = load_stored_tokens(&paths.auth_dpapi_path) {
             initial.signed_in = true;
+            initial.access_checked = false;
             initial.state = AccountAddonState::SignedIn;
             initial.email = tokens.email;
             initial.display_name = tokens.name;
-            initial.status_message =
-                Some("Signed in. Click Refresh to check Closed Beta access.".into());
+            initial.status_message = None;
         }
 
         Arc::new(Self {
@@ -462,6 +477,7 @@ impl AccountAddonManager {
         self.clear_local_session_files();
         self.update_snapshot(|s| {
             s.signed_in = false;
+            s.access_checked = false;
             s.email = None;
             s.display_name = None;
             s.beta_approved = false;
@@ -537,22 +553,37 @@ impl AccountAddonManager {
         self.refresh_status_blocking();
     }
 
-    fn ensure_valid_access_token(&self) -> Result<StoredAuthTokens, String> {
+    fn ensure_valid_access_token(&self) -> Result<StoredAuthTokens, TokenRefreshError> {
+        self.ensure_access_token_inner(false)
+    }
+
+    fn force_refresh_access_token(&self) -> Result<StoredAuthTokens, TokenRefreshError> {
+        self.ensure_access_token_inner(true)
+    }
+
+    fn ensure_access_token_inner(
+        &self,
+        force_refresh: bool,
+    ) -> Result<StoredAuthTokens, TokenRefreshError> {
         let _guard = self
             .refresh_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(tokens) = load_stored_tokens(&self.paths.auth_dpapi_path)? else {
+        let Some(tokens) = load_stored_tokens(&self.paths.auth_dpapi_path)
+            .map_err(TokenRefreshError::Transient)?
+        else {
             let _ = fs::remove_file(&self.paths.license_token_path);
-            return Err("Not signed in.".into());
+            return Err(TokenRefreshError::SessionInvalid("Not signed in.".into()));
         };
         let now = unix_now_secs();
-        if tokens.access_expires_at_unix > now.saturating_add(60) {
+        if !force_refresh && tokens.access_expires_at_unix > now.saturating_add(60) {
             return Ok(tokens);
         }
         if tokens.refresh_expires_at_unix <= now {
             self.clear_local_session_files();
-            return Err("Session expired. Please sign in again.".into());
+            return Err(TokenRefreshError::SessionInvalid(
+                "Session expired. Please sign in again.".into(),
+            ));
         }
 
         let url = format!("{}/auth/token", self.endpoints.api_url);
@@ -560,7 +591,6 @@ impl AccountAddonManager {
             "grant_type": "refresh_token",
             "refresh_token": tokens.refresh_token,
             "device_id": self.device_id,
-            "device_name": self.device_name,
         });
         let (status, body) = http_json_request(
             "POST",
@@ -568,15 +598,20 @@ impl AccountAddonManager {
             None,
             Some(payload.to_string().as_bytes()),
             self.endpoints.allow_loopback_http,
-        )?;
+        )
+        .map_err(|e| {
+            TokenRefreshError::Transient(format!("Network error refreshing session: {e}"))
+        })?;
         if !(200..=299).contains(&status) {
+            let msg = format_api_error(status, &body, "Session refresh failed");
             if status == 401 {
                 self.clear_local_session_files();
+                return Err(TokenRefreshError::SessionInvalid(msg));
             }
-            return Err(format_api_error(status, &body, "Session refresh failed"));
+            return Err(TokenRefreshError::Transient(msg));
         }
-        let refreshed: DesktopAuthTokenResponseV1 =
-            serde_json::from_slice(&body).map_err(|e| format!("Invalid refresh response: {e}"))?;
+        let refreshed: DesktopAuthTokenResponseV1 = serde_json::from_slice(&body)
+            .map_err(|e| TokenRefreshError::Transient(format!("Invalid refresh response: {e}")))?;
         let now = unix_now_secs();
         let next = StoredAuthTokens {
             access_token: refreshed.access_token,
@@ -588,9 +623,50 @@ impl AccountAddonManager {
             name: refreshed.user.name,
             tier: refreshed.user.tier,
         };
-        save_stored_tokens(&self.paths.auth_dpapi_path, &next)?;
+        save_stored_tokens(&self.paths.auth_dpapi_path, &next)
+            .map_err(TokenRefreshError::Transient)?;
         self.sync_license_token_file(&refreshed.license_token);
         Ok(next)
+    }
+
+    fn authed_get(
+        &self,
+        path: &str,
+        tokens: &mut StoredAuthTokens,
+    ) -> Result<(u16, Vec<u8>), TokenRefreshError> {
+        let url = format!("{}{}", self.endpoints.api_url, path);
+        let (status, body) = http_json_request(
+            "GET",
+            &url,
+            Some(&tokens.access_token),
+            None,
+            self.endpoints.allow_loopback_http,
+        )
+        .map_err(TokenRefreshError::Transient)?;
+        if status != 401 {
+            return Ok((status, body));
+        }
+        // Access token rejected early (e.g. clock skew or server restart): silently refresh once
+        // before treating the desktop session as signed out.
+        let refreshed = self.force_refresh_access_token()?;
+        *tokens = refreshed;
+        let (retry_status, retry_body) = http_json_request(
+            "GET",
+            &url,
+            Some(&tokens.access_token),
+            None,
+            self.endpoints.allow_loopback_http,
+        )
+        .map_err(TokenRefreshError::Transient)?;
+        if retry_status == 401 {
+            self.clear_local_session_files();
+            return Err(TokenRefreshError::SessionInvalid(format_api_error(
+                401,
+                &retry_body,
+                "Session expired. Please sign in again.",
+            )));
+        }
+        Ok((retry_status, retry_body))
     }
 
     fn refresh_status_blocking(&self) {
@@ -599,19 +675,18 @@ impl AccountAddonManager {
             s.status_message = Some("Checking account & Closed Beta access...".into());
         });
 
-        let tokens = match self.ensure_valid_access_token() {
+        let mut tokens = match self.ensure_valid_access_token() {
             Ok(t) => t,
-            Err(err) => {
+            Err(TokenRefreshError::SessionInvalid(err)) => {
+                self.transition_signed_out(err);
+                return;
+            }
+            Err(TokenRefreshError::Transient(err)) => {
                 self.update_snapshot(|s| {
-                    s.signed_in = false;
-                    s.email = None;
-                    s.display_name = None;
-                    s.beta_approved = false;
-                    s.application_status = None;
-                    s.addon_available = false;
-                    s.wave = None;
-                    s.addon_version = None;
-                    s.state = AccountAddonState::SignedOut;
+                    s.access_checked = true;
+                    s.state = AccountAddonState::Error {
+                        message: err.clone(),
+                    };
                     s.status_message = Some(err);
                 });
                 return;
@@ -621,25 +696,15 @@ impl AccountAddonManager {
         let mut email = tokens.email.clone();
         let mut display_name = tokens.name.clone();
 
-        match http_json_request(
-            "GET",
-            &format!("{}/auth/me", self.endpoints.api_url),
-            Some(&tokens.access_token),
-            None,
-            self.endpoints.allow_loopback_http,
-        ) {
+        match self.authed_get("/auth/me", &mut tokens) {
             Ok((200..=299, body)) => {
                 if let Ok(me) = serde_json::from_slice::<AuthMeResponseV1>(&body) {
                     email = me.user.email.or(email);
                     display_name = me.user.name.or(display_name);
                 }
             }
-            Ok((401, body)) => {
-                self.transition_signed_out(format_api_error(
-                    401,
-                    &body,
-                    "Session expired. Please sign in again.",
-                ));
+            Err(TokenRefreshError::SessionInvalid(err)) => {
+                self.transition_signed_out(err);
                 return;
             }
             _ => {}
@@ -647,13 +712,7 @@ impl AccountAddonManager {
 
         // Refresh the signed offline license JWS so shared companions stay in sync with
         // entitlement downgrades/revocations, clearing stale tokens when absent.
-        match http_json_request(
-            "GET",
-            &format!("{}/license/token", self.endpoints.api_url),
-            Some(&tokens.access_token),
-            None,
-            self.endpoints.allow_loopback_http,
-        ) {
+        match self.authed_get("/license/token", &mut tokens) {
             Ok((200..=299, body)) => {
                 if let Ok(lic) = serde_json::from_slice::<LicenseTokenResponseV1>(&body) {
                     self.sync_license_token_file(&lic.license_token);
@@ -661,12 +720,8 @@ impl AccountAddonManager {
                     self.sync_license_token_file("");
                 }
             }
-            Ok((401, body)) => {
-                self.transition_signed_out(format_api_error(
-                    401,
-                    &body,
-                    "Session expired. Please sign in again.",
-                ));
+            Err(TokenRefreshError::SessionInvalid(err)) => {
+                self.transition_signed_out(err);
                 return;
             }
             Ok((403, _)) => {
@@ -675,32 +730,32 @@ impl AccountAddonManager {
             _ => {}
         }
 
-        let beta_status = match http_json_request(
-            "GET",
-            &format!("{}/beta/status", self.endpoints.api_url),
-            Some(&tokens.access_token),
-            None,
-            self.endpoints.allow_loopback_http,
-        ) {
+        let beta_status = match self.authed_get("/beta/status", &mut tokens) {
             Ok((200..=299, body)) => serde_json::from_slice::<BetaStatusResponseV1>(&body).ok(),
-            Ok((401, body)) => {
-                self.transition_signed_out(format_api_error(
-                    401,
-                    &body,
-                    "Session expired. Please sign in again.",
-                ));
+            Err(TokenRefreshError::SessionInvalid(err)) => {
+                self.transition_signed_out(err);
+                return;
+            }
+            Err(TokenRefreshError::Transient(err)) => {
+                self.update_snapshot(|s| {
+                    s.access_checked = true;
+                    s.state = AccountAddonState::Error {
+                        message: format!("Network error checking Closed Beta status: {err}"),
+                    };
+                });
                 return;
             }
             Ok((status, body)) => {
-                self.set_error(format_api_error(
-                    status,
-                    &body,
-                    "Could not read Closed Beta status",
-                ));
-                return;
-            }
-            Err(err) => {
-                self.set_error(format!("Network error checking Closed Beta status: {err}"));
+                self.update_snapshot(|s| {
+                    s.access_checked = true;
+                    s.state = AccountAddonState::Error {
+                        message: format_api_error(
+                            status,
+                            &body,
+                            "Could not read Closed Beta status",
+                        ),
+                    };
+                });
                 return;
             }
         };
@@ -714,13 +769,7 @@ impl AccountAddonManager {
         let mut note = None;
 
         if beta_approved {
-            match http_json_request(
-                "GET",
-                &format!("{}/beta/download/files", self.endpoints.api_url),
-                Some(&tokens.access_token),
-                None,
-                self.endpoints.allow_loopback_http,
-            ) {
+            match self.authed_get("/beta/download/files", &mut tokens) {
                 Ok((200..=299, body)) => {
                     if let Ok(files) = serde_json::from_slice::<BetaFilesResponseV1>(&body) {
                         wave = files.wave;
@@ -734,27 +783,23 @@ impl AccountAddonManager {
                             None
                         } else {
                             files.note.or_else(|| {
-                                Some(
-                                    "Closed Beta add-on build is not published for your wave yet."
-                                        .into(),
-                                )
+                                Some("Closed Beta add-on build is not published yet.".into())
                             })
                         };
                     }
                 }
-                Ok((401, body)) => {
-                    self.transition_signed_out(format_api_error(
-                        401,
-                        &body,
-                        "Session expired. Please sign in again.",
-                    ));
+                Err(TokenRefreshError::SessionInvalid(err)) => {
+                    self.transition_signed_out(err);
                     return;
                 }
+                Err(TokenRefreshError::Transient(err)) => {
+                    note = Some(format!(
+                        "Network error querying Closed Beta downloads: {err}"
+                    ));
+                }
                 Ok((403, _)) => {
-                    note = Some(
-                        "Approved for Closed Beta — waiting for an experimental wave assignment."
-                            .into(),
-                    );
+                    note =
+                        Some("Closed Beta downloads are not enabled for this account yet.".into());
                 }
                 Ok((status, body)) => {
                     note = Some(format_api_error(
@@ -763,16 +808,12 @@ impl AccountAddonManager {
                         "Could not query Closed Beta downloads",
                     ));
                 }
-                Err(err) => {
-                    note = Some(format!(
-                        "Network error querying Closed Beta downloads: {err}"
-                    ));
-                }
             }
         }
 
         self.update_snapshot(|s| {
             s.signed_in = true;
+            s.access_checked = true;
             s.email = email;
             s.display_name = display_name;
             s.beta_approved = beta_approved;
@@ -791,18 +832,23 @@ impl AccountAddonManager {
             s.status_message = Some("Requesting signed Closed Beta add-on download...".into());
         });
 
-        let tokens = self.ensure_valid_access_token()?;
-        let (status, body) = http_json_request(
-            "GET",
-            &format!("{}/beta/download/files", self.endpoints.api_url),
-            Some(&tokens.access_token),
-            None,
-            self.endpoints.allow_loopback_http,
-        )?;
-        if !(200..=299).contains(&status) {
-            if status == 401 {
-                self.clear_local_session_files();
+        let mut tokens = match self.ensure_valid_access_token() {
+            Ok(t) => t,
+            Err(TokenRefreshError::SessionInvalid(err)) => {
+                self.transition_signed_out(err.clone());
+                return Err(err);
             }
+            Err(TokenRefreshError::Transient(err)) => return Err(err),
+        };
+        let (status, body) = match self.authed_get("/beta/download/files", &mut tokens) {
+            Ok(resp) => resp,
+            Err(TokenRefreshError::SessionInvalid(err)) => {
+                self.transition_signed_out(err.clone());
+                return Err(err);
+            }
+            Err(TokenRefreshError::Transient(err)) => return Err(err),
+        };
+        if !(200..=299).contains(&status) {
             return Err(format_api_error(
                 status,
                 &body,
@@ -1870,7 +1916,7 @@ mod tests {
         save_stored_tokens(&mgr.paths.auth_dpapi_path, &expired).unwrap();
         fs::write(&mgr.paths.license_token_path, b"stale.jws.token").unwrap();
 
-        let err = mgr.ensure_valid_access_token().unwrap_err();
+        let err = mgr.ensure_valid_access_token().unwrap_err().into_message();
         assert!(err.contains("expired"), "unexpected err: {err}");
         assert!(!mgr.paths.auth_dpapi_path.exists());
         assert!(
@@ -2022,6 +2068,159 @@ mod tests {
         assert!(!mgr.paths.auth_dpapi_path.exists());
         assert!(!mgr.paths.license_token_path.exists());
         assert!(!mgr.snapshot().signed_in);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_token_omits_device_name_and_transient_errors_do_not_sign_out() {
+        let dir = temp_auth_dir("refresh_transient");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_body = Arc::new(Mutex::new(String::new()));
+        let captured_bg = Arc::clone(&captured_body);
+
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + content_len);
+                }
+                if let Some(total) = expected_total
+                    && raw.len() >= total
+                {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&raw).to_string();
+            if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                *captured_bg.lock().unwrap() = body.to_string();
+            }
+            let body = r#"{"error":{"code":"INTERNAL","message":"Temporary outage"}}"#;
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mgr = make_test_manager(&dir, format!("http://127.0.0.1:{}/v1", addr.port()));
+        let now = unix_now_secs();
+        let tokens = StoredAuthTokens {
+            access_token: "at_old".into(),
+            access_expires_at_unix: now.saturating_sub(10),
+            refresh_token: "rt_valid_012345678901234567890123456789".into(),
+            refresh_expires_at_unix: now.saturating_add(3600),
+            user_id: "usr_1".into(),
+            email: Some("owner@wispreplay.com".into()),
+            name: None,
+            tier: "free".into(),
+        };
+        save_stored_tokens(&mgr.paths.auth_dpapi_path, &tokens).unwrap();
+        mgr.update_snapshot(|s| {
+            s.signed_in = true;
+            s.email = Some("owner@wispreplay.com".into());
+            s.state = AccountAddonState::SignedIn;
+        });
+
+        mgr.refresh_status_blocking();
+        srv.join().unwrap();
+
+        let body_json: serde_json::Value =
+            serde_json::from_str(&captured_body.lock().unwrap()).unwrap();
+        assert_eq!(body_json["grant_type"], "refresh_token");
+        assert!(
+            body_json.get("device_name").is_none(),
+            "refresh_token request MUST NOT send unexpected device_name: {body_json}"
+        );
+        assert!(
+            mgr.snapshot().signed_in,
+            "transient 503 refresh failure MUST keep user signed in"
+        );
+        assert!(
+            mgr.paths.auth_dpapi_path.exists(),
+            "auth.dpapi MUST NOT be deleted on transient 503 error"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unauthorized_me_triggers_silent_refresh_and_stays_signed_in() {
+        let dir = temp_auth_dir("silent_refresh_on_401");
+        let (api_url, srv) = spawn_mock_api(vec![
+            (
+                "/v1/auth/me".into(),
+                401,
+                r#"{"error":{"code":"UNAUTHORIZED","message":"Expired early"}}"#.into(),
+            ),
+            (
+                "/v1/auth/token".into(),
+                200,
+                r#"{"access_token":"at_fresh","expires_in":900,"refresh_token":"rt_fresh","refresh_expires_in":86400,"user":{"id":"usr_1","email":"owner@wispreplay.com","name":"Owner","tier":"free"}}"#.into(),
+            ),
+            (
+                "/v1/auth/me".into(),
+                200,
+                r#"{"user":{"id":"usr_1","email":"owner@wispreplay.com","name":"Owner","tier":"free"}}"#.into(),
+            ),
+            ("/v1/license/token".into(), 200, r#"{}"#.into()),
+            (
+                "/v1/beta/status".into(),
+                200,
+                r#"{"approved":true,"application_status":"approved"}"#.into(),
+            ),
+            (
+                "/v1/beta/download/files".into(),
+                200,
+                format!(
+                    r#"{{"version":"0.1.0-beta.2","wave":"wave-1","addon_installer_url":"https://example.r2.cloudflarestorage.com/addon.exe","addon_installer_sha256":"{}"}}"#,
+                    "a".repeat(64)
+                ),
+            ),
+        ]);
+        let mgr = make_test_manager(&dir, api_url);
+        let now = unix_now_secs();
+        let tokens = StoredAuthTokens {
+            access_token: "at_stale_but_not_expired_locally".into(),
+            access_expires_at_unix: now.saturating_add(600),
+            refresh_token: "rt_valid_012345678901234567890123456789".into(),
+            refresh_expires_at_unix: now.saturating_add(3600),
+            user_id: "usr_1".into(),
+            email: Some("owner@wispreplay.com".into()),
+            name: None,
+            tier: "free".into(),
+        };
+        save_stored_tokens(&mgr.paths.auth_dpapi_path, &tokens).unwrap();
+
+        mgr.refresh_status_blocking();
+        srv.join().unwrap();
+
+        let snap = mgr.snapshot();
+        assert!(snap.signed_in);
+        assert!(snap.access_checked);
+        assert!(snap.beta_approved);
+        assert!(snap.addon_available);
+        assert_eq!(snap.addon_version.as_deref(), Some("0.1.0-beta.2"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

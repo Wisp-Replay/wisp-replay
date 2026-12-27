@@ -1592,6 +1592,15 @@ impl ControlApp {
             .map(|d| d.join("Wisp").join("extensions"))
             .unwrap_or_else(|| PathBuf::from("extensions"));
         let account = (self.callbacks.on_account_snapshot)();
+        if !account.signed_in {
+            self.account_auto_refresh_triggered = false;
+        } else if !account.access_checked
+            && !account.is_busy()
+            && !self.account_auto_refresh_triggered
+        {
+            self.account_auto_refresh_triggered = true;
+            (self.callbacks.on_account_refresh)();
+        }
         let just_installed = matches!(account.state, AccountAddonState::Installed { .. });
         self.refresh_extensions_if_stale(just_installed);
         let discovered = self.cached_extensions.clone();
@@ -1711,9 +1720,7 @@ impl ControlApp {
                         }
                         _ if account.signed_in => {
                             ui.add_enabled_ui(!account.is_busy(), |ui| {
-                                if sharp_button(ui, "CHECK ACCESS", false, vec2(104.0, 26.0))
-                                    .clicked()
-                                {
+                                if sharp_button(ui, "REFRESH", false, vec2(84.0, 26.0)).clicked() {
                                     (self.callbacks.on_account_refresh)();
                                 }
                                 if sharp_button(ui, "SIGN OUT", false, vec2(82.0, 26.0)).clicked() {
@@ -1783,13 +1790,20 @@ impl ControlApp {
                             .strong()
                             .color(TEXT_WHITE),
                     );
-                    if account.beta_approved {
-                        let wave_lbl = account
-                            .wave
-                            .as_deref()
-                            .map(|w| format!("CLOSED BETA · {w}"))
-                            .unwrap_or_else(|| "CLOSED BETA APPROVED".to_string());
-                        status_pill(ui, &wave_lbl, EMERALD_BG, EMERALD_BORDER, EMERALD);
+                    let checking_initial = !account.access_checked
+                        || matches!(account.state, AccountAddonState::Checking);
+                    if checking_initial {
+                        status_pill(ui, "CHECKING ACCESS", BG_CELL, BORDER_GRID, TEXT_SECONDARY);
+                    } else if account.beta_approved {
+                        status_pill(
+                            ui,
+                            "CLOSED BETA APPROVED",
+                            EMERALD_BG,
+                            EMERALD_BORDER,
+                            EMERALD,
+                        );
+                    } else if matches!(account.state, AccountAddonState::Error { .. }) {
+                        status_pill(ui, "CHECK FAILED", AMBER_BG, AMBER_BORDER, AMBER);
                     } else {
                         let st_lbl = match account.application_status.as_deref() {
                             Some("pending") => "APPLICATION PENDING",
@@ -1803,6 +1817,16 @@ impl ControlApp {
                 ui.add_space(8.0);
 
                 match &account.state {
+                    _ if !account.access_checked => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Checking account & Closed Beta access...")
+                                    .font(FontId::proportional(11.5))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                    }
                     AccountAddonState::Checking => {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -1811,7 +1835,7 @@ impl ControlApp {
                                     account
                                         .status_message
                                         .as_deref()
-                                        .unwrap_or("Checking account & wave access..."),
+                                        .unwrap_or("Checking account & Closed Beta access..."),
                                 )
                                 .font(FontId::proportional(11.5))
                                 .color(TEXT_SECONDARY),
@@ -1908,7 +1932,9 @@ impl ControlApp {
                                     );
                                 }
                             });
-                        } else if !account.beta_approved {
+                        } else if !account.beta_approved
+                            && !matches!(account.state, AccountAddonState::Error { .. })
+                        {
                             ui.horizontal(|ui| {
                                 if sharp_button(
                                     ui,

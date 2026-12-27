@@ -812,6 +812,8 @@ struct ControlApp {
     /// Cached `wisp-ipc` v1 companion manifests scanned periodically from `%LOCALAPPDATA%\Wisp\extensions`.
     cached_extensions: Vec<wisp_ipc::DiscoveredExtension>,
     extensions_last_scan: Instant,
+    /// Ensures signed-in users trigger one automatic Closed Beta access check when opening Settings -> Extensions.
+    account_auto_refresh_triggered: bool,
 }
 
 /// Poll an active background worker slot (`discord_share_job`, `cope_export_job`, or
@@ -968,6 +970,7 @@ impl ControlApp {
             right_rail_hidden_in_normal: false,
             cached_extensions: scan_installed_extensions(),
             extensions_last_scan: Instant::now(),
+            account_auto_refresh_triggered: false,
         }
     }
 

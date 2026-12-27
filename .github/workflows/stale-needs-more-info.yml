@@ -6,23 +6,23 @@ on:
   workflow_dispatch:
 
 permissions:
+  contents: read
   issues: write
+  id-token: none
 
 jobs:
   stale:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/stale@v9
+      - uses: actions/stale@5bef64f19d7facfb25b37b414482c7164d639639 # v9
         with:
           only-labels: "needs more info"
           days-before-stale: 5
           days-before-close: 2
           stale-issue-message: >-
-            This issue has been marked `needs more info` with no recent reply. Please attach
-            your Windows build, GPU/driver version, and `Diagnostics (.zip)` within 2 days or
-            it will be closed automatically.
+            We still need reproduction details (Windows version, GPU/driver, and exported Diagnostics zip)
+            to investigate this issue. It will close automatically in 2 days if no new information is added.
           close-issue-message: >-
-            Closing due to missing reproduction details. Feel free to comment with the
-            requested diagnostics to reopen anytime.
-          days-before-pr-stale: -1
-          days-before-pr-close: -1
+            Closing due to missing reproduction details. Feel free to reopen once you can attach logs or repro steps.
+          exempt-issue-labels: "triage:keep-open,confirmed,security"
+          operations-per-run: 30

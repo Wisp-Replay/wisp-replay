@@ -22,6 +22,7 @@ const INERT_PATTERNS = [
   /^README\.md$/,
   /^CHANGELOG\.md$/,
   /^CONTRIBUTING\.md$/,
+  /^PRIVACY\.md$/,
   /^SECURITY\.md$/,
   /^TRADEMARK\.md$/,
   /^LICENSE$/,
@@ -30,6 +31,11 @@ const INERT_PATTERNS = [
   /^\.github\/PULL_REQUEST_TEMPLATE\.md$/,
   /^\.github\/VOUCHED\.td$/,
   /^\.github\/TRIAGE_EXEMPTIONS\.td$/,
+];
+
+const SCRIPTS_ONLY_PATTERNS = [
+  /^\.github\/scripts\//,
+  /^\.github\/workflows\/(?:pr-|issue-|stale-|release\.yml|windows-tests\.yml)/,
 ];
 
 function getChangedFiles() {
@@ -107,11 +113,9 @@ function emitOutput(obj) {
   console.log(lines.join("\n"));
 }
 
-function main() {
-  const changed = getChangedFiles();
-  const { revDeps, dirToName, allCrates } = getReverseCrateGraph();
-
+function classifyChangedFiles(changed, { revDeps, dirToName, allCrates }) {
   let runEverything = changed === null;
+  let runScripts = changed === null;
   let ipcChanged = false;
   const touchedCrates = new Set();
   let anyNonInert = false;
@@ -121,12 +125,19 @@ function main() {
       if (file.startsWith("crates/wisp-ipc/") || file.startsWith("crates/wisp-install-common/")) {
         ipcChanged = true;
       }
+      if (file.startsWith(".github/")) {
+        runScripts = true;
+      }
       if (RUNS_EVERYTHING_PATTERNS.some((re) => re.test(file))) {
         runEverything = true;
         anyNonInert = true;
         continue;
       }
       if (INERT_PATTERNS.some((re) => re.test(file))) {
+        continue;
+      }
+      if (SCRIPTS_ONLY_PATTERNS.some((re) => re.test(file))) {
+        runScripts = true;
         continue;
       }
       anyNonInert = true;
@@ -139,6 +150,7 @@ function main() {
     }
   } else {
     anyNonInert = true;
+    runScripts = true;
   }
 
   const affected = runEverything
@@ -149,15 +161,30 @@ function main() {
   const runPortable = runRust && affected.some((c) => PORTABLE_CRATES.has(c));
   const runWindows = runRust && (runEverything || affected.some((c) => !PORTABLE_CRATES.has(c)));
 
-  emitOutput({
-    docs_only: (!anyNonInert).toString(),
+  return {
+    docs_only: (!anyNonInert && !runScripts).toString(),
+    run_scripts: (runScripts || runRust).toString(),
     run_rust: runRust.toString(),
     run_portable: runPortable.toString(),
     run_windows: runWindows.toString(),
     run_everything: runEverything.toString(),
     ipc_changed: ipcChanged.toString(),
     affected_crates: affected.join(","),
-  });
+  };
 }
 
-main();
+function main() {
+  const changed = getChangedFiles();
+  const graph = getReverseCrateGraph();
+  emitOutput(classifyChangedFiles(changed, graph));
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  PORTABLE_CRATES,
+  classifyChangedFiles,
+  transitiveClosure,
+};

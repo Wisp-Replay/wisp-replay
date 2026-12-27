@@ -894,7 +894,7 @@ mod tests {
         let upd_req = IpcEnvelopeReq {
             token: "abc123".into(),
             request: IpcRequest::CheckForUpdates {
-                track: Some(UpdateTrack::Beta),
+                track: Some(UpdateTrack::Nightly),
             },
         };
         let u_enc = toml::to_string(&upd_req).expect("serialize update req");
@@ -902,7 +902,7 @@ mod tests {
         assert!(matches!(
             u_dec.request,
             IpcRequest::CheckForUpdates {
-                track: Some(UpdateTrack::Beta)
+                track: Some(UpdateTrack::Nightly)
             }
         ));
 

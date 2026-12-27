@@ -3,71 +3,91 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
+      - "!v*-nightly.*"
+      - "!v*-preview.*"
+  schedule:
+    # Avoid minute zero when GitHub scheduled runners are busiest.
+    - cron: "8,38 * * * *"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag (e.g., v0.1.0 or v0.2.0-beta.1)"
-        required: true
-      prerelease:
-        description: "Publish as Public Preview prerelease"
-        type: boolean
-        default: true
-      skip_cooldown:
-        description: "Bypass the 6-hour Public Preview cooldown for manual hotfix prereleases"
-        type: boolean
-        default: false
+      channel:
+        description: "Release channel (preview = branch test build, nightly = main prerelease, stable = promote latest nightly)"
+        required: false
+        default: preview
+        type: choice
+        options:
+          - preview
+          - nightly
+          - stable
+      version:
+        description: "Optional version override (e.g., 0.1.0 for stable or 0.1.0-beta.3 for manual prerelease)"
+        required: false
+        type: string
 
-permissions:
-  contents: write
-
+# Serialize nightlies/previews separately from stable tag/promotion releases so a nightly
+# never blocks a stable release, and running publishers are never canceled.
 concurrency:
-  group: release-${{ startsWith(github.ref_name, 'v') && contains(github.ref_name, '-') && 'preview' || (inputs.prerelease && 'preview' || 'stable') }}
+  group: release-${{ (github.event_name == 'schedule' || inputs.channel == 'nightly' || inputs.channel == 'preview') && 'nightly' || 'stable' }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+  id-token: none
+
 jobs:
-  preflight:
+  plan:
+    name: Plan release
     runs-on: ubuntu-latest
     outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      skip_reason: ${{ steps.meta.outputs.skip_reason }}
+      release_channel: ${{ steps.meta.outputs.release_channel }}
+      target_sha: ${{ steps.meta.outputs.target_sha }}
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      release_name: ${{ steps.meta.outputs.release_name }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      make_latest: ${{ steps.meta.outputs.make_latest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - name: Resolve release metadata & run preflight
+      - name: Resolve 3-channel release plan & preflight
         id: meta
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SKIP_COOLDOWN: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_cooldown && 'true' || 'false' }}
-        run: |
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          VERSION="${TAG#v}"
-          if [[ "$TAG" == *-* ]]; then PRE="true"; else PRE="${{ inputs.prerelease || 'false' }}"; fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
-          MODE=$( [ "$PRE" = "true" ] && echo "preview" || echo "stable" )
-          node .github/scripts/check-nightly-release.cjs "$MODE"
+          RELEASE_CHANNEL_INPUT: ${{ inputs.channel || 'preview' }}
+          RELEASE_VERSION_INPUT: ${{ inputs.version || '' }}
+          PAUSE_NIGHTLY: ${{ vars.PAUSE_NIGHTLY || 'false' }}
+        run: node .github/scripts/check-nightly-release.cjs
 
   build-and-publish:
-    needs: preflight
+    name: Build & publish Windows release
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true'
     runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: none
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+
       - name: Build core release binaries
         shell: pwsh
         env:
-          VERSION: ${{ needs.preflight.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -79,20 +99,23 @@ jobs:
           if ($sizeMb -gt 20.0) {
             throw "wisp.exe exceeded 20 MB binary budget ($sizeMb MB)"
           }
+
       - name: Package portable ZIP, native installer, source archive, SHA256SUMS & manifest
         shell: pwsh
         env:
-          VERSION: ${{ needs.preflight.outputs.version }}
-          PRE: ${{ needs.preflight.outputs.prerelease }}
-          SOURCE_REV: ${{ github.sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PRE: ${{ needs.plan.outputs.prerelease }}
+          RELEASE_CHANNEL: ${{ needs.plan.outputs.release_channel }}
+          SOURCE_REV: ${{ needs.plan.outputs.target_sha }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
 
           $version = $env:VERSION
           $isPre = ($env:PRE -eq "true")
+          $relChannel = $env:RELEASE_CHANNEL
           $channel = if ($isPre) { "beta" } else { "stable" }
-          $wave = if ($isPre) { "public-preview" } else { $null }
+          $wave = if ($isPre) { if ($relChannel -eq "preview") { "preview" } else { "nightly" } } else { $null }
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
           if (Test-Path dist) { Remove-Item -Recurse -Force dist }
@@ -114,7 +137,7 @@ jobs:
           2. Launch `wisp.exe` to start Wisp Replay in the Windows system tray.
           3. Right-click the tray icon -> Settings / Library to configure capture, 7-track audio,
              VST3 mic effects, lossless trimming, and 1-click under-10 MB Discord export.
-          4. Check for updates anytime in Settings -> App (Stable or Public Preview tracks).
+          4. Check for updates anytime in Settings -> App (Stable or Nightly tracks).
 
           Default Hotkeys
           ---------------
@@ -182,7 +205,7 @@ jobs:
           }
           $publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $notesPath = Join-Path (Resolve-Path dist).Path "release-notes.md"
-          $extractArgs = @(".github/scripts/extract-release-notes.cjs", $version, $notesPath)
+          $extractArgs = @(".github/scripts/extract-release-notes.cjs", $version, $notesPath, "--channel", $relChannel)
           if ($isPre) { $extractArgs += "--prerelease" }
           & node @extractArgs
           $resolvedNotes = ([System.IO.File]::ReadAllText($notesPath, $utf8NoBom)).Trim()
@@ -204,19 +227,21 @@ jobs:
           }
           $manifestJson = ($manifestObj | ConvertTo-Json -Depth 6).Replace("`r`n", "`n") + "`n"
           [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
+
       - name: Atomic draft-then-publish GitHub Release
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.preflight.outputs.tag }}
-          VERSION: ${{ needs.preflight.outputs.version }}
-          PRE: ${{ needs.preflight.outputs.prerelease }}
-          TARGET_SHA: ${{ github.sha }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_NAME: ${{ needs.plan.outputs.release_name }}
+          PRE: ${{ needs.plan.outputs.prerelease }}
+          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
         run: |
           node .github/scripts/publish-release.cjs \
             --tag "$TAG" \
             --target "$TARGET_SHA" \
-            --name "Wisp Replay $TAG" \
+            --name "$RELEASE_NAME" \
             --notes-file "dist/release-notes.md" \
             --prerelease "$PRE" \
             --asset "dist/Wisp-Setup-v${VERSION}-win64.exe" \
@@ -224,23 +249,23 @@ jobs:
             --asset "dist/Wisp-v${VERSION}-source.zip" \
             --asset "dist/SHA256SUMS.txt" \
             --asset "dist/release-manifest.v1.json"
+
       - name: Notify wisp-web to rebuild /download and /changelog on stable release
-        if: needs.preflight.outputs.prerelease != 'true'
+        if: needs.plan.outputs.prerelease != 'true'
         shell: bash
         env:
           WISP_WEB_DISPATCH_TOKEN: ${{ secrets.WISP_WEB_DISPATCH_TOKEN }}
-          VERSION: ${{ needs.preflight.outputs.version }}
-          TAG: ${{ needs.preflight.outputs.tag }}
-          SOURCE_REV: ${{ github.sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SOURCE_REV: ${{ needs.plan.outputs.target_sha }}
         run: |
-          if [ -z "$WISP_WEB_DISPATCH_TOKEN" ]; then
+          if [ -z "${WISP_WEB_DISPATCH_TOKEN}" ]; then
             echo "::notice::WISP_WEB_DISPATCH_TOKEN not configured; trigger Wisp-Replay/wisp-web deploy-marketing workflow manually to refresh /download and /changelog."
             exit 0
           fi
           curl -fsSL -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${WISP_WEB_DISPATCH_TOKEN}" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/Wisp-Replay/wisp-web/dispatches" \
             -d "{\"event_type\":\"wisp-stable-promoted\",\"client_payload\":{\"version\":\"${VERSION}\",\"tag\":\"${TAG}\",\"source_revision\":\"${SOURCE_REV}\"}}"
           echo "Dispatched wisp-stable-promoted (${VERSION}) to Wisp-Replay/wisp-web"

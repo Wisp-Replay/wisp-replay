@@ -907,7 +907,7 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
     let child_window_gate: Arc<Mutex<updater::ChildWindowGate>> =
         Arc::new(Mutex::new(updater::ChildWindowGate::default()));
 
-    // Background-scheduled in-app updater (GitHub Releases: Stable + Public Preview).
+    // Background-scheduled in-app updater (GitHub Releases: Stable + Nightly).
     let updater_mgr = updater::UpdateManager::start(
         handle.clone(),
         &config,

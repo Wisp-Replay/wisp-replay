@@ -1189,32 +1189,33 @@ impl ReplaySettings {
 pub enum UpdateTrack {
     /// Public stable releases distributed via `Wisp-Replay/wisp-replay`.
     Stable,
-    /// Private invite-only experimental builds distributed via authenticated Cloudflare R2 waves.
-    Beta,
+    /// Public Nightly builds distributed via `Wisp-Replay/wisp-replay` GitHub Pre-releases.
+    #[serde(alias = "beta", alias = "preview", alias = "public_preview")]
+    Nightly,
 }
 
 impl UpdateTrack {
-    pub const ALL: &'static [Self] = &[Self::Stable, Self::Beta];
+    pub const ALL: &'static [Self] = &[Self::Stable, Self::Nightly];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Stable => "Stable",
-            Self::Beta => "Beta",
+            Self::Nightly => "Nightly",
         }
     }
 
     #[must_use]
     pub fn default_for_version(version: &str) -> Self {
-        if version.contains("-beta.") {
-            Self::Beta
+        if version.contains("-nightly.") || version.contains("-beta.") {
+            Self::Nightly
         } else {
             Self::Stable
         }
     }
 }
 
-/// Default update track derived from the compiled package version (`Beta` for `-beta.*`, else `Stable`).
+/// Default update track derived from the compiled package version (`Nightly` for prereleases, else `Stable`).
 #[must_use]
 pub fn default_update_track() -> UpdateTrack {
     UpdateTrack::default_for_version(env!("CARGO_PKG_VERSION"))
@@ -2390,12 +2391,16 @@ mod tests {
             UpdateTrack::Stable
         );
         assert_eq!(
+            UpdateTrack::default_for_version("0.1.0-nightly.20261227.1"),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(
             UpdateTrack::default_for_version("0.1.0-beta.1"),
-            UpdateTrack::Beta
+            UpdateTrack::Nightly
         );
         assert_eq!(
             UpdateTrack::default_for_version("0.2.0-beta.12"),
-            UpdateTrack::Beta
+            UpdateTrack::Nightly
         );
         assert_eq!(
             UpdateTrack::default_for_version("1.0.0"),
@@ -2406,11 +2411,19 @@ mod tests {
         let legacy: AppConfig = toml::from_str("").expect("empty legacy config");
         assert_eq!(legacy.update_track, default_update_track());
 
+        // Legacy `beta` and `preview` values continue deserializing to `Nightly`.
         let beta_cfg: AppConfig =
-            toml::from_str("update_track = \"beta\"\n").expect("deserialize beta track");
-        assert_eq!(beta_cfg.update_track, UpdateTrack::Beta);
-        let serialized = toml::to_string_pretty(&beta_cfg).expect("serialize beta track");
-        assert!(serialized.contains("update_track = \"beta\""));
+            toml::from_str("update_track = \"beta\"\n").expect("deserialize legacy beta track");
+        assert_eq!(beta_cfg.update_track, UpdateTrack::Nightly);
+        let preview_cfg: AppConfig = toml::from_str("update_track = \"preview\"\n")
+            .expect("deserialize legacy preview track");
+        assert_eq!(preview_cfg.update_track, UpdateTrack::Nightly);
+
+        let nightly_cfg: AppConfig =
+            toml::from_str("update_track = \"nightly\"\n").expect("deserialize nightly track");
+        assert_eq!(nightly_cfg.update_track, UpdateTrack::Nightly);
+        let serialized = toml::to_string_pretty(&nightly_cfg).expect("serialize nightly track");
+        assert!(serialized.contains("update_track = \"nightly\""));
 
         let stable_cfg: AppConfig =
             toml::from_str("update_track = \"stable\"\n").expect("deserialize stable track");

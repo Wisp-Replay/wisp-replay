@@ -16,12 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Strictly opt-in Wisp Account sign-in (RFC 8252 PKCE browser flow with user-scoped Windows DPAPI token storage) and SHA-256-verified standalone Closed Beta add-on installer inside *Settings → Extensions* (zero network traffic while signed out).
 - [PRIVACY.md](PRIVACY.md) documenting offline zero-telemetry defaults, GitHub Releases update checks, and opt-in account/extension behavior.
 - Native Windows installer and journaled in-place updater (`wisp-setup`, `wisp-maintenance`, `wisp-install-common`) with SHA-256 verification, atomic swap, and fail-closed rollback.
-- GitHub Releases auto-updater supporting `Stable` and `Public Preview` tracks.
+- Modular `t3code`-inspired GitHub Actions workflows with SHA-pinned actions and native Node unit tests (`.github/scripts/*.test.cjs`): `pr-size.yml` + Rust-aware `test-delta.cjs` (excluding test code and `Cargo.lock` from PR size labels), `pr-vouch.yml`, `issue-vouch.yml`, `pr-limits.yml`, and a 3-channel (`preview` / `nightly` / `stable`) `release.yml` with `PAUSE_NIGHTLY` support and latest-nightly promotion to `stable`.
+- GitHub Releases auto-updater supporting `Stable` and `Nightly` tracks (with true SemVer 2.0.0 numeric prerelease ordering and `-preview.` test build exclusion).
 - Windows 10/11 hardware-accelerated Instant Replay (WGC/DXGI + NVENC/AMF/QSV + HDR-to-SDR), 7-track per-app WASAPI audio mixer with sandboxed VST3 effects, native DXVA clip player, lossless MP4 trimmer, and 1-click Discord `<10 MB` export.
 
 ### Changed
 
-- Added an explicit `skip_cooldown` `workflow_dispatch` input to `.github/workflows/release.yml` to wire the existing `SKIP_COOLDOWN` preflight override for manual preview releases.
+- Renamed the prerelease updater track from `Beta` / `Public Preview` to `Nightly` (`UpdateTrack::Nightly`, keeping backwards-compatible serde aliases for `beta` and `preview` in existing `config.toml` files).
 - Standardized Windows PE `ProductName` (`Wisp Replay`) and `WISP_SETUP_VERSION`-aware `ProductVersion` across `wisp.exe`, `wisp-maintenance.exe`, and `wisp-setup.exe`.
 - Documented planned future Linux support for the open-source core clipper and recorder in `README.md` and `CONTRIBUTING.md`.
 

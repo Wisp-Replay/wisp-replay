@@ -6,15 +6,8 @@
 
 const fs = require("node:fs");
 
-const version = (process.argv[2] || "").trim().replace(/^v/i, "");
-const outPath = process.argv[3];
-const isPreview = process.argv.includes("--prerelease");
-const changelogPath = "CHANGELOG.md";
-
-if (!version || !outPath) {
-  console.error("Usage: node .github/scripts/extract-release-notes.cjs <version> <outPath> [--prerelease]");
-  process.exit(1);
-}
+const FORBIDDEN_PATTERN =
+  /(?:https?:|www\.|r2\.cloudflarestorage\.com|X-Amz-|FJabilee\/wispclip|Wisp-Replay\/wisp-clip|<[^>]+>)/i;
 
 function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -63,30 +56,60 @@ function sanitizeForManifest(raw) {
   return cleanedLines.join("\n").trim();
 }
 
-let rawSection = "";
-if (fs.existsSync(changelogPath)) {
-  const md = fs.readFileSync(changelogPath, "utf8");
-  rawSection = extractSection(md, version) || extractSection(md, "Unreleased");
+function buildReleaseNotes({ changelogText, version, channel = "stable", isPrerelease = false }) {
+  const rawSection =
+    extractSection(changelogText || "", version) || extractSection(changelogText || "", "Unreleased");
+  const sanitized = sanitizeForManifest(rawSection);
+  const label =
+    channel === "nightly"
+      ? "Nightly"
+      : channel === "preview"
+        ? "Preview"
+        : isPrerelease
+          ? "pre-release"
+          : "open-source";
+  const summary = `Wisp Replay v${version} ${label} Windows release.`;
+
+  let finalNotes = sanitized
+    ? `${summary}\n\n${sanitized}`
+    : `${summary}\n\n### Windows\n\n- Native Windows 10/11 Instant Replay recorder, 7-track per-app audio mixer, and lossless MP4 trimmer.`;
+
+  if (finalNotes.length > 15500) {
+    finalNotes = `${finalNotes.slice(0, 15500).trimEnd()}\n`;
+  }
+  if (FORBIDDEN_PATTERN.test(finalNotes)) {
+    throw new Error("Sanitized release notes still contain forbidden URL/HTML patterns.");
+  }
+  return finalNotes;
 }
 
-const sanitized = sanitizeForManifest(rawSection);
-const summary = isPreview
-  ? `Wisp Replay v${version} public preview Windows release.`
-  : `Wisp Replay v${version} open-source Windows release.`;
+if (require.main === module) {
+  const version = (process.argv[2] || "").trim().replace(/^v/i, "");
+  const outPath = process.argv[3];
+  const isPrerelease = process.argv.includes("--prerelease");
+  const channelArgIdx = process.argv.indexOf("--channel");
+  const channel =
+    channelArgIdx !== -1 && process.argv[channelArgIdx + 1]
+      ? process.argv[channelArgIdx + 1]
+      : isPrerelease
+        ? "nightly"
+        : "stable";
+  const changelogPath = "CHANGELOG.md";
 
-let finalNotes = sanitized
-  ? `${summary}\n\n${sanitized}`
-  : `${summary}\n\n### Windows\n\n- Native Windows 10/11 Instant Replay recorder, 7-track per-app audio mixer, and lossless MP4 trimmer.`;
-
-if (finalNotes.length > 15500) {
-  finalNotes = `${finalNotes.slice(0, 15500).trimEnd()}\n`;
+  if (!version || !outPath) {
+    console.error(
+      "Usage: node .github/scripts/extract-release-notes.cjs <version> <outPath> [--prerelease] [--channel <stable|nightly|preview>]",
+    );
+    process.exit(1);
+  }
+  const md = fs.existsSync(changelogPath) ? fs.readFileSync(changelogPath, "utf8") : "";
+  const finalNotes = buildReleaseNotes({ changelogText: md, version, channel, isPrerelease });
+  fs.writeFileSync(outPath, `${finalNotes}\n`, "utf8");
+  console.log(`Extracted ${finalNotes.length} chars of structured release notes to ${outPath}`);
 }
 
-// Sanity check against wisp-web's ReleaseManifestV1Schema plain-text guardrail
-const forbidden = /(?:https?:|www\.|r2\.cloudflarestorage\.com|X-Amz-|FJabilee\/wispclip|Wisp-Replay\/wisp-clip|<[^>]+>)/i;
-if (forbidden.test(finalNotes)) {
-  throw new Error("Sanitized release notes still contain forbidden URL/HTML patterns.");
-}
-
-fs.writeFileSync(outPath, `${finalNotes}\n`, "utf8");
-console.log(`Extracted ${finalNotes.length} chars of structured release notes to ${outPath}`);
+module.exports = {
+  buildReleaseNotes,
+  extractSection,
+  sanitizeForManifest,
+};

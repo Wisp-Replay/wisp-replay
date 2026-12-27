@@ -228,7 +228,7 @@ pub fn verify_release_attestation_canonical(
 ) -> Result<Option<VerifiedReleaseAttestation>, InstallError> {
     let fail = |msg: String| InstallError::new(ExitReason::PayloadIntegrity, msg);
 
-    if expected.channel != "stable" && expected.channel != "beta" {
+    if !matches!(expected.channel, "stable" | "beta" | "nightly") {
         return Err(fail(format!(
             "Unsupported release channel '{}'.",
             expected.channel
@@ -245,6 +245,12 @@ pub fn verify_release_attestation_canonical(
         if expected.wave.is_some_and(|w| !w.trim().is_empty()) {
             return Err(fail(
                 "Stable release metadata must not carry a beta wave.".into(),
+            ));
+        }
+    } else if expected.channel == "nightly" {
+        if expected.wave.is_some_and(|w| !w.trim().is_empty()) {
+            return Err(fail(
+                "Nightly release metadata must not carry a beta wave.".into(),
             ));
         }
     } else {
@@ -324,11 +330,11 @@ pub fn verify_release_attestation_canonical(
             // - Beta: `claims.download_url` MUST be empty (R2 URLs are ephemeral presigned links).
             // - `changelog_url`: if non-empty, MUST equal canonical `https://wispreplay.com/changelog`
             //   (or `https://wispreplay.com/changelog#v{version}`), matching `expected.changelog_url` if supplied.
-            if expected.channel == "stable" {
+            if expected.channel == "stable" || expected.channel == "nightly" {
                 let canon_dl = canonical_stable_download_url(expected.version);
                 if !claims.download_url.is_empty() && claims.download_url != canon_dl {
                     return Err(fail(
-                        "Stable release attestation download_url does not match canonical release asset URL."
+                        "Public release attestation download_url does not match canonical release asset URL."
                             .into(),
                     ));
                 }
@@ -337,7 +343,7 @@ pub fn verify_release_attestation_canonical(
                     && claims.download_url != exp_dl
                 {
                     return Err(fail(
-                        "Stable release attestation download_url disagrees with release metadata."
+                        "Public release attestation download_url disagrees with release metadata."
                             .into(),
                     ));
                 }
@@ -548,9 +554,10 @@ pub fn verify_release_attestation_for_update_with_wave(
             ));
         }
     } else if claims.wave.as_deref().is_some_and(|w| !w.is_empty()) {
-        return Err(fail(
-            "Stable release attestation must not carry a beta wave claim.".into(),
-        ));
+        return Err(fail(format!(
+            "{} release attestation must not carry a beta wave claim.",
+            expected_channel
+        )));
     }
     if claims.version != expected_version {
         return Err(fail(format!(

@@ -893,6 +893,29 @@ fn paint_hud(hwnd: HWND) {
                 f_mono_btn,
                 "SETTINGS",
             );
+            let upd_snap = shared.handle.updater();
+            if upd_snap.has_available_update() {
+                let dot_col = if matches!(
+                    upd_snap.phase,
+                    replay_core::UpdaterPhase::ReadyToRestart { .. }
+                ) {
+                    rgb(34, 197, 94)
+                } else {
+                    rgb(112, 116, 255)
+                };
+                let dot_sz = sc(6.0).max(5);
+                let dot_x = st.r_settings.right - dot_sz - sc(4.0);
+                let dot_y = st.r_settings.top + sc(4.0);
+                let dot_br = CreateSolidBrush(dot_col);
+                let dot_pen = CreatePen(PS_SOLID, 1, dot_col);
+                let old_br = SelectObject(mem_dc, dot_br.into());
+                let old_pen = SelectObject(mem_dc, dot_pen.into());
+                let _ = Ellipse(mem_dc, dot_x, dot_y, dot_x + dot_sz, dot_y + dot_sz);
+                SelectObject(mem_dc, old_br);
+                SelectObject(mem_dc, old_pen);
+                let _ = DeleteObject(dot_br.into());
+                let _ = DeleteObject(dot_pen.into());
+            }
             rx = st.r_settings.left - gap;
 
             // CLIPS (opens App Window directly on Clips tab)

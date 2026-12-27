@@ -94,6 +94,11 @@ jobs:
           $env:WISP_SETUP_VERSION = $env:VERSION
           cargo build --release --locked -p replay-app --bin wisp
           cargo build --release --locked -p wisp-maintenance --bin wisp-maintenance
+          $reportedVersion = (& target\release\wisp.exe --version | Out-String).Trim()
+          Write-Host "wisp.exe --version: $reportedVersion"
+          if ($reportedVersion -ne "wisp $($env:VERSION)") {
+            throw "wisp.exe --version mismatch: expected 'wisp $($env:VERSION)', got '$reportedVersion'"
+          }
           $sizeMb = [Math]::Round((Get-Item target\release\wisp.exe).Length / 1MB, 2)
           Write-Host "wisp.exe release size: $sizeMb MB"
           if ($sizeMb -gt 20.0) {

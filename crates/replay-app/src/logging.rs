@@ -413,7 +413,7 @@ pub fn write_sanitized_panic_report(
     let bt_cap = cap_utf8_prefix(backtrace, MAX_PANIC_BACKTRACE_BYTES);
     let raw_report = format!(
         "\n=== WISP PANIC ({role_cap}, v{} · {} · {}) ===\n{env_hdr}\nLocation: {loc_cap}\nMessage:  {pay_cap}\nBacktrace:\n{bt_cap}\n",
-        env!("CARGO_PKG_VERSION"),
+        replay_core::APP_VERSION,
         env!("WISP_GIT_SHA"),
         env!("WISP_BUILD_PROFILE"),
     );

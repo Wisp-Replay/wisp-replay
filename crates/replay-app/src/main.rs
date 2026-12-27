@@ -83,7 +83,7 @@ use crate::tray::{
 #[derive(Debug, Parser)]
 #[command(
     name = "wisp",
-    version,
+    version = replay_core::APP_VERSION,
     about = "Wisp — Zero-bloat Windows 10/11 Instant Replay recorder in Rust"
 )]
 struct Cli {
@@ -907,12 +907,23 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
     let child_window_gate: Arc<Mutex<updater::ChildWindowGate>> =
         Arc::new(Mutex::new(updater::ChildWindowGate::default()));
 
-    // Background-scheduled in-app updater (GitHub Releases: Stable + Nightly).
+    // Background-scheduled in-app updater (GitHub Releases: Stable + Nightly) with atomic
+    // in-place updates via `wisp-maintenance.exe`.
+    let tray_for_upd = Arc::clone(&tray_slot);
     let updater_mgr = updater::UpdateManager::start(
         handle.clone(),
         &config,
         Arc::clone(&child_window_gate),
         Arc::clone(&request_daemon_quit),
+        Arc::new(open_in_windows_shell),
+        Arc::new(move |_snap| {
+            if let Some(ref tray) = *tray_for_upd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                tray.sync_updater_state();
+            }
+        }),
     );
     *updater_slot
         .lock()
@@ -1218,6 +1229,10 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
                 })
             },
             on_open_app_window: open_app_window,
+            on_start_update_download: {
+                let u = Arc::clone(&updater_mgr);
+                Arc::new(move || u.start_download_and_install_async())
+            },
             on_set_capture_excluded: Arc::new(move |excluded| {
                 if let Some(ref hud) = *hud_for_tray_excl
                     .lock()
@@ -2136,7 +2151,7 @@ fn create_synthetic_bgra_texture(
 fn run_encoder_probe() -> Result<(), Box<dyn std::error::Error>> {
     let _winrt = WinRtGuard::init_mta()?;
     println!("=== Wisp Hardware Encoder & Parity Probe ===");
-    println!("Version: v{}", env!("CARGO_PKG_VERSION"));
+    println!("Version: v{}", replay_core::APP_VERSION);
     println!();
 
     println!("[1/5] DXGI GPU Adapters:");

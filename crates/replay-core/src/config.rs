@@ -1215,10 +1215,10 @@ impl UpdateTrack {
     }
 }
 
-/// Default update track derived from the compiled package version (`Nightly` for prereleases, else `Stable`).
+/// Default update track derived from the compiled application version (`Nightly` for prereleases, else `Stable`).
 #[must_use]
 pub fn default_update_track() -> UpdateTrack {
-    UpdateTrack::default_for_version(env!("CARGO_PKG_VERSION"))
+    UpdateTrack::default_for_version(crate::APP_VERSION)
 }
 
 impl Default for UpdateTrack {

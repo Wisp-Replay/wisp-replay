@@ -1435,7 +1435,7 @@ fn http_json_request(
 ) -> Result<(u16, Vec<u8>), String> {
     let parsed = parse_url(url, allow_loopback_http)
         .ok_or_else(|| format!("Invalid or disallowed URL: {url}"))?;
-    let ua_w = to_wide_z(concat!("WispReplay/", env!("CARGO_PKG_VERSION")));
+    let ua_w = to_wide_z(&format!("WispReplay/{}", replay_core::APP_VERSION));
     let host_w = to_wide_z(&parsed.host);
     let method_w = to_wide_z(method);
     let path_w = to_wide_z(&parsed.path_and_query);
@@ -1568,7 +1568,7 @@ fn download_to_file_and_hash(
 ) -> Result<String, String> {
     let parsed = parse_url(url, allow_loopback_http)
         .ok_or_else(|| "Invalid add-on download URL".to_string())?;
-    let ua_w = to_wide_z(concat!("WispReplay/", env!("CARGO_PKG_VERSION")));
+    let ua_w = to_wide_z(&format!("WispReplay/{}", replay_core::APP_VERSION));
     let host_w = to_wide_z(&parsed.host);
     let method_w = to_wide_z("GET");
     let path_w = to_wide_z(&parsed.path_and_query);

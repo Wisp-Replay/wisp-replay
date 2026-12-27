@@ -21,6 +21,12 @@ pub mod trigger;
 pub mod updater;
 pub mod vst3_control;
 
+/// Authoritative application release version compiled into every Wisp binary.
+///
+/// Matches `WISP_SETUP_VERSION` during Nightly/Stable release builds (e.g.
+/// `0.1.0-nightly.20261228.5`) and falls back to `CARGO_PKG_VERSION` for local dev builds.
+pub const APP_VERSION: &str = env!("WISP_APP_VERSION");
+
 pub use adapter::{AdapterCandidate, AdapterSelectionError, select_hardware_adapter};
 pub use audio_routing::{
     AudioSessionRecord, AudioSessionState, AudioTrackCategory, CaptureManifest,

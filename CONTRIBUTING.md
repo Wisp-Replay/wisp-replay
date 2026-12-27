@@ -63,9 +63,9 @@ cargo test --workspace
 
 ### Pull Request Hygiene
 
-- Keep PRs focused and small (`size:XS`–`size:M` review fastest).
-- Unvouched contributors may have up to **3 open PRs** at a time.
-- PRs with merge conflicts labeled `needs-rebase` are auto-closed after 7 days of inactivity.
+- Keep PRs focused and small (`size:XS`–`size:M` review fastest; automated `pr-size` labels exclude test files, inline `#[cfg(test)]` modules, and `Cargo.lock`).
+- Unvouched contributors may have up to **3 open PRs** at a time (trusted contributors are listed in `.github/VOUCHED.td` and labeled `vouch:trusted`).
+- PRs with merge conflicts idle for 7 days are labeled `needs-rebase`, then receive a `triage:closing` 72-hour grace window before auto-closing unless rebased or marked `triage:keep-open`.
 - If you are building an external companion or overlay, integrate through [`crates/wisp-ipc`](crates/wisp-ipc/README.md) (`Apache-2.0`) rather than coupling directly into `replay-app` or `replay-ui`.
 
 ## Licensing

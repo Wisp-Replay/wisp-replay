@@ -882,20 +882,20 @@ impl ControlApp {
                             },
                         );
 
-                        if self.draft.update_track == UpdateTrack::Beta {
+                        if self.draft.update_track == UpdateTrack::Nightly {
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                                 status_pill(
                                     ui,
-                                    "PUBLIC PREVIEW",
+                                    "NIGHTLY",
                                     INDIGO_TINT,
                                     INDIGO_BORDER,
                                     TEXT_WHITE,
                                 );
                                 ui.label(
                                     RichText::new(
-                                        "Receives public GitHub Pre-releases from Wisp-Replay/wisp-replay.",
+                                        "Receives public Nightly builds from Wisp-Replay/wisp-replay.",
                                     )
                                     .font(FontId::proportional(11.0))
                                     .color(TEXT_LABEL),
@@ -1204,12 +1204,12 @@ impl ControlApp {
                                             UpdateTrack::Stable => {
                                                 ("STABLE".to_string(), EMERALD_BG, EMERALD_BORDER, EMERALD)
                                             }
-                                            UpdateTrack::Beta => {
+                                            UpdateTrack::Nightly => {
                                                 let lbl = match entry.wave.as_deref() {
                                                     Some(w) if !w.is_empty() => {
-                                                        format!("BETA · {w}")
+                                                        format!("NIGHTLY · {w}")
                                                     }
-                                                    _ => "BETA".to_string(),
+                                                    _ => "NIGHTLY".to_string(),
                                                 };
                                                 (lbl, INDIGO_TINT, INDIGO_BORDER, TEXT_WHITE)
                                             }

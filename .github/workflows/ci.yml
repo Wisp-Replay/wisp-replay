@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  id-token: none
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -20,16 +21,17 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
+      run_scripts: ${{ steps.filter.outputs.run_scripts }}
       run_rust: ${{ steps.filter.outputs.run_rust }}
       run_portable: ${{ steps.filter.outputs.run_portable }}
       run_windows: ${{ steps.filter.outputs.run_windows }}
       ipc_changed: ${{ steps.filter.outputs.ipc_changed }}
       affected_crates: ${{ steps.filter.outputs.affected_crates }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: Compute affected crates
@@ -39,13 +41,25 @@ jobs:
           CI_HEAD_REF: ${{ github.sha }}
         run: node .github/scripts/ci-changes.cjs
 
+  scripts-test:
+    needs: changes
+    if: needs.changes.outputs.run_scripts == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Test CI & release scripts and workflow SHA pins
+        run: node --test .github/scripts/*.test.cjs
+
   linux-guard:
     needs: changes
     if: needs.changes.outputs.run_rust == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
       - name: Check formatting
@@ -57,7 +71,7 @@ jobs:
             exit 1
           fi
       - name: Supply-chain check (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check advisories bans sources
 
@@ -66,9 +80,9 @@ jobs:
     if: needs.changes.outputs.run_portable == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Test portable crates (wisp-ipc, replay-core, replay-mux)
         run: cargo test -p wisp-ipc -p replay-core -p replay-mux
 
@@ -77,11 +91,11 @@ jobs:
     if: needs.changes.outputs.run_windows == 'true'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Workspace Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run core & desktop tests
@@ -89,7 +103,7 @@ jobs:
 
   # Single required branch-protection rollup job (modeled on pingdotgg/t3code).
   Check:
-    needs: [changes, linux-guard, portable-tests, windows-build-and-test]
+    needs: [changes, scripts-test, linux-guard, portable-tests, windows-build-and-test]
     if: always()
     runs-on: ubuntu-latest
     steps:

@@ -2,7 +2,8 @@
 //!
 //! Supports two public tracks with zero account or login wall:
 //! - **Stable**: Public non-prerelease GitHub Releases (`Wisp-Replay/wisp-replay`).
-//! - **Public Preview**: Public GitHub Releases including pre-releases (`vX.Y.Z-beta.N`).
+//! - **Nightly**: Public GitHub Releases including Nightly pre-releases (`vX.Y.Z-nightly.YYYYMMDD.N`
+//!   and legacy `vX.Y.Z-beta.N`), excluding maintainer-only `-preview.` branch builds.
 //!
 //! # Security Invariants
 //! - Only trusts HTTPS downloads from `github.com/Wisp-Replay/wisp-replay/releases/download/...`
@@ -229,21 +230,64 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
     })
 }
 
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ap), Some(bp)) => {
+                if ap == bp {
+                    continue;
+                }
+                let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => ap.cmp(bp),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn compare_semver(a: &SemVer, b: &SemVer) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let core = (a.major, a.minor, a.patch).cmp(&(b.major, b.minor, b.patch));
+    if core != Ordering::Equal {
+        return core;
+    }
+    match (&a.pre, &b.pre) {
+        (None, None) => Ordering::Equal,
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(ap), Some(bp)) => compare_prerelease(ap, bp),
+    }
+}
+
 fn is_newer_version(current: &str, candidate: &str) -> bool {
     let (Some(cur), Some(cand)) = (parse_semver(current), parse_semver(candidate)) else {
         return false;
     };
-    let cur_core = (cur.major, cur.minor, cur.patch);
-    let cand_core = (cand.major, cand.minor, cand.patch);
-    if cand_core != cur_core {
-        return cand_core > cur_core;
-    }
-    match (&cur.pre, &cand.pre) {
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        (Some(a), Some(b)) => b > a,
-        (None, None) => false,
-    }
+    compare_semver(&cur, &cand) == std::cmp::Ordering::Less
+}
+
+/// Maintainer branch preview builds (`-preview.`) are excluded from in-app updater tracks.
+fn is_preview_tag(tag_name: &str) -> bool {
+    tag_name
+        .trim()
+        .strip_prefix('v')
+        .unwrap_or(tag_name.trim())
+        .split_once('-')
+        .is_some_and(|(_, pre)| pre == "preview" || pre.starts_with("preview."))
 }
 
 #[derive(Deserialize)]
@@ -770,11 +814,23 @@ impl UpdateManager {
                 .map_err(|e| format!("invalid GitHub releases JSON: {e}"))
         }) {
             Ok(releases) => {
-                let allow_prerelease = track == UpdateTrack::Beta;
-                let eligible: Vec<&GhRelease> = releases
+                let allow_prerelease = track == UpdateTrack::Nightly;
+                let mut eligible: Vec<&GhRelease> = releases
                     .iter()
-                    .filter(|r| !r.draft && (allow_prerelease || !r.prerelease))
+                    .filter(|r| {
+                        !r.draft
+                            && !is_preview_tag(&r.tag_name)
+                            && (allow_prerelease || !r.prerelease)
+                    })
                     .collect();
+                eligible.sort_by(|a, b| {
+                    match (parse_semver(&a.tag_name), parse_semver(&b.tag_name)) {
+                        (Some(sa), Some(sb)) => compare_semver(&sb, &sa),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => b.published_at.cmp(&a.published_at),
+                    }
+                });
 
                 snap.release_history = eligible
                     .iter()
@@ -783,7 +839,7 @@ impl UpdateManager {
                         version: r.tag_name.trim_start_matches('v').to_string(),
                         tag_name: r.tag_name.clone(),
                         track: if r.prerelease {
-                            UpdateTrack::Beta
+                            UpdateTrack::Nightly
                         } else {
                             UpdateTrack::Stable
                         },
@@ -948,8 +1004,17 @@ mod tests {
     fn semver_ordering_handles_stable_and_prerelease() {
         assert!(is_newer_version("0.1.0", "0.2.0"));
         assert!(is_newer_version("0.2.0-beta.1", "0.2.0"));
-        assert!(is_newer_version("0.2.0-beta.1", "0.2.0-beta.2"));
-        assert!(!is_newer_version("0.2.0", "0.2.0-beta.1"));
+        assert!(is_newer_version("0.2.0-beta.2", "0.2.0-beta.10"));
+        assert!(is_newer_version(
+            "0.1.0-nightly.20261227.2",
+            "0.1.0-nightly.20261227.10"
+        ));
+        assert!(is_newer_version("0.1.0-beta.2", "0.1.0-nightly.20261227.1"));
+        assert!(is_newer_version("0.1.0-nightly.20261227.10", "0.1.0"));
+        assert!(!is_newer_version("0.2.0", "0.2.0-nightly.20261227.1"));
         assert!(!is_newer_version("0.2.0", "0.2.0"));
+        assert!(is_preview_tag("v0.1.0-preview.20261227.5"));
+        assert!(!is_preview_tag("v0.1.0-nightly.20261227.5"));
+        assert!(!is_preview_tag("v0.1.0-beta.2"));
     }
 }

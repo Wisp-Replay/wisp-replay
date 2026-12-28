@@ -26,6 +26,7 @@ jobs:
       run_rust: ${{ steps.filter.outputs.run_rust }}
       run_portable: ${{ steps.filter.outputs.run_portable }}
       run_windows: ${{ steps.filter.outputs.run_windows }}
+      run_everything: ${{ steps.filter.outputs.run_everything }}
       ipc_changed: ${{ steps.filter.outputs.ipc_changed }}
       affected_crates: ${{ steps.filter.outputs.affected_crates }}
     steps:
@@ -136,27 +137,28 @@ jobs:
           fi
           cargo "${args[@]}"
 
-  windows-build-and-test:
+  clippy:
     needs: changes
     if: needs.changes.outputs.run_windows == 'true'
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - name: Verify preinstalled Rust toolchain (>= 1.92 + clippy)
-        shell: pwsh
+      - name: Verify preinstalled Rust toolchain (>= 1.92 with clippy and Windows target)
         run: |
-          $ErrorActionPreference = "Stop"
-          $ver = (& rustc --version 2>$null)
-          $ok = $false
-          if ($ver -match 'rustc (\d+)\.(\d+)\.') {
-            $maj = [int]$Matches[1]; $min = [int]$Matches[2]
-            if ($maj -gt 1 -or ($maj -eq 1 -and $min -ge 92)) { $ok = $true }
-          }
-          if (-not $ok) {
-            rustup toolchain install stable --profile minimal --component clippy --no-self-update
-          } elseif (-not (& cargo clippy --version 2>$null)) {
+          set -euo pipefail
+          ver="$(rustc --version 2>/dev/null || true)"
+          if [[ "$ver" =~ rustc\ ([0-9]+)\.([0-9]+)\. ]] && (( BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] >= 92) )); then
+            echo "Using preinstalled $ver"
+          else
+            rustup toolchain install stable --profile minimal --no-self-update
+            rustup default stable
+          fi
+          if ! rustup component list --installed | grep -q '^clippy.*installed'; then
             rustup component add clippy
-          }
+          fi
+          if ! rustup target list --installed | grep -q '^x86_64-pc-windows-msvc$'; then
+            rustup target add x86_64-pc-windows-msvc
+          fi
           rustc --version --verbose
       - name: Cache Cargo sparse registry index
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -167,11 +169,73 @@ jobs:
             cargo-sparse-index-${{ runner.os }}-
       - id: rust_cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: clippy-win64
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - name: Workspace Clippy (-D warnings)
+      - name: Workspace Clippy (-D warnings, x86_64-pc-windows-msvc on Linux)
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_GHA_VERSION: "v1"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          args=(clippy --target x86_64-pc-windows-msvc --workspace --all-targets --locked)
+          if [ "$CACHE_HIT" = "true" ] && \
+             cargo metadata --filter-platform x86_64-pc-windows-msvc --locked --offline --format-version 1 >/dev/null 2>&1; then
+            args+=(--offline)
+          fi
+          cargo "${args[@]}" -- -D warnings
+
+  windows-tests:
+    needs: changes
+    if: needs.changes.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Verify preinstalled Rust toolchain (>= 1.92)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (& rustc --version 2>$null)
+          $ok = $false
+          if ($ver -match 'rustc (\d+)\.(\d+)\.') {
+            $maj = [int]$Matches[1]; $min = [int]$Matches[2]
+            if ($maj -gt 1 -or ($maj -eq 1 -and $min -ge 92)) { $ok = $true }
+          }
+          if (-not $ok) {
+            rustup toolchain install stable --profile minimal --no-self-update
+            rustup default stable
+          }
+          rustc --version --verbose
+      - name: Configure bundled rust-lld linker
+        shell: pwsh
+        run: |
+          $sysroot = (& rustc --print sysroot).Trim()
+          $lld = Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
+          if (Test-Path $lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Using bundled rust-lld: $lld"
+          }
+      - name: Cache Cargo sparse registry index
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-sparse-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-sparse-index-${{ runner.os }}-
+      - id: rust_cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows-tests
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Run core & desktop tests (LLD + affected-crate PR scoping)
         shell: pwsh
         env:
-          CARGO_INCREMENTAL: 0
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_EVERYTHING: ${{ needs.changes.outputs.run_everything }}
+          AFFECTED_CRATES: ${{ needs.changes.outputs.affected_crates }}
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
           SCCACHE_GHA_VERSION: "v1"
@@ -179,37 +243,33 @@ jobs:
           CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = "Stop"
-          $cargoArgs = @("clippy", "--workspace", "--all-targets", "--locked")
+          $allTestCrates = @("wisp-ipc", "replay-core", "replay-mux", "replay-triggers", "replay-ui", "replay-app")
+          $selected = $allTestCrates
+          if ($env:EVENT_NAME -eq "pull_request" -and $env:RUN_EVERYTHING -ne "true" -and $env:AFFECTED_CRATES) {
+            $affected = $env:AFFECTED_CRATES.Split(",", [System.StringSplitOptions]::RemoveEmptyEntries)
+            $scoped = @($allTestCrates | Where-Object { $affected -contains $_ })
+            if ($scoped.Count -gt 0) {
+              $selected = $scoped
+            }
+          }
+          Write-Host "Testing crates: $($selected -join ', ')"
+          $args = @("test", "--lib", "--bins", "--tests", "--locked")
           if ($env:CACHE_HIT -eq "true") {
             $PSNativeCommandUseErrorActionPreference = $false
             & cargo metadata --filter-platform x86_64-pc-windows-msvc --locked --offline --format-version 1 *> $null
-            if ($LASTEXITCODE -eq 0) { $cargoArgs += "--offline" }
+            if ($LASTEXITCODE -eq 0) {
+              $args += "--offline"
+            }
           }
-          $cargoArgs += @("--", "-D", "warnings")
-          & cargo @cargoArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Run core & desktop tests
-        env:
-          CARGO_INCREMENTAL: 0
-          RUSTC_WRAPPER: sccache
-          SCCACHE_GHA_ENABLED: "true"
-          SCCACHE_GHA_VERSION: "v1"
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $cargoArgs = @("test", "--lib", "--bins", "--tests", "--locked", "-p", "wisp-ipc", "-p", "replay-core", "-p", "replay-mux", "-p", "replay-triggers", "-p", "replay-ui", "-p", "replay-app")
-          if ($env:CACHE_HIT -eq "true") {
-            $PSNativeCommandUseErrorActionPreference = $false
-            & cargo metadata --filter-platform x86_64-pc-windows-msvc --locked --offline --format-version 1 *> $null
-            if ($LASTEXITCODE -eq 0) { $cargoArgs += "--offline" }
+          foreach ($crate in $selected) {
+            $args += @("-p", $crate)
           }
-          & cargo @cargoArgs
+          & cargo @args
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # Single required branch-protection rollup job (modeled on pingdotgg/t3code).
   Check:
-    needs: [changes, scripts-test, linux-guard, portable-tests, windows-build-and-test]
+    needs: [changes, scripts-test, linux-guard, portable-tests, clippy, windows-tests]
     if: always()
     runs-on: ubuntu-latest
     steps:

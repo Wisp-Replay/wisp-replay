@@ -91,12 +91,7 @@ jobs:
         with:
           tool: cargo-deny@0.22.3
       - name: Supply-chain check (cargo-deny)
-        run: |
-          args=(check advisories bans sources)
-          if [ "${{ steps.deny_cache.outputs.cache-hit }}" = "true" ] && [ -d "$HOME/.cargo/advisory-dbs" ]; then
-            args=(check --disable-fetch advisories bans sources)
-          fi
-          cargo-deny "${args[@]}"
+        run: cargo-deny check advisories bans sources
 
   portable-tests:
     needs: changes

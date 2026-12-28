@@ -210,7 +210,8 @@ jobs:
           }
           $publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $notesPath = Join-Path (Resolve-Path dist).Path "release-notes.md"
-          $extractArgs = @(".github/scripts/extract-release-notes.cjs", $version, $notesPath, "--channel", $relChannel)
+          $highlightsPath = Join-Path (Resolve-Path dist).Path "release-highlights.json"
+          $extractArgs = @(".github/scripts/extract-release-notes.cjs", $version, $notesPath, "--channel", $relChannel, "--highlights-out", $highlightsPath, "--sha", $sourceRev)
           if ($isPre) { $extractArgs += "--prerelease" }
           & node @extractArgs
           $resolvedNotes = ([System.IO.File]::ReadAllText($notesPath, $utf8NoBom)).Trim()
@@ -255,27 +256,50 @@ jobs:
             --asset "dist/SHA256SUMS.txt" \
             --asset "dist/release-manifest.v1.json"
 
+      - name: Post Discord release announcement (Nightly & Stable)
+        if: needs.plan.outputs.release_channel == 'stable' || needs.plan.outputs.release_channel == 'nightly'
+        shell: bash
+        env:
+          DISCORD_RELEASES_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASES_WEBHOOK_URL }}
+          DISCORD_NIGHTLY_WEBHOOK_URL: ${{ secrets.DISCORD_NIGHTLY_WEBHOOK_URL }}
+          DISCORD_STABLE_WEBHOOK_URL: ${{ secrets.DISCORD_STABLE_WEBHOOK_URL }}
+          DISCORD_NIGHTLY_ROLE_ID: ${{ secrets.DISCORD_NIGHTLY_ROLE_ID || vars.DISCORD_NIGHTLY_ROLE_ID }}
+          DISCORD_STABLE_ROLE_ID: ${{ secrets.DISCORD_STABLE_ROLE_ID || vars.DISCORD_STABLE_ROLE_ID }}
+        run: |
+          node .github/scripts/notify-discord-release.cjs --highlights "dist/release-highlights.json"
+
       - name: Notify wisp-web to rebuild /download and /changelog on stable or nightly release
         if: needs.plan.outputs.release_channel == 'stable' || needs.plan.outputs.release_channel == 'nightly'
         shell: bash
         env:
           WISP_WEB_DISPATCH_TOKEN: ${{ secrets.WISP_WEB_DISPATCH_TOKEN }}
+          WISP_WEB_RELEASE_HOOK_URL: ${{ secrets.WISP_WEB_RELEASE_HOOK_URL }}
+          WISP_WEB_RELEASE_HOOK_SECRET: ${{ secrets.WISP_WEB_RELEASE_HOOK_SECRET }}
           RELEASE_CHANNEL: ${{ needs.plan.outputs.release_channel }}
           VERSION: ${{ needs.plan.outputs.version }}
           TAG: ${{ needs.plan.outputs.tag }}
           SOURCE_REV: ${{ needs.plan.outputs.target_sha }}
         run: |
-          if [ -z "${WISP_WEB_DISPATCH_TOKEN}" ]; then
+          if [ -n "${WISP_WEB_DISPATCH_TOKEN}" ]; then
+            EVENT_TYPE="wisp-stable-promoted"
+            if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
+              EVENT_TYPE="wisp-nightly-published"
+            fi
+            curl -fsSL -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${WISP_WEB_DISPATCH_TOKEN}" \
+              "https://api.github.com/repos/Wisp-Replay/wisp-web/dispatches" \
+              -d "{\"event_type\":\"${EVENT_TYPE}\",\"client_payload\":{\"channel\":\"${RELEASE_CHANNEL}\",\"version\":\"${VERSION}\",\"tag\":\"${TAG}\",\"source_revision\":\"${SOURCE_REV}\"}}"
+            echo "Dispatched ${EVENT_TYPE} (${VERSION}) to Wisp-Replay/wisp-web"
+          else
             echo "::notice::WISP_WEB_DISPATCH_TOKEN not configured; trigger Wisp-Replay/wisp-web deploy-marketing workflow manually to refresh /download and /changelog."
-            exit 0
           fi
-          EVENT_TYPE="wisp-stable-promoted"
-          if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
-            EVENT_TYPE="wisp-nightly-published"
+
+          if [ -n "${WISP_WEB_RELEASE_HOOK_URL}" ] && [ -n "${WISP_WEB_RELEASE_HOOK_SECRET}" ]; then
+            curl -fsSL -X POST \
+              -H "Content-Type: application/json" \
+              -H "Authorization: Bearer ${WISP_WEB_RELEASE_HOOK_SECRET}" \
+              "${WISP_WEB_RELEASE_HOOK_URL}" \
+              -d "{\"channel\":\"${RELEASE_CHANNEL}\",\"version\":\"${VERSION}\",\"tag\":\"${TAG}\"}" || \
+              echo "::warning::Wisp App release cache refresh webhook returned non-2xx (non-fatal)."
           fi
-          curl -fsSL -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${WISP_WEB_DISPATCH_TOKEN}" \
-            "https://api.github.com/repos/Wisp-Replay/wisp-web/dispatches" \
-            -d "{\"event_type\":\"${EVENT_TYPE}\",\"client_payload\":{\"channel\":\"${RELEASE_CHANNEL}\",\"version\":\"${VERSION}\",\"tag\":\"${TAG}\",\"source_revision\":\"${SOURCE_REV}\"}}"
-          echo "Dispatched ${EVENT_TYPE} (${VERSION}) to Wisp-Replay/wisp-web"

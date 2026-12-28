@@ -19,10 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Modular `t3code`-inspired GitHub Actions workflows with SHA-pinned actions and native Node unit tests (`.github/scripts/*.test.cjs`): `pr-size.yml` + Rust-aware `test-delta.cjs` (excluding test code and `Cargo.lock` from PR size labels), `pr-vouch.yml`, `issue-vouch.yml`, `pr-limits.yml`, and a 3-channel (`preview` / `nightly` / `stable`) `release.yml` with `PAUSE_NIGHTLY` support and latest-nightly promotion to `stable`.
 - GitHub Releases auto-updater supporting `Stable` and `Nightly` tracks (with true SemVer 2.0.0 numeric prerelease ordering and `-preview.` test build exclusion).
 - In-app update indicators across the App Window sidebar, Minimal Overlay HUD, and Windows system tray (menu action + live tooltip) for both `Stable` and `Nightly` releases.
+- Discord release announcements (`.github/scripts/notify-discord-release.cjs`) and per-nightly git commit highlight extraction (`.github/scripts/extract-release-notes.cjs`) posting formatted Nightly summaries and Stable release embeds directly from `.github/workflows/release.yml`.
 - Windows 10/11 hardware-accelerated Instant Replay (WGC/DXGI + NVENC/AMF/QSV + HDR-to-SDR), 7-track per-app WASAPI audio mixer with sandboxed VST3 effects, native DXVA clip player, lossless MP4 trimmer, and 1-click Discord `<10 MB` export.
 
 ### Changed
 
+- Aligned *Library → Cloud*, *Clip Editor*, *Montages*, *Settings → Games*, and *Settings → Auto-Clips* copy and badges (`NOT INTEGRATED` / `PLANNED` / `BETA`) with currently shipped features — clarifying that Wisp Cloud is not integrated yet while 1-click Copy for Discord (`< 10 / 25 / 50 / 100 MB`), lossless trimming, and 7-track audio remixing are live today in *Library → Clips* with direct jump buttons.
 - Renamed the prerelease updater track from `Beta` / `Public Preview` to `Nightly` (`UpdateTrack::Nightly`, keeping backwards-compatible serde aliases for `beta` and `preview` in existing `config.toml` files).
 - Standardized Windows PE `ProductName` (`Wisp Replay`) and `WISP_SETUP_VERSION`-aware `ProductVersion` across `wisp.exe`, `wisp-maintenance.exe`, and `wisp-setup.exe`.
 - Documented planned future Linux support for the open-source core clipper and recorder in `README.md` and `CONTRIBUTING.md`.

@@ -1243,19 +1243,22 @@ impl ControlApp {
         });
     }
 
-    pub(crate) fn render_tbd_games_tab(&self, ui: &mut egui::Ui) {
-        render_roadmap_card(
+    pub(crate) fn render_tbd_games_tab(&mut self, ui: &mut egui::Ui) {
+        if render_roadmap_card(
             ui,
             "GAMES & PER-TITLE PROFILES",
-            "INCOMPLETE · PLANNED",
-            "Works today: Instant Replay works on any game window or monitor, plus Valorant & CS2 (Beta) in Auto-Clips. Still planned: per-game recording presets & automatic profile switching.",
+            "PLANNED",
+            "Available today: Instant Replay captures any game window or monitor, and Valorant & CS2 (Beta) auto-clipping are ready under Settings → Auto-Clips. Per-game presets are planned.",
             &[
                 "Automatic game detection with zero game injection",
-                "Per-game quality, FPS, resolution, and replay buffer presets (e.g. Valorant 160 FPS vs casual 60 FPS)",
+                "Per-game quality, FPS, resolution, and replay buffer presets",
                 "Auto-organize saved clips and screenshots into per-game folders",
-                "Apex Legends auto-clipping support (INCOMPLETE · PLANNED)",
+                "Apex Legends passive auto-clipping adapter",
             ],
-        );
+            Some("OPEN AUTO-CLIPS"),
+        ) {
+            self.settings_tab = SettingsTab::AutoClips;
+        }
     }
 
     pub(crate) fn render_autoclips_tab(&mut self, ui: &mut egui::Ui, status: &EngineStatus) {
@@ -1578,7 +1581,7 @@ impl ControlApp {
                             .inner_margin(Margin::symmetric(6, 1))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new("BETA · INCOMPLETE")
+                                    RichText::new("BETA")
                                         .font(FontId::monospace(9.0))
                                         .strong()
                                         .color(AMBER),
@@ -1995,12 +1998,13 @@ impl ControlApp {
         ui.add_space(12.0);
         render_roadmap_card(
             ui,
-            "UPCOMING GAMES (APEX LEGENDS & MORE)",
-            "INCOMPLETE · PLANNED",
-            "Next zero-injection game auto-clipping adapters tracked for upcoming Phase 2 milestones.",
+            "UPCOMING GAMES",
+            "PLANNED",
+            "Additional zero-injection game auto-clipping adapters currently planned.",
             &[
-                "Apex Legends (INCOMPLETE · PLANNED): Passive killfeed, knockdown & squad-wipe auto-clipping (zero game injection, EAC-safe)",
+                "Apex Legends: Passive killfeed, knockdown & squad-wipe auto-clipping (zero game injection, EAC-safe)",
             ],
+            None,
         );
     }
 }

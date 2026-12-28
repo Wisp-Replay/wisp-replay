@@ -2492,15 +2492,33 @@ enum AnalyticsRowAction {
 }
 
 fn normalize_extension_version(raw: &str) -> &str {
-    raw.trim().trim_start_matches(['v', 'V'])
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ExtensionSemVer<'a> {
-    major: u32,
-    minor: u32,
-    patch: u32,
+    major: &'a str,
+    minor: &'a str,
+    patch: &'a str,
     pre: Option<&'a str>,
+}
+
+fn is_valid_semver_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
+}
+
+fn is_valid_semver_numeric_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && !(s.len() > 1 && s.starts_with('0'))
+}
+
+fn compare_numeric_idents(a: &str, b: &str) -> std::cmp::Ordering {
+    // Valid SemVer numeric identifiers have no leading zeros, so length then ASCII byte order
+    // is exact arbitrary-precision integer comparison without u64/u128 overflow.
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
 fn parse_extension_semver(raw: &str) -> Option<ExtensionSemVer<'_>> {
@@ -2508,22 +2526,49 @@ fn parse_extension_semver(raw: &str) -> Option<ExtensionSemVer<'_>> {
     if normalized.is_empty() {
         return None;
     }
-    // SemVer 2.0.0 §10: build metadata (`+...`) is ignored when determining precedence.
+    // SemVer 2.0.0 §10: build metadata (`+...`) must contain non-empty `[0-9A-Za-z-]+`
+    // dot-separated identifiers and is ignored when determining precedence.
     let without_build = match normalized.split_once('+') {
-        Some((before, build)) if !build.is_empty() => before,
-        Some(_) => return None,
+        Some((before, build)) => {
+            if build.is_empty()
+                || build
+                    .split('.')
+                    .any(|id| id.is_empty() || !id.bytes().all(is_valid_semver_ident_char))
+            {
+                return None;
+            }
+            before
+        }
         None => normalized,
     };
+    // SemVer 2.0.0 §9: pre-release identifiers must be non-empty `[0-9A-Za-z-]+`, and
+    // numeric identifiers must not include leading zeros.
     let (core, pre) = match without_build.split_once('-') {
-        Some((c, p)) if !p.is_empty() && !p.split('.').any(str::is_empty) => (c, Some(p)),
-        Some(_) => return None,
+        Some((c, p)) => {
+            if p.is_empty() {
+                return None;
+            }
+            for id in p.split('.') {
+                if id.is_empty() || !id.bytes().all(is_valid_semver_ident_char) {
+                    return None;
+                }
+                if id.bytes().all(|b| b.is_ascii_digit()) && id.len() > 1 && id.starts_with('0') {
+                    return None;
+                }
+            }
+            (c, Some(p))
+        }
         None => (without_build, None),
     };
     let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.parse::<u32>().ok()?;
-    let patch = parts.next()?.parse::<u32>().ok()?;
-    if parts.next().is_some() {
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next()?;
+    if parts.next().is_some()
+        || !is_valid_semver_numeric_ident(major)
+        || !is_valid_semver_numeric_ident(minor)
+        || !is_valid_semver_numeric_ident(patch)
+    {
         return None;
     }
     Some(ExtensionSemVer {
@@ -2548,11 +2593,13 @@ fn compare_extension_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
                 if ap == bp {
                     continue;
                 }
-                let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
-                    (Ok(an), Ok(bn)) => an.cmp(&bn),
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    (Err(_), Err(_)) => ap.cmp(bp),
+                let a_num = ap.bytes().all(|b| b.is_ascii_digit());
+                let b_num = bp.bytes().all(|b| b.is_ascii_digit());
+                let ord = match (a_num, b_num) {
+                    (true, true) => compare_numeric_idents(ap, bp),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => ap.cmp(bp),
                 };
                 if ord != Ordering::Equal {
                     return ord;
@@ -2574,7 +2621,9 @@ fn is_newer_extension_version(installed: &str, remote: &str) -> bool {
     ) else {
         return false;
     };
-    let core = (cur.major, cur.minor, cur.patch).cmp(&(cand.major, cand.minor, cand.patch));
+    let core = compare_numeric_idents(cur.major, cand.major)
+        .then_with(|| compare_numeric_idents(cur.minor, cand.minor))
+        .then_with(|| compare_numeric_idents(cur.patch, cand.patch));
     if core != Ordering::Equal {
         return core == Ordering::Less;
     }
@@ -2901,6 +2950,70 @@ mod extensions_tab_tests {
             classify_analytics_row_action(Some(&ext), &remote_invalid),
             AnalyticsRowAction::Open {
                 can_reinstall: true
+            }
+        );
+    }
+
+    #[test]
+    fn strict_semver_rejects_malformed_versions_and_handles_huge_numeric_prereleases() {
+        let base_ext = fake_analytics_ext("1.0.0", true);
+        let mk_account = |ver: &str| AccountAddonSnapshot {
+            signed_in: true,
+            access_checked: true,
+            beta_approved: true,
+            addon_available: true,
+            addon_version: Some(ver.to_string()),
+            ..AccountAddonSnapshot::default()
+        };
+
+        // Malformed SemVer 2.0.0 strings must fail closed (never offer Update).
+        for bad in [
+            "1.0.01",
+            "01.0.0",
+            "1.0.1-01",
+            "1.0.1-rc_1",
+            "1.0.1+build..1",
+            "1.0.1+",
+            "1.0.1+bad_meta",
+            "+1.0.1",
+            "vv1.0.1",
+        ] {
+            assert_eq!(
+                classify_analytics_row_action(Some(&base_ext), &mk_account(bad)),
+                AnalyticsRowAction::Open {
+                    can_reinstall: true
+                },
+                "malformed remote version {bad:?} must fail closed"
+            );
+        }
+
+        // Valid build metadata is accepted and ignored in precedence.
+        assert!(!is_newer_extension_version(
+            "1.0.0+build.1",
+            "1.0.0+build.2"
+        ));
+        assert!(is_newer_extension_version("1.0.0+build.1", "1.0.1+build.2"));
+
+        // Numeric prerelease identifiers exceeding u64 must compare numerically without overflow.
+        let huge_installed = fake_analytics_ext("1.0.0-100000000000000000000", true);
+        assert_eq!(
+            classify_analytics_row_action(
+                Some(&huge_installed),
+                &mk_account("1.0.0-99999999999999999999")
+            ),
+            AnalyticsRowAction::Open {
+                can_reinstall: true
+            }
+        );
+        let smaller_huge_installed = fake_analytics_ext("1.0.0-99999999999999999999", true);
+        assert_eq!(
+            classify_analytics_row_action(
+                Some(&smaller_huge_installed),
+                &mk_account("1.0.0-100000000000000000000")
+            ),
+            AnalyticsRowAction::Update {
+                target_version: "1.0.0-100000000000000000000".to_string(),
+                can_open: true,
             }
         );
     }

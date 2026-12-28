@@ -59,21 +59,44 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: rustfmt
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Anti-cheat & zero-injection static guard
+      - name: Ensure rustfmt (use runner-preinstalled stable toolchain)
         run: |
+          if ! command -v rustfmt >/dev/null 2>&1 || ! rustfmt --version >/dev/null 2>&1; then
+            rustup component add rustfmt
+          fi
+          rustc --version
+      - name: Check formatting & anti-cheat static guard
+        run: |
+          cargo fmt --all -- --check
           if grep -rnE '\b(CreateRemoteThread|ReadProcessMemory|WriteProcessMemory|SetWindowsHookEx[AW]?|PROCESS_VM_READ|PROCESS_VM_WRITE|SendInput)\b' crates/*/src/ | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' ; then
             echo "::error::Forbidden Win32 injection/memory/hook API detected!"
             exit 1
           fi
-      - name: Supply-chain check (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+      - name: Compute daily advisory-db cache key
+        id: day
+        run: echo "ymd=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      - name: Restore cargo-deny binary & RustSec advisory-db cache
+        id: deny_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          command: check advisories bans sources
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/advisory-dbs
+          key: cargo-deny-0.22.3-${{ runner.os }}-${{ steps.day.outputs.ymd }}
+          restore-keys: |
+            cargo-deny-0.22.3-${{ runner.os }}-
+      - name: Install prebuilt cargo-deny (if not cached)
+        if: steps.deny_cache.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Supply-chain check (cargo-deny)
+        run: |
+          args=(check advisories bans sources)
+          if [ "${{ steps.deny_cache.outputs.cache-hit }}" = "true" ] && [ -d "$HOME/.cargo/advisory-dbs" ]; then
+            args=(check --disable-fetch advisories bans sources)
+          fi
+          cargo-deny "${args[@]}"
 
   portable-tests:
     needs: changes

@@ -1617,67 +1617,491 @@ impl ControlApp {
         let just_installed = matches!(account.state, AccountAddonState::Installed { .. });
         self.refresh_extensions_if_stale(just_installed);
         let discovered = self.cached_extensions.clone();
+        if self.logo_texture.is_none() {
+            self.logo_texture = load_wisp_logo_texture(ui.ctx());
+        }
+        let logo_tex = self.logo_texture.clone();
 
+        let installed_analytics = discovered
+            .iter()
+            .find(|e| e.manifest.id == "wisp-analytics")
+            .cloned();
+        let other_extensions: Vec<&wisp_ipc::DiscoveredExtension> = discovered
+            .iter()
+            .filter(|e| e.manifest.id != "wisp-analytics")
+            .collect();
+        let analytics_action =
+            classify_analytics_row_action(installed_analytics.as_ref(), &account);
+        let analytics_has_primary = matches!(
+            analytics_action,
+            AnalyticsRowAction::Open { .. }
+                | AnalyticsRowAction::Update { .. }
+                | AnalyticsRowAction::Install { .. }
+                | AnalyticsRowAction::ApplyForBeta
+                | AnalyticsRowAction::SignInToInstall
+                | AnalyticsRowAction::SignInToUpdate
+        );
+        let busy_installing = matches!(
+            account.state,
+            AccountAddonState::Downloading { .. }
+                | AccountAddonState::Verifying
+                | AccountAddonState::Installing
+        );
+        let checking_account = account.signed_in
+            && (!account.access_checked || matches!(account.state, AccountAddonState::Checking));
+
+        // ── Unified Extensions Panel (Dominant Surface) ─────────────────────────────
         grid_panel(ui, |ui| {
             split_setting_row(
                 ui,
-                190.0,
+                132.0,
                 |ui| {
-                    mono_label(ui, "COMPANION EXTENSIONS (wisp-ipc v1)");
                     ui.label(
-                        RichText::new(
-                            "Optional out-of-process companions register JSON manifests in %LOCALAPPDATA%\\Wisp\\extensions and talk to Wisp over loopback JSON IPC.",
-                        )
-                        .font(FontId::monospace(10.0))
-                        .color(TEXT_LABEL),
+                        RichText::new("Extensions")
+                            .font(FontId::proportional(14.0))
+                            .strong()
+                            .color(TEXT_WHITE),
                     );
                 },
                 |ui| {
+                    let theme = active_theme(ui.ctx());
                     ui.horizontal(|ui| {
-                        if sharp_button(ui, "REFRESH", false, vec2(74.0, 26.0)).clicked() {
-                            self.refresh_extensions_if_stale(true);
-                        }
-                        if sharp_button(ui, "OPEN FOLDER", false, vec2(104.0, 26.0)).clicked() {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add_enabled_ui(!account.is_busy(), |ui| {
+                            let refresh_tip = if account.signed_in {
+                                "Refresh installed extensions and check for updates"
+                            } else {
+                                "Rescan installed extensions"
+                            };
+                            if ext_secondary_button(ui, "Refresh", 76.0)
+                                .on_hover_text(refresh_tip)
+                                .clicked()
+                            {
+                                self.refresh_extensions_if_stale(true);
+                                if account.signed_in {
+                                    (self.callbacks.on_account_refresh)();
+                                }
+                            }
+                        });
+
+                        let folder_tip = format!("Open extensions folder ({})", ext_dir.display());
+                        if icon_only_button(
+                            ui,
+                            WispIcon::FolderOpen,
+                            14.0,
+                            theme.icon_muted,
+                            false,
+                            vec2(28.0, 28.0),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(folder_tip)
+                        .clicked()
+                        {
                             let _ = fs::create_dir_all(&ext_dir);
                             (self.callbacks.on_shell_open)(&ext_dir);
                         }
                     });
                 },
             );
+
             obs_divider(ui);
-            if discovered.is_empty() {
-                ui.label(
-                    RichText::new(
-                        "No companion extensions installed. Wisp Replay runs standalone with no account or external services required.",
-                    )
-                    .font(FontId::proportional(12.0))
-                    .color(TEXT_SECONDARY),
-                );
-            } else {
-                for ext in &discovered {
+
+            // ── Wisp Analytics (Single Unified Row) ─────────────────────────────────
+            let action_col_w = match &analytics_action {
+                AnalyticsRowAction::Open {
+                    can_reinstall: true,
+                } => 176.0,
+                AnalyticsRowAction::Update { can_open: true, .. } => 176.0,
+                AnalyticsRowAction::SignInToInstall => 218.0,
+                AnalyticsRowAction::ApplyForBeta => 192.0,
+                AnalyticsRowAction::SigningIn => 210.0,
+                AnalyticsRowAction::Checking => 152.0,
+                _ => 148.0,
+            };
+
+            split_setting_row(
+                ui,
+                action_col_w,
+                |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        paint_extension_app_icon(ui, logo_tex.as_ref(), None);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    RichText::new("Wisp Analytics")
+                                        .font(FontId::proportional(13.5))
+                                        .strong()
+                                        .color(TEXT_WHITE),
+                                );
+                                if let Some(ref ext) = installed_analytics {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "v{}",
+                                            normalize_extension_version(&ext.manifest.version)
+                                        ))
+                                        .font(FontId::monospace(10.5))
+                                        .color(TEXT_LABEL),
+                                    );
+                                } else if account.beta_approved
+                                    && account.addon_available
+                                    && let Some(ver) = account.addon_version.as_deref()
+                                {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "v{}",
+                                            normalize_extension_version(ver)
+                                        ))
+                                        .font(FontId::monospace(10.5))
+                                        .color(TEXT_LABEL),
+                                    );
+                                }
+
+                                // Exception / noteworthy badges only (never noisy default pills).
+                                if installed_analytics
+                                    .as_ref()
+                                    .is_some_and(|e| !e.protocol_compatible)
+                                {
+                                    ext_badge(ui, "Update required", AMBER_BG, AMBER_BORDER, AMBER);
+                                } else if let AnalyticsRowAction::Update {
+                                    target_version, ..
+                                } = &analytics_action
+                                {
+                                    ext_badge(
+                                        ui,
+                                        &format!("v{target_version} available"),
+                                        EMERALD_BG,
+                                        EMERALD_BORDER,
+                                        EMERALD,
+                                    );
+                                } else if installed_analytics.is_none()
+                                    && account.signed_in
+                                    && !checking_account
+                                    && !account.beta_approved
+                                    && account.application_status.as_deref() == Some("pending")
+                                {
+                                    ext_badge(
+                                        ui,
+                                        "Pending approval",
+                                        AMBER_BG,
+                                        AMBER_BORDER,
+                                        AMBER,
+                                    );
+                                } else if installed_analytics.is_none() && !account.signed_in {
+                                    ext_badge(
+                                        ui,
+                                        "Closed Beta",
+                                        BG_CELL,
+                                        BORDER_GRID,
+                                        TEXT_SECONDARY,
+                                    );
+                                }
+                            });
+                            ui.label(
+                                RichText::new("VALORANT match review, aim trace, and live overlay")
+                                    .font(FontId::proportional(11.5))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                    });
+                },
+                |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&ext.manifest.display_name)
-                                .font(FontId::proportional(12.5))
-                                .strong()
-                                .color(TEXT_WHITE),
-                        );
-                        status_pill(
-                            ui,
-                            &format!("v{}", ext.manifest.version),
-                            BG_CELL,
-                            BORDER_GRID,
-                            TEXT_SECONDARY,
-                        );
-                        if ext.protocol_compatible {
-                            status_pill(ui, "COMPATIBLE", EMERALD_BG, EMERALD_BORDER, EMERALD);
-                        } else {
-                            status_pill(ui, "UPDATE REQUIRED", AMBER_BG, AMBER_BORDER, AMBER);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        match &analytics_action {
+                            AnalyticsRowAction::Open { can_reinstall } => {
+                                if *can_reinstall {
+                                    let ver_tip = account
+                                        .addon_version
+                                        .as_deref()
+                                        .map(|v| {
+                                            format!(
+                                                "Reinstall Wisp Analytics v{}",
+                                                normalize_extension_version(v)
+                                            )
+                                        })
+                                        .unwrap_or_else(|| "Reinstall Wisp Analytics".to_string());
+                                    ui.add_enabled_ui(!account.is_busy(), |ui| {
+                                        if ext_secondary_button(ui, "Reinstall", 76.0)
+                                            .on_hover_text(ver_tip)
+                                            .clicked()
+                                            && let Err(err) =
+                                                (self.callbacks.on_install_beta_addon)()
+                                        {
+                                            self.show_error_toast("Reinstall Failed", &err);
+                                        }
+                                    });
+                                }
+                                ui.add_enabled_ui(!busy_installing, |ui| {
+                                    if ext_primary_button(ui, "Open", 76.0).clicked() {
+                                        (self.callbacks.on_launch_companion)(
+                                            "wisp-analytics".to_string(),
+                                            wisp_ipc::CompanionAction::OpenReview,
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                });
+                            }
+                            AnalyticsRowAction::Update {
+                                target_version,
+                                can_open,
+                            } => {
+                                if *can_open {
+                                    ui.add_enabled_ui(!busy_installing, |ui| {
+                                        if ext_secondary_button(ui, "Open", 68.0).clicked() {
+                                            (self.callbacks.on_launch_companion)(
+                                                "wisp-analytics".to_string(),
+                                                wisp_ipc::CompanionAction::OpenReview,
+                                                None,
+                                                None,
+                                            );
+                                        }
+                                    });
+                                }
+                                ui.add_enabled_ui(!account.is_busy(), |ui| {
+                                    if ext_primary_button(ui, "Update", 84.0)
+                                        .on_hover_text(format!(
+                                            "Update Wisp Analytics to v{target_version}"
+                                        ))
+                                        .clicked()
+                                        && let Err(err) = (self.callbacks.on_install_beta_addon)()
+                                    {
+                                        self.show_error_toast("Update Failed", &err);
+                                    }
+                                });
+                            }
+                            AnalyticsRowAction::Install { target_version } => {
+                                ui.add_enabled_ui(!account.is_busy(), |ui| {
+                                    if ext_primary_button(ui, "Install", 86.0)
+                                        .on_hover_text(format!(
+                                            "Download and install Wisp Analytics v{target_version}"
+                                        ))
+                                        .clicked()
+                                        && let Err(err) = (self.callbacks.on_install_beta_addon)()
+                                    {
+                                        self.show_error_toast("Install Failed", &err);
+                                    }
+                                });
+                            }
+                            AnalyticsRowAction::ApplyForBeta => {
+                                if ext_primary_button(ui, "Apply or redeem code ↗", 174.0)
+                                    .clicked()
+                                {
+                                    (self.callbacks.on_open_url)(&account.beta_portal_url);
+                                }
+                            }
+                            AnalyticsRowAction::SignInToInstall => {
+                                if ext_secondary_button(ui, "Apply ↗", 72.0)
+                                    .on_hover_text("Apply for Closed Beta on wispreplay.com")
+                                    .clicked()
+                                {
+                                    (self.callbacks.on_open_url)(&account.beta_portal_url);
+                                }
+                                if ext_primary_button(ui, "Sign in to install", 132.0)
+                                    .on_hover_text(
+                                        "Wisp makes zero network requests until you sign in.",
+                                    )
+                                    .clicked()
+                                {
+                                    (self.callbacks.on_account_sign_in)();
+                                }
+                            }
+                            AnalyticsRowAction::SignInToUpdate => {
+                                if ext_primary_button(ui, "Sign in to update", 132.0)
+                                    .on_hover_text(
+                                        "Sign in with your Wisp account to download a compatible update.",
+                                    )
+                                    .clicked()
+                                {
+                                    (self.callbacks.on_account_sign_in)();
+                                }
+                            }
+                            AnalyticsRowAction::SigningIn => {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Waiting for browser...")
+                                        .font(FontId::proportional(11.5))
+                                        .color(TEXT_SECONDARY),
+                                );
+                                if ext_secondary_button(ui, "Cancel", 70.0).clicked() {
+                                    (self.callbacks.on_account_cancel_sign_in)();
+                                }
+                            }
+                            AnalyticsRowAction::Checking => {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Checking access...")
+                                        .font(FontId::proportional(11.5))
+                                        .color(TEXT_SECONDARY),
+                                );
+                            }
+                            AnalyticsRowAction::RetryCheck => {
+                                if ext_secondary_button(ui, "Retry", 76.0).clicked() {
+                                    self.refresh_extensions_if_stale(true);
+                                    (self.callbacks.on_account_refresh)();
+                                }
+                            }
+                            AnalyticsRowAction::Unavailable => {
+                                ui.label(
+                                    RichText::new("No build available")
+                                        .font(FontId::proportional(11.5))
+                                        .color(TEXT_LABEL),
+                                );
+                            }
+                            AnalyticsRowAction::IncompatibleUnavailable => {
+                                ui.label(
+                                    RichText::new("Update unavailable")
+                                        .font(FontId::proportional(11.5))
+                                        .color(AMBER),
+                                );
+                            }
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ext.protocol_compatible
-                                && sharp_button(ui, "OPEN", true, vec2(68.0, 24.0)).clicked()
-                            {
+                    });
+                },
+            );
+
+            // Inline progress, confirmation, or error directly inside the Wisp Analytics row.
+            match &account.state {
+                AccountAddonState::Downloading {
+                    bytes_downloaded,
+                    total_bytes,
+                } => {
+                    ui.add_space(10.0);
+                    let frac = total_bytes
+                        .filter(|&t| t > 0)
+                        .map(|t| (*bytes_downloaded as f32 / t as f32).clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
+                    paint_update_progress_bar(ui, frac);
+                    ui.add_space(4.0);
+                    let lbl = match (account.download_progress_pct(), total_bytes) {
+                        (Some(pct), Some(total)) => format!(
+                            "Downloading — {pct}% ({} / {})",
+                            format_update_bytes(*bytes_downloaded),
+                            format_update_bytes(*total),
+                        ),
+                        _ => format!(
+                            "Downloading ({})...",
+                            format_update_bytes(*bytes_downloaded)
+                        ),
+                    };
+                    ui.label(
+                        RichText::new(lbl)
+                            .font(FontId::monospace(10.5))
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+                AccountAddonState::Verifying | AccountAddonState::Installing => {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(
+                                account
+                                    .status_message
+                                    .as_deref()
+                                    .unwrap_or("Verifying and installing Wisp Analytics..."),
+                            )
+                            .font(FontId::proportional(11.5))
+                            .color(EMERALD),
+                        );
+                    });
+                }
+                AccountAddonState::Installed { version } => {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Installed v{}.",
+                            normalize_extension_version(version)
+                        ))
+                        .font(FontId::proportional(11.5))
+                        .color(EMERALD),
+                    );
+                }
+                AccountAddonState::Error { message } => {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(message)
+                            .font(FontId::proportional(11.5))
+                            .color(AMBER),
+                    );
+                }
+                _ => {
+                    if let Some(ref msg) = account.status_message
+                        && !checking_account
+                        && !matches!(account.state, AccountAddonState::SigningIn)
+                    {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(msg)
+                                .font(FontId::proportional(11.5))
+                                .color(TEXT_SECONDARY),
+                        );
+                    }
+                }
+            }
+
+            // ── Any Additional Local Extensions ─────────────────────────────────────
+            for (idx, ext) in other_extensions.iter().enumerate() {
+                obs_divider(ui);
+                let use_primary = !analytics_has_primary && idx == 0;
+                split_setting_row(
+                    ui,
+                    96.0,
+                    |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            paint_extension_app_icon(ui, None, Some(WispIcon::Activity));
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(
+                                        RichText::new(&ext.manifest.display_name)
+                                            .font(FontId::proportional(13.5))
+                                            .strong()
+                                            .color(TEXT_WHITE),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "v{}",
+                                            normalize_extension_version(&ext.manifest.version)
+                                        ))
+                                        .font(FontId::monospace(10.5))
+                                        .color(TEXT_LABEL),
+                                    );
+                                    if !ext.protocol_compatible {
+                                        ext_badge(
+                                            ui,
+                                            "Update required",
+                                            AMBER_BG,
+                                            AMBER_BORDER,
+                                            AMBER,
+                                        );
+                                    }
+                                });
+                                let cap_summary =
+                                    format_extension_capabilities(&ext.manifest.capabilities);
+                                if !cap_summary.is_empty() {
+                                    ui.label(
+                                        RichText::new(cap_summary)
+                                            .font(FontId::proportional(11.5))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                }
+                            });
+                        });
+                    },
+                    |ui| {
+                        if ext.protocol_compatible {
+                            let btn = if use_primary {
+                                ext_primary_button(ui, "Open", 76.0)
+                            } else {
+                                ext_secondary_button(ui, "Open", 76.0)
+                            };
+                            if btn.clicked() {
                                 (self.callbacks.on_launch_companion)(
                                     ext.manifest.id.clone(),
                                     wisp_ipc::CompanionAction::OpenReview,
@@ -1685,286 +2109,137 @@ impl ControlApp {
                                     None,
                                 );
                             }
-                        });
-                    });
-                    if !ext.manifest.capabilities.is_empty() {
-                        ui.label(
-                            RichText::new(format!(
-                                "Capabilities: {}",
-                                ext.manifest.capabilities.join(", ")
-                            ))
-                            .font(FontId::monospace(9.5))
-                            .color(TEXT_LABEL),
-                        );
-                    }
-                    ui.add_space(6.0);
-                }
+                        }
+                    },
+                );
             }
         });
 
-        ui.add_space(12.0);
-
-        // ── Opt-In Wisp Account & Closed Beta Companion Add-On Installer ────────────
-        let installed_analytics_ver = discovered
-            .iter()
-            .find(|e| e.manifest.id == "wisp-analytics")
-            .map(|e| e.manifest.version.clone());
-
-        grid_panel(ui, |ui| {
-            split_setting_row(
-                ui,
-                210.0,
-                |ui| {
-                    mono_label(ui, "WISP ACCOUNT & CLOSED BETA ADD-ONS (OPTIONAL)");
-                    ui.label(
-                        RichText::new(
-                            "Zero network traffic while signed out. Sign in with your Wisp account to install optional closed-beta companions if your account is approved.",
-                        )
-                        .font(FontId::proportional(11.5))
-                        .color(TEXT_LABEL),
-                    );
-                },
-                |ui| {
-                    ui.horizontal(|ui| match &account.state {
-                        AccountAddonState::SigningIn => {
-                            if sharp_button(ui, "CANCEL", false, vec2(78.0, 26.0)).clicked() {
-                                (self.callbacks.on_account_cancel_sign_in)();
-                            }
-                        }
-                        _ if account.signed_in => {
-                            ui.add_enabled_ui(!account.is_busy(), |ui| {
-                                if sharp_button(ui, "REFRESH", false, vec2(84.0, 26.0)).clicked() {
-                                    (self.callbacks.on_account_refresh)();
-                                }
-                                if sharp_button(ui, "SIGN OUT", false, vec2(82.0, 26.0)).clicked() {
-                                    (self.callbacks.on_account_sign_out)();
-                                }
-                            });
-                        }
-                        _ => {
-                            if primary_mini_button(ui, "SIGN IN WITH WISP", vec2(150.0, 28.0))
-                                .clicked()
-                            {
-                                (self.callbacks.on_account_sign_in)();
-                            }
-                        }
-                    });
-                },
-            );
-
-            obs_divider(ui);
-
-            if !account.signed_in {
-                match &account.state {
-                    AccountAddonState::SigningIn => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new("Waiting for sign-in in your default browser...")
-                                    .font(FontId::proportional(12.0))
-                                    .color(TEXT_WHITE),
-                            );
-                        });
-                    }
-                    AccountAddonState::Error { message } => {
-                        ui.label(
-                            RichText::new(message)
-                                .font(FontId::proportional(11.5))
-                                .color(AMBER),
-                        );
-                    }
-                    _ => {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    "Need Closed Beta access for Wisp Analytics (VALORANT MALD, Aim Trace & Replay Overlay)?",
-                                )
-                                .font(FontId::proportional(11.5))
-                                .color(TEXT_SECONDARY),
-                            );
-                            if sharp_button(ui, "APPLY ON WISPREPLAY.COM ↗", false, vec2(190.0, 24.0))
-                                .clicked()
-                            {
-                                (self.callbacks.on_open_url)(&account.beta_portal_url);
-                            }
-                        });
-                    }
-                }
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    let ident = account
-                        .email
-                        .as_deref()
-                        .or(account.display_name.as_deref())
-                        .unwrap_or("Signed-in Wisp account");
-                    ui.label(
-                        RichText::new(ident)
-                            .font(FontId::proportional(12.5))
-                            .strong()
-                            .color(TEXT_WHITE),
-                    );
-                    let checking_initial = !account.access_checked
-                        || matches!(account.state, AccountAddonState::Checking);
-                    if checking_initial {
-                        status_pill(ui, "CHECKING ACCESS", BG_CELL, BORDER_GRID, TEXT_SECONDARY);
-                    } else if account.beta_approved {
-                        status_pill(
-                            ui,
-                            "CLOSED BETA APPROVED",
-                            EMERALD_BG,
-                            EMERALD_BORDER,
-                            EMERALD,
-                        );
-                    } else if matches!(account.state, AccountAddonState::Error { .. }) {
-                        status_pill(ui, "CHECK FAILED", AMBER_BG, AMBER_BORDER, AMBER);
+        // ── Compact Account Strip (Shown Only When Signed In or Add-On Installed) ──
+        let show_account_bar = account.signed_in
+            || (installed_analytics.is_some()
+                && !matches!(
+                    analytics_action,
+                    AnalyticsRowAction::SignInToUpdate | AnalyticsRowAction::SigningIn
+                ));
+        if show_account_bar {
+            ui.add_space(12.0);
+            grid_panel(ui, |ui| {
+                let show_account_apply = account.signed_in
+                    && !account.beta_approved
+                    && !checking_account
+                    && !matches!(account.state, AccountAddonState::Error { .. })
+                    && installed_analytics.is_some();
+                let right_w = if !account.signed_in {
+                    if matches!(account.state, AccountAddonState::SigningIn) {
+                        180.0
                     } else {
-                        let st_lbl = match account.application_status.as_deref() {
-                            Some("pending") => "APPLICATION PENDING",
-                            Some("rejected") => "NOT APPROVED",
-                            _ => "NO CLOSED BETA ACCESS",
-                        };
-                        status_pill(ui, st_lbl, AMBER_BG, AMBER_BORDER, AMBER);
+                        84.0
                     }
-                });
+                } else if show_account_apply {
+                    240.0
+                } else {
+                    88.0
+                };
 
-                ui.add_space(8.0);
-
-                match &account.state {
-                    _ if !account.access_checked => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
+                split_setting_row(
+                    ui,
+                    right_w,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             ui.label(
-                                RichText::new("Checking account & Closed Beta access...")
-                                    .font(FontId::proportional(11.5))
-                                    .color(TEXT_SECONDARY),
+                                RichText::new("Account")
+                                    .font(FontId::proportional(12.0))
+                                    .color(TEXT_LABEL),
                             );
-                        });
-                    }
-                    AccountAddonState::Checking => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new(
-                                    account
-                                        .status_message
-                                        .as_deref()
-                                        .unwrap_or("Checking account & Closed Beta access..."),
-                                )
-                                .font(FontId::proportional(11.5))
-                                .color(TEXT_SECONDARY),
-                            );
-                        });
-                    }
-                    AccountAddonState::Downloading {
-                        bytes_downloaded,
-                        total_bytes,
-                    } => {
-                        let frac = total_bytes
-                            .filter(|&t| t > 0)
-                            .map(|t| (*bytes_downloaded as f32 / t as f32).clamp(0.0, 1.0))
-                            .unwrap_or(0.0);
-                        paint_update_progress_bar(ui, frac);
-                        ui.add_space(4.0);
-                        let lbl = match (account.download_progress_pct(), total_bytes) {
-                            (Some(pct), Some(total)) => format!(
-                                "Downloading Wisp Analytics add-on: {pct}% ({} / {})",
-                                format_update_bytes(*bytes_downloaded),
-                                format_update_bytes(*total),
-                            ),
-                            _ => format!(
-                                "Downloading Wisp Analytics add-on ({})...",
-                                format_update_bytes(*bytes_downloaded)
-                            ),
-                        };
-                        ui.label(
-                            RichText::new(lbl)
-                                .font(FontId::monospace(10.5))
-                                .color(TEXT_SECONDARY),
-                        );
-                    }
-                    AccountAddonState::Verifying | AccountAddonState::Installing => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new(
-                                    account
-                                        .status_message
-                                        .as_deref()
-                                        .unwrap_or("Verifying & installing Wisp Analytics..."),
-                                )
-                                .font(FontId::proportional(11.5))
-                                .color(EMERALD),
-                            );
-                        });
-                    }
-                    _ => {
-                        if let AccountAddonState::Error { ref message } = account.state {
-                            ui.label(
-                                RichText::new(message)
-                                    .font(FontId::proportional(11.5))
-                                    .color(AMBER),
-                            );
-                            ui.add_space(6.0);
-                        } else if let Some(ref msg) = account.status_message {
-                            ui.label(RichText::new(msg).font(FontId::proportional(11.5)).color(
-                                if matches!(account.state, AccountAddonState::Installed { .. }) {
-                                    EMERALD
-                                } else {
-                                    TEXT_SECONDARY
-                                },
-                            ));
-                            ui.add_space(6.0);
-                        }
-
-                        if account.beta_approved && account.addon_available {
-                            let target_ver = account.addon_version.as_deref().unwrap_or("beta");
-                            let btn_label = match installed_analytics_ver.as_deref() {
-                                Some(cur) if cur == target_ver => {
-                                    format!("REINSTALL WISP ANALYTICS (v{target_ver})")
-                                }
-                                Some(cur) => {
-                                    format!("UPDATE WISP ANALYTICS (v{cur} -> v{target_ver})")
-                                }
-                                None => format!("INSTALL WISP ANALYTICS (v{target_ver})"),
-                            };
-                            ui.horizontal(|ui| {
-                                if primary_mini_button(ui, &btn_label, vec2(260.0, 28.0)).clicked()
-                                    && let Err(err) = (self.callbacks.on_install_beta_addon)()
-                                {
-                                    self.show_error_toast("Install Failed", &err);
-                                }
-                                if installed_analytics_ver.is_some()
-                                    && sharp_button(ui, "OPEN ANALYTICS", false, vec2(126.0, 28.0))
-                                        .clicked()
-                                {
-                                    (self.callbacks.on_launch_companion)(
-                                        "wisp-analytics".to_string(),
-                                        wisp_ipc::CompanionAction::OpenReview,
-                                        None,
-                                        None,
+                            if account.signed_in {
+                                let ident = account
+                                    .email
+                                    .as_deref()
+                                    .or(account.display_name.as_deref())
+                                    .unwrap_or("Signed in");
+                                ui.label(
+                                    RichText::new(ident)
+                                        .font(FontId::proportional(12.5))
+                                        .strong()
+                                        .color(TEXT_WHITE),
+                                );
+                                if checking_account {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Checking access...")
+                                            .font(FontId::proportional(11.5))
+                                            .color(TEXT_SECONDARY),
                                     );
+                                } else if account.is_admin {
+                                    ext_badge(ui, "Admin", EMERALD_BG, EMERALD_BORDER, EMERALD);
+                                } else if account.beta_approved {
+                                    ext_badge(
+                                        ui,
+                                        "Closed Beta",
+                                        EMERALD_BG,
+                                        EMERALD_BORDER,
+                                        EMERALD,
+                                    );
+                                } else if matches!(account.state, AccountAddonState::Error { .. }) {
+                                    ext_badge(ui, "Check failed", AMBER_BG, AMBER_BORDER, AMBER);
+                                } else {
+                                    let lbl = match account.application_status.as_deref() {
+                                        Some("pending") => "Beta pending",
+                                        Some("rejected") => "Not approved",
+                                        _ => "Invite required",
+                                    };
+                                    ext_badge(ui, lbl, AMBER_BG, AMBER_BORDER, AMBER);
                                 }
-                            });
-                        } else if !account.beta_approved
-                            && !matches!(account.state, AccountAddonState::Error { .. })
-                        {
-                            ui.horizontal(|ui| {
-                                if sharp_button(
-                                    ui,
-                                    "APPLY / REDEEM INVITE CODE ↗",
-                                    true,
-                                    vec2(214.0, 28.0),
-                                )
-                                .clicked()
+                            } else {
+                                ui.label(
+                                    RichText::new("Sign in to check for add-on updates")
+                                        .font(FontId::proportional(12.0))
+                                        .color(TEXT_SECONDARY),
+                                );
+                            }
+                        });
+                    },
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if !account.signed_in {
+                                if matches!(account.state, AccountAddonState::SigningIn) {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Waiting...")
+                                            .font(FontId::proportional(11.5))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    if ext_secondary_button(ui, "Cancel", 70.0).clicked() {
+                                        (self.callbacks.on_account_cancel_sign_in)();
+                                    }
+                                } else if ext_secondary_button(ui, "Sign in", 74.0)
+                                    .on_hover_text(
+                                        "Wisp makes zero network requests until you sign in.",
+                                    )
+                                    .clicked()
+                                {
+                                    (self.callbacks.on_account_sign_in)();
+                                }
+                            } else {
+                                if show_account_apply
+                                    && ext_secondary_button(ui, "Apply / Redeem ↗", 132.0).clicked()
                                 {
                                     (self.callbacks.on_open_url)(&account.beta_portal_url);
                                 }
-                            });
-                        }
-                    }
-                }
-            }
-        });
+                                ui.add_enabled_ui(!account.is_busy(), |ui| {
+                                    if ext_secondary_button(ui, "Sign out", 78.0).clicked() {
+                                        (self.callbacks.on_account_sign_out)();
+                                    }
+                                });
+                            }
+                        });
+                    },
+                );
+            });
+        }
     }
 
     pub(crate) fn render_diagnostics_tab(
@@ -2191,5 +2466,667 @@ impl ControlApp {
                         });
                 });
         });
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum AnalyticsRowAction {
+    Open {
+        can_reinstall: bool,
+    },
+    Update {
+        target_version: String,
+        can_open: bool,
+    },
+    Install {
+        target_version: String,
+    },
+    ApplyForBeta,
+    SignInToInstall,
+    SignInToUpdate,
+    SigningIn,
+    Checking,
+    RetryCheck,
+    Unavailable,
+    IncompatibleUnavailable,
+}
+
+fn normalize_extension_version(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExtensionSemVer<'a> {
+    major: &'a str,
+    minor: &'a str,
+    patch: &'a str,
+    pre: Option<&'a str>,
+}
+
+fn is_valid_semver_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
+}
+
+fn is_valid_semver_numeric_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && !(s.len() > 1 && s.starts_with('0'))
+}
+
+fn compare_numeric_idents(a: &str, b: &str) -> std::cmp::Ordering {
+    // Valid SemVer numeric identifiers have no leading zeros, so length then ASCII byte order
+    // is exact arbitrary-precision integer comparison without u64/u128 overflow.
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn parse_extension_semver(raw: &str) -> Option<ExtensionSemVer<'_>> {
+    let normalized = normalize_extension_version(raw);
+    if normalized.is_empty() {
+        return None;
+    }
+    // SemVer 2.0.0 §10: build metadata (`+...`) must contain non-empty `[0-9A-Za-z-]+`
+    // dot-separated identifiers and is ignored when determining precedence.
+    let without_build = match normalized.split_once('+') {
+        Some((before, build)) => {
+            if build.is_empty()
+                || build
+                    .split('.')
+                    .any(|id| id.is_empty() || !id.bytes().all(is_valid_semver_ident_char))
+            {
+                return None;
+            }
+            before
+        }
+        None => normalized,
+    };
+    // SemVer 2.0.0 §9: pre-release identifiers must be non-empty `[0-9A-Za-z-]+`, and
+    // numeric identifiers must not include leading zeros.
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => {
+            if p.is_empty() {
+                return None;
+            }
+            for id in p.split('.') {
+                if id.is_empty() || !id.bytes().all(is_valid_semver_ident_char) {
+                    return None;
+                }
+                if id.bytes().all(|b| b.is_ascii_digit()) && id.len() > 1 && id.starts_with('0') {
+                    return None;
+                }
+            }
+            (c, Some(p))
+        }
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next()?;
+    if parts.next().is_some()
+        || !is_valid_semver_numeric_ident(major)
+        || !is_valid_semver_numeric_ident(minor)
+        || !is_valid_semver_numeric_ident(patch)
+    {
+        return None;
+    }
+    Some(ExtensionSemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+fn compare_extension_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ap), Some(bp)) => {
+                if ap == bp {
+                    continue;
+                }
+                let a_num = ap.bytes().all(|b| b.is_ascii_digit());
+                let b_num = bp.bytes().all(|b| b.is_ascii_digit());
+                let ord = match (a_num, b_num) {
+                    (true, true) => compare_numeric_idents(ap, bp),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => ap.cmp(bp),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` strictly when `remote` is a newer SemVer 2.0.0 version than `installed`.
+/// Fails closed (`false`) if either side is not a valid SemVer string so downgrades or
+/// unparseable versions never falsely promote an Update action.
+fn is_newer_extension_version(installed: &str, remote: &str) -> bool {
+    use std::cmp::Ordering;
+
+    let (Some(cur), Some(cand)) = (
+        parse_extension_semver(installed),
+        parse_extension_semver(remote),
+    ) else {
+        return false;
+    };
+    let core = compare_numeric_idents(cur.major, cand.major)
+        .then_with(|| compare_numeric_idents(cur.minor, cand.minor))
+        .then_with(|| compare_numeric_idents(cur.patch, cand.patch));
+    if core != Ordering::Equal {
+        return core == Ordering::Less;
+    }
+    match (cur.pre, cand.pre) {
+        (None, None) => false,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (Some(ap), Some(bp)) => compare_extension_prerelease(ap, bp) == Ordering::Less,
+    }
+}
+
+fn format_extension_capabilities(capabilities: &[String]) -> String {
+    let mut labels = Vec::new();
+    for cap in capabilities {
+        let pretty = match cap.trim().to_ascii_lowercase().as_str() {
+            "" => continue,
+            "overlay" => "Live overlay".to_string(),
+            "clip-review" | "clip_review" => "Clip review".to_string(),
+            "analytics" | "match-review" | "match_review" => "Match analytics".to_string(),
+            "aim-trace" | "aim_trace" => "Aim trace".to_string(),
+            other => other.replace(['-', '_'], " "),
+        };
+        if !labels.contains(&pretty) {
+            labels.push(pretty);
+        }
+    }
+    labels.join(", ")
+}
+
+fn classify_analytics_row_action(
+    installed: Option<&wisp_ipc::DiscoveredExtension>,
+    account: &AccountAddonSnapshot,
+) -> AnalyticsRowAction {
+    let raw_remote_ver = account
+        .addon_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let display_remote_ver = raw_remote_ver
+        .map(normalize_extension_version)
+        .filter(|v| !v.is_empty());
+
+    if let Some(ext) = installed {
+        if !ext.protocol_compatible {
+            if account.beta_approved && account.addon_available {
+                return AnalyticsRowAction::Update {
+                    target_version: display_remote_ver.unwrap_or("latest").to_string(),
+                    can_open: false,
+                };
+            }
+            if !account.signed_in {
+                return if matches!(account.state, AccountAddonState::SigningIn) {
+                    AnalyticsRowAction::SigningIn
+                } else {
+                    AnalyticsRowAction::SignInToUpdate
+                };
+            }
+            return AnalyticsRowAction::IncompatibleUnavailable;
+        }
+
+        if account.beta_approved
+            && account.addon_available
+            && let Some(raw_rv) = raw_remote_ver
+            && is_newer_extension_version(&ext.manifest.version, raw_rv)
+        {
+            return AnalyticsRowAction::Update {
+                target_version: normalize_extension_version(raw_rv).to_string(),
+                can_open: true,
+            };
+        }
+
+        return AnalyticsRowAction::Open {
+            can_reinstall: account.signed_in && account.beta_approved && account.addon_available,
+        };
+    }
+
+    if !account.signed_in {
+        return if matches!(account.state, AccountAddonState::SigningIn) {
+            AnalyticsRowAction::SigningIn
+        } else {
+            AnalyticsRowAction::SignInToInstall
+        };
+    }
+
+    if !account.access_checked || matches!(account.state, AccountAddonState::Checking) {
+        return AnalyticsRowAction::Checking;
+    }
+
+    if account.beta_approved {
+        return if account.addon_available {
+            AnalyticsRowAction::Install {
+                target_version: display_remote_ver.unwrap_or("beta").to_string(),
+            }
+        } else {
+            AnalyticsRowAction::Unavailable
+        };
+    }
+
+    if matches!(account.state, AccountAddonState::Error { .. }) {
+        return AnalyticsRowAction::RetryCheck;
+    }
+
+    AnalyticsRowAction::ApplyForBeta
+}
+
+fn ext_primary_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(FontId::proportional(12.5))
+                .strong()
+                .color(TEXT_WHITE),
+        )
+        .fill(INDIGO_SOLID)
+        .stroke(Stroke::new(1.0_f32, INDIGO_BORDER))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(vec2(min_w, 28.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn ext_secondary_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(FontId::proportional(12.0))
+                .color(TEXT_SECONDARY),
+        )
+        .fill(BG_CELL)
+        .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(vec2(min_w, 28.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn ext_badge(
+    ui: &mut egui::Ui,
+    text: &str,
+    bg: Color32,
+    border: Color32,
+    fg: Color32,
+) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(text)
+                .font(FontId::proportional(10.5))
+                .strong()
+                .color(fg),
+        )
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(4))
+        .sense(Sense::hover()),
+    )
+}
+
+fn paint_extension_app_icon(
+    ui: &mut egui::Ui,
+    logo_tex: Option<&TextureHandle>,
+    fallback_icon: Option<WispIcon>,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+    let p = ui.painter();
+    if let Some(tex) = logo_tex {
+        p.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        p.rect(
+            rect,
+            CornerRadius::same(6),
+            BG_CELL,
+            Stroke::new(1.0_f32, BORDER_GRID),
+            egui::StrokeKind::Inside,
+        );
+        let theme = active_theme(ui.ctx());
+        let icon = fallback_icon.unwrap_or(WispIcon::Activity);
+        paint_icon_centered(p, ui.ctx(), rect.center(), 15.0, icon, theme.icon_accent);
+    }
+}
+
+#[cfg(test)]
+mod extensions_tab_tests {
+    use super::*;
+
+    fn fake_analytics_ext(version: &str, compatible: bool) -> wisp_ipc::DiscoveredExtension {
+        wisp_ipc::DiscoveredExtension {
+            manifest_path: PathBuf::from(
+                r"C:\Users\Test\AppData\Local\Wisp\extensions\wisp-analytics.json",
+            ),
+            manifest: wisp_ipc::ExtensionManifest {
+                schema_version: 1,
+                id: "wisp-analytics".to_string(),
+                display_name: "Wisp Analytics".to_string(),
+                version: version.to_string(),
+                executable_path: PathBuf::from(
+                    r"C:\Users\Test\AppData\Local\Wisp\addons\wisp-analytics\wisp-analytics.exe",
+                ),
+                default_args: Vec::new(),
+                capabilities: vec![
+                    "overlay".to_string(),
+                    "clip-review".to_string(),
+                    "analytics".to_string(),
+                ],
+                min_protocol: 1,
+                max_protocol: Some(1),
+            },
+            protocol_compatible: compatible,
+        }
+    }
+
+    #[test]
+    fn installed_and_up_to_date_promotes_open_with_secondary_reinstall() {
+        let ext = fake_analytics_ext("0.1.0-beta.2", true);
+        let account = AccountAddonSnapshot {
+            signed_in: true,
+            access_checked: true,
+            beta_approved: true,
+            addon_available: true,
+            addon_version: Some("v0.1.0-beta.2".to_string()),
+            ..AccountAddonSnapshot::default()
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &account),
+            AnalyticsRowAction::Open {
+                can_reinstall: true
+            }
+        );
+    }
+
+    #[test]
+    fn installed_with_newer_remote_version_promotes_update_and_keeps_open() {
+        let ext = fake_analytics_ext("0.1.0-beta.2", true);
+        let account = AccountAddonSnapshot {
+            signed_in: true,
+            access_checked: true,
+            beta_approved: true,
+            addon_available: true,
+            addon_version: Some("0.1.0-beta.3".to_string()),
+            ..AccountAddonSnapshot::default()
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &account),
+            AnalyticsRowAction::Update {
+                target_version: "0.1.0-beta.3".to_string(),
+                can_open: true,
+            }
+        );
+
+        let account_beta10 = AccountAddonSnapshot {
+            addon_version: Some("0.1.0-beta.10".to_string()),
+            ..account.clone()
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &account_beta10),
+            AnalyticsRowAction::Update {
+                target_version: "0.1.0-beta.10".to_string(),
+                can_open: true,
+            }
+        );
+
+        let account_stable = AccountAddonSnapshot {
+            addon_version: Some("0.1.0".to_string()),
+            ..account
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &account_stable),
+            AnalyticsRowAction::Update {
+                target_version: "0.1.0".to_string(),
+                can_open: true,
+            }
+        );
+    }
+
+    #[test]
+    fn installed_newer_than_remote_does_not_prompt_downgrade_update() {
+        let ext = fake_analytics_ext("0.1.0-beta.2", true);
+        let older_remote = AccountAddonSnapshot {
+            signed_in: true,
+            access_checked: true,
+            beta_approved: true,
+            addon_available: true,
+            addon_version: Some("0.1.0-beta.1".to_string()),
+            ..AccountAddonSnapshot::default()
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &older_remote),
+            AnalyticsRowAction::Open {
+                can_reinstall: true
+            }
+        );
+
+        let ext_beta10 = fake_analytics_ext("0.1.0-beta.10", true);
+        let remote_beta2 = AccountAddonSnapshot {
+            addon_version: Some("0.1.0-beta.2".to_string()),
+            ..older_remote.clone()
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext_beta10), &remote_beta2),
+            AnalyticsRowAction::Open {
+                can_reinstall: true
+            }
+        );
+
+        let ext_stable = fake_analytics_ext("0.1.0", true);
+        let remote_pre = AccountAddonSnapshot {
+            addon_version: Some("0.1.0-beta.9".to_string()),
+            ..older_remote.clone()
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext_stable), &remote_pre),
+            AnalyticsRowAction::Open {
+                can_reinstall: true
+            }
+        );
+
+        let remote_invalid = AccountAddonSnapshot {
+            addon_version: Some("not-a-semver".to_string()),
+            ..older_remote
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &remote_invalid),
+            AnalyticsRowAction::Open {
+                can_reinstall: true
+            }
+        );
+    }
+
+    #[test]
+    fn strict_semver_rejects_malformed_versions_and_handles_huge_numeric_prereleases() {
+        let base_ext = fake_analytics_ext("1.0.0", true);
+        let mk_account = |ver: &str| AccountAddonSnapshot {
+            signed_in: true,
+            access_checked: true,
+            beta_approved: true,
+            addon_available: true,
+            addon_version: Some(ver.to_string()),
+            ..AccountAddonSnapshot::default()
+        };
+
+        // Malformed SemVer 2.0.0 strings must fail closed (never offer Update).
+        for bad in [
+            "1.0.01",
+            "01.0.0",
+            "1.0.1-01",
+            "1.0.1-rc_1",
+            "1.0.1+build..1",
+            "1.0.1+",
+            "1.0.1+bad_meta",
+            "+1.0.1",
+            "vv1.0.1",
+        ] {
+            assert_eq!(
+                classify_analytics_row_action(Some(&base_ext), &mk_account(bad)),
+                AnalyticsRowAction::Open {
+                    can_reinstall: true
+                },
+                "malformed remote version {bad:?} must fail closed"
+            );
+        }
+
+        // Valid build metadata is accepted and ignored in precedence.
+        assert!(!is_newer_extension_version(
+            "1.0.0+build.1",
+            "1.0.0+build.2"
+        ));
+        assert!(is_newer_extension_version("1.0.0+build.1", "1.0.1+build.2"));
+
+        // Numeric prerelease identifiers exceeding u64 must compare numerically without overflow.
+        let huge_installed = fake_analytics_ext("1.0.0-100000000000000000000", true);
+        assert_eq!(
+            classify_analytics_row_action(
+                Some(&huge_installed),
+                &mk_account("1.0.0-99999999999999999999")
+            ),
+            AnalyticsRowAction::Open {
+                can_reinstall: true
+            }
+        );
+        let smaller_huge_installed = fake_analytics_ext("1.0.0-99999999999999999999", true);
+        assert_eq!(
+            classify_analytics_row_action(
+                Some(&smaller_huge_installed),
+                &mk_account("1.0.0-100000000000000000000")
+            ),
+            AnalyticsRowAction::Update {
+                target_version: "1.0.0-100000000000000000000".to_string(),
+                can_open: true,
+            }
+        );
+    }
+
+    #[test]
+    fn installed_and_signed_out_stays_openable_offline() {
+        let ext = fake_analytics_ext("0.1.0-beta.2", true);
+        let account = AccountAddonSnapshot::default();
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &account),
+            AnalyticsRowAction::Open {
+                can_reinstall: false
+            }
+        );
+    }
+
+    #[test]
+    fn installed_incompatible_offers_update_when_available_or_sign_in_when_signed_out() {
+        let ext = fake_analytics_ext("0.1.0-beta.1", false);
+        let signed_out = AccountAddonSnapshot::default();
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &signed_out),
+            AnalyticsRowAction::SignInToUpdate
+        );
+
+        let approved = AccountAddonSnapshot {
+            signed_in: true,
+            access_checked: true,
+            beta_approved: true,
+            addon_available: true,
+            addon_version: Some("0.1.0-beta.2".to_string()),
+            ..AccountAddonSnapshot::default()
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &approved),
+            AnalyticsRowAction::Update {
+                target_version: "0.1.0-beta.2".to_string(),
+                can_open: false,
+            }
+        );
+    }
+
+    #[test]
+    fn not_installed_states_map_cleanly_without_false_apply_on_error() {
+        let signed_out = AccountAddonSnapshot::default();
+        assert_eq!(
+            classify_analytics_row_action(None, &signed_out),
+            AnalyticsRowAction::SignInToInstall
+        );
+
+        let checking = AccountAddonSnapshot {
+            signed_in: true,
+            access_checked: false,
+            state: AccountAddonState::Checking,
+            ..AccountAddonSnapshot::default()
+        };
+        assert_eq!(
+            classify_analytics_row_action(None, &checking),
+            AnalyticsRowAction::Checking
+        );
+
+        let approved = AccountAddonSnapshot {
+            signed_in: true,
+            access_checked: true,
+            beta_approved: true,
+            addon_available: true,
+            addon_version: Some("0.1.0-beta.2".to_string()),
+            ..AccountAddonSnapshot::default()
+        };
+        assert_eq!(
+            classify_analytics_row_action(None, &approved),
+            AnalyticsRowAction::Install {
+                target_version: "0.1.0-beta.2".to_string()
+            }
+        );
+
+        let check_err = AccountAddonSnapshot {
+            signed_in: true,
+            access_checked: true,
+            beta_approved: false,
+            state: AccountAddonState::Error {
+                message: "timeout".to_string(),
+            },
+            ..AccountAddonSnapshot::default()
+        };
+        assert_eq!(
+            classify_analytics_row_action(None, &check_err),
+            AnalyticsRowAction::RetryCheck
+        );
+
+        let not_approved = AccountAddonSnapshot {
+            signed_in: true,
+            access_checked: true,
+            beta_approved: false,
+            state: AccountAddonState::SignedIn,
+            ..AccountAddonSnapshot::default()
+        };
+        assert_eq!(
+            classify_analytics_row_action(None, &not_approved),
+            AnalyticsRowAction::ApplyForBeta
+        );
+    }
+
+    #[test]
+    fn capability_labels_are_human_readable_and_deduplicated() {
+        let formatted = format_extension_capabilities(&[
+            "overlay".into(),
+            "clip-review".into(),
+            "analytics".into(),
+            "match-review".into(),
+        ]);
+        assert_eq!(formatted, "Live overlay, Clip review, Match analytics");
     }
 }

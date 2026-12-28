@@ -334,6 +334,8 @@ pub struct AccountAddonSnapshot {
     pub email: Option<String>,
     pub display_name: Option<String>,
     pub beta_approved: bool,
+    #[serde(default)]
+    pub is_admin: bool,
     pub application_status: Option<String>,
     pub wave: Option<String>,
     pub addon_version: Option<String>,
@@ -351,6 +353,7 @@ impl Default for AccountAddonSnapshot {
             email: None,
             display_name: None,
             beta_approved: false,
+            is_admin: false,
             application_status: None,
             wave: None,
             addon_version: None,

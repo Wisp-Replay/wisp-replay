@@ -154,6 +154,8 @@ struct BetaStatusResponseV1 {
     #[serde(default)]
     approved: bool,
     #[serde(default)]
+    is_admin: bool,
+    #[serde(default)]
     application_status: Option<String>,
 }
 
@@ -481,6 +483,7 @@ impl AccountAddonManager {
             s.email = None;
             s.display_name = None;
             s.beta_approved = false;
+            s.is_admin = false;
             s.application_status = None;
             s.addon_available = false;
             s.wave = None;
@@ -761,6 +764,7 @@ impl AccountAddonManager {
         };
 
         let beta_approved = beta_status.as_ref().is_some_and(|b| b.approved);
+        let is_admin = beta_status.as_ref().is_some_and(|b| b.is_admin);
         let app_status = beta_status.and_then(|b| b.application_status);
 
         let mut wave = None;
@@ -817,6 +821,7 @@ impl AccountAddonManager {
             s.email = email;
             s.display_name = display_name;
             s.beta_approved = beta_approved;
+            s.is_admin = is_admin;
             s.application_status = app_status;
             s.wave = wave;
             s.addon_version = addon_version;
@@ -2201,7 +2206,7 @@ mod tests {
             (
                 "/v1/beta/status".into(),
                 200,
-                r#"{"approved":true,"application_status":"approved"}"#.into(),
+                r#"{"approved":true,"is_admin":true,"application_status":"approved"}"#.into(),
             ),
             (
                 "/v1/beta/download/files".into(),
@@ -2233,6 +2238,7 @@ mod tests {
         assert!(snap.signed_in);
         assert!(snap.access_checked);
         assert!(snap.beta_approved);
+        assert!(snap.is_admin);
         assert!(snap.addon_available);
         assert_eq!(snap.addon_version.as_deref(), Some("0.1.0-beta.2"));
         let _ = fs::remove_dir_all(&dir);

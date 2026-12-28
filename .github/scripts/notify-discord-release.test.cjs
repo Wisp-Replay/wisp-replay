@@ -35,6 +35,8 @@ test("builds Nightly Discord embed with role ping, highlights, overflow line, an
   const payload = buildDiscordReleasePayload(highlights, {
     nightlyRoleId: "1580896223496511501",
   });
+  assert.equal(payload.username, "Wisp Releases");
+  assert.equal(payload.avatar_url, "https://wispreplay.com/icon-512.png");
   assert.equal(payload.content, "<@&1580896223496511501>");
   assert.deepEqual(payload.allowed_mentions, { roles: ["1580896223496511501"] });
   assert.equal(payload.embeds.length, 1);
@@ -59,6 +61,8 @@ test("builds compact Stable Discord embed matching GitHub release card", () => {
   const payload = buildDiscordReleasePayload(highlights, {
     stableRoleId: "1580896223496511501",
   });
+  assert.equal(payload.username, "Wisp Releases");
+  assert.equal(payload.avatar_url, "https://wispreplay.com/icon-512.png");
   assert.equal(payload.content, "<@&1580896223496511501>");
   assert.equal(payload.embeds[0].title, "Wisp v0.1.0");
   assert.equal(payload.embeds[0].color, 0x23a55a);
@@ -67,6 +71,18 @@ test("builds compact Stable Discord embed matching GitHub release card", () => {
     "[View full release notes on GitHub](https://github.com/Wisp-Replay/wisp-replay/releases/tag/v0.1.0)",
   );
   assert.equal(payload.embeds[0].footer.text, "v0.1.0");
+});
+
+test("supports custom Discord webhook username and avatar URL overrides", () => {
+  const payload = buildDiscordReleasePayload(
+    { version: "0.1.0", channel: "stable", published_at: "2026-12-28T08:40:00Z" },
+    {
+      username: "Wisp Bot",
+      avatarUrl: "https://wispreplay.com/custom-icon.png",
+    },
+  );
+  assert.equal(payload.username, "Wisp Bot");
+  assert.equal(payload.avatar_url, "https://wispreplay.com/custom-icon.png");
 });
 
 test("skips preview builds and ignores invalid role IDs safely", () => {

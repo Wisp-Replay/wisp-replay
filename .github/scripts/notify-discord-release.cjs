@@ -7,6 +7,8 @@ const fs = require("node:fs");
 
 const NIGHTLY_EMBED_COLOR = 0x4f46e5; // Wisp Indigo
 const STABLE_EMBED_COLOR = 0x23a55a; // Emerald Green
+const DEFAULT_WEBHOOK_USERNAME = "Wisp Releases";
+const DEFAULT_WEBHOOK_AVATAR_URL = "https://wispreplay.com/icon-512.png";
 const ROLE_ID_RE = /^\d{17,22}$/;
 
 function parseArgs(argv) {
@@ -47,10 +49,14 @@ function buildDiscordReleasePayload(highlights, options = {}) {
     `https://github.com/Wisp-Replay/wisp-replay/releases/tag/${tag}`;
   const timestamp = highlights.published_at || new Date().toISOString();
 
+  const username = String(options.username || DEFAULT_WEBHOOK_USERNAME).trim() || DEFAULT_WEBHOOK_USERNAME;
+  const avatarUrl = String(options.avatarUrl || DEFAULT_WEBHOOK_AVATAR_URL).trim() || DEFAULT_WEBHOOK_AVATAR_URL;
+
   if (channel === "stable") {
     const mention = buildRoleMention(options.stableRoleId);
     return {
-      username: options.username || "Wisp Releases",
+      username,
+      avatar_url: avatarUrl,
       ...(mention.content ? { content: mention.content } : {}),
       allowed_mentions: mention.allowed_mentions,
       embeds: [
@@ -106,7 +112,8 @@ function buildDiscordReleasePayload(highlights, options = {}) {
 
   const title = shortSha ? `Wisp Nightly ${version} (${shortSha})` : `Wisp Nightly ${version}`;
   return {
-    username: options.username || "Wisp Releases",
+    username,
+    avatar_url: avatarUrl,
     ...(mention.content ? { content: mention.content } : {}),
     allowed_mentions: mention.allowed_mentions,
     embeds: [
@@ -132,6 +139,8 @@ async function main() {
   const payload = buildDiscordReleasePayload(highlights, {
     nightlyRoleId: process.env.DISCORD_NIGHTLY_ROLE_ID || "",
     stableRoleId: process.env.DISCORD_STABLE_ROLE_ID || "",
+    username: process.env.DISCORD_WEBHOOK_USERNAME || "",
+    avatarUrl: process.env.DISCORD_WEBHOOK_AVATAR_URL || "",
   });
 
   if (!payload) {

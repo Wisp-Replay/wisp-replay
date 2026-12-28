@@ -265,6 +265,8 @@ jobs:
           DISCORD_STABLE_WEBHOOK_URL: ${{ secrets.DISCORD_STABLE_WEBHOOK_URL }}
           DISCORD_NIGHTLY_ROLE_ID: ${{ secrets.DISCORD_NIGHTLY_ROLE_ID || vars.DISCORD_NIGHTLY_ROLE_ID }}
           DISCORD_STABLE_ROLE_ID: ${{ secrets.DISCORD_STABLE_ROLE_ID || vars.DISCORD_STABLE_ROLE_ID }}
+          DISCORD_WEBHOOK_USERNAME: ${{ vars.DISCORD_WEBHOOK_USERNAME }}
+          DISCORD_WEBHOOK_AVATAR_URL: ${{ vars.DISCORD_WEBHOOK_AVATAR_URL }}
         run: |
           node .github/scripts/notify-discord-release.cjs --highlights "dist/release-highlights.json"
 

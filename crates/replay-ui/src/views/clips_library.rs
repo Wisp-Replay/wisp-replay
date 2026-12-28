@@ -59,48 +59,56 @@ impl ControlApp {
                 return;
             }
             MediaSubTab::CloudTbd => {
-                render_roadmap_card(
+                if render_roadmap_card(
                     ui,
-                    "CLOUD SHARE, WEB SYNC & CLOUD AI",
-                    "COMING SOON · INCOMPLETE",
-                    "All recording, multi-track audio mixing, lossless trimming, and local Discord clip compression run 100% locally on your PC with zero account required.",
+                    "WISP CLOUD",
+                    "NOT INTEGRATED",
+                    "Wisp Cloud is not integrated in Wisp Replay yet. Recording, 7-track audio remixing, lossless trimming, and 1-click Copy for Discord (< 10 / 25 / 50 / 100 MB) all run locally in Library → Clips today with no account required.",
                     &[
-                        "1-click local Copy for Discord (< 10 / 25 / 50 / 100 MB, Ctrl+V) works today in Library → Clips; unlimited-size hosted cloud share links are COMING SOON",
-                        "Optional personal stats sync — your raw replay files and other players' info are never uploaded (INCOMPLETE)",
-                        "Team Workspace & Coach Review dashboards (COMING SOON · INCOMPLETE)",
+                        "Hosted cloud clip uploads and shareable web links",
+                        "Optional clip & match history sync across devices",
+                        "Team workspaces and coach review dashboards",
                     ],
-                );
+                    Some("OPEN CLIPS"),
+                ) {
+                    self.media_sub_tab = MediaSubTab::Clips;
+                }
                 return;
             }
             MediaSubTab::EditorTbd => {
-                render_roadmap_card(
+                if render_roadmap_card(
                     ui,
                     "NON-DESTRUCTIVE CLIP EDITOR",
-                    "INCOMPLETE · PLANNED (PHASE 4)",
-                    "Works today: lossless keyframe Trim & 7-track audio remixing inside Library → Clips. Planned: full non-destructive timeline editor.",
+                    "PLANNED",
+                    "Available today in Library → Clips: lossless keyframe trimming and 7-track audio remixing. Full multi-cut timeline editing is planned.",
                     &[
-                        "Trim and cut out: keep the moment, or cut dead sections out of the middle",
-                        "Local on-PC Auto Captions generated from your microphone and voice chat tracks",
-                        "Timed Overlays: place text, boxes, blur regions, and images for any duration",
-                        "Vertical 9:16 crop for TikTok, Shorts & Reels — drag the frame to what matters",
-                        "Speed ramps, freeze frames, dynamic zoom, and GIF export",
-                        "Full non-destructive Undo / Redo — original clip stays intact",
+                        "Trim and cut dead sections out of the middle of a clip",
+                        "Local on-PC Auto Captions from microphone and voice chat tracks",
+                        "Timed text, boxes, blur regions, and image overlays",
+                        "Vertical 9:16 crop for TikTok, Shorts, and Reels",
+                        "Speed ramps, freeze frames, dynamic zoom, GIF export, and Undo / Redo",
                     ],
-                );
+                    Some("OPEN CLIPS"),
+                ) {
+                    self.media_sub_tab = MediaSubTab::Clips;
+                }
                 return;
             }
             MediaSubTab::MontagesTbd => {
-                render_roadmap_card(
+                if render_roadmap_card(
                     ui,
                     "MULTI-CLIP MONTAGES",
-                    "INCOMPLETE · PLANNED (PHASE 4)",
-                    "Works today: multi-select clips, favourites, custom folders & lossless trimming in Library → Clips. Planned Phase 4: multi-clip highlight montage stitcher.",
+                    "PLANNED",
+                    "Available today in Library → Clips: multi-select clips, favourites, custom folders, and lossless trimming. Multi-clip highlight stitching is planned.",
                     &[
-                        "Drag multiple bookmarked clips onto one sequential montage timeline",
-                        "Drop in background music with automatic ducking around voice & game highlights",
-                        "Hardware-accelerated H.264 / HEVC / AV1 export with zero background overhead when closed",
+                        "Combine multiple bookmarked clips onto one sequential montage timeline",
+                        "Add background music with automatic ducking around voice and game audio",
+                        "Hardware-accelerated H.264 / HEVC / AV1 export",
                     ],
-                );
+                    Some("OPEN CLIPS"),
+                ) {
+                    self.media_sub_tab = MediaSubTab::Clips;
+                }
                 return;
             }
             MediaSubTab::Clips => {}
@@ -676,7 +684,7 @@ impl ControlApp {
                     ),
                     LibraryFilter::Edited => (
                         "No edited or trimmed clips yet.",
-                        "Click TRIM on any clip card to create a lossless trimmed copy (full Clip Editor planned in Phase 4).".into(),
+                        "Click TRIM on any clip card to create a lossless trimmed copy (full multi-cut Clip Editor is planned).".into(),
                     ),
                     LibraryFilter::Folder(_) => (
                         "This folder has no clips yet.",

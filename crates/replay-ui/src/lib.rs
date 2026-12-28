@@ -1975,56 +1975,56 @@ impl ControlApp {
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.add_space(16.0);
-                                let (crumb, is_tbd): (String, bool) = match self.main_tab {
-                                    MainTab::Home => ("HOME".to_string(), false),
+                                let (crumb, status_tag): (String, Option<&'static str>) = match self.main_tab {
+                                    MainTab::Home => ("HOME".to_string(), None),
                                     MainTab::Library => match self.media_sub_tab {
                                         MediaSubTab::Clips => (
                                             format!(
                                                 "LIBRARY / {}",
                                                 self.library_filter.label(&self.library_meta)
                                             ),
-                                            false,
+                                            None,
                                         ),
                                         MediaSubTab::Screenshots => {
-                                            ("LIBRARY / SCREENSHOTS".to_string(), false)
+                                            ("LIBRARY / SCREENSHOTS".to_string(), None)
                                         }
                                         MediaSubTab::CloudTbd => {
-                                            ("LIBRARY / CLOUD".to_string(), true)
+                                            ("LIBRARY / CLOUD".to_string(), Some("NOT INTEGRATED"))
                                         }
                                         MediaSubTab::EditorTbd => {
-                                            ("LIBRARY / CLIP EDITOR".to_string(), true)
+                                            ("LIBRARY / CLIP EDITOR".to_string(), Some("PLANNED"))
                                         }
                                         MediaSubTab::MontagesTbd => {
-                                            ("LIBRARY / MONTAGES".to_string(), true)
+                                            ("LIBRARY / MONTAGES".to_string(), Some("PLANNED"))
                                         }
                                     },
                                     MainTab::Settings => match self.settings_tab {
                                         SettingsTab::Extensions => {
-                                            ("SETTINGS / EXTENSIONS".to_string(), false)
+                                            ("SETTINGS / EXTENSIONS".to_string(), None)
                                         }
                                         SettingsTab::Quality => {
-                                            ("SETTINGS / QUALITY".to_string(), false)
+                                            ("SETTINGS / QUALITY".to_string(), None)
                                         }
                                         SettingsTab::Audio => {
-                                            ("SETTINGS / AUDIO".to_string(), false)
+                                            ("SETTINGS / AUDIO".to_string(), None)
                                         }
                                         SettingsTab::CaptureHotkeys => {
-                                            ("SETTINGS / CAPTURE HOTKEYS".to_string(), false)
+                                            ("SETTINGS / CAPTURE HOTKEYS".to_string(), None)
                                         }
                                         SettingsTab::Games => {
-                                            ("SETTINGS / GAMES".to_string(), true)
+                                            ("SETTINGS / GAMES".to_string(), Some("PLANNED"))
                                         }
                                         SettingsTab::AutoClips => {
-                                            ("SETTINGS / AUTO-CLIPS".to_string(), false)
+                                            ("SETTINGS / AUTO-CLIPS".to_string(), None)
                                         }
                                         SettingsTab::Storage => {
-                                            ("SETTINGS / STORAGE".to_string(), false)
+                                            ("SETTINGS / STORAGE".to_string(), None)
                                         }
                                         SettingsTab::AppSettings => {
-                                            ("SETTINGS / APP SETTINGS".to_string(), false)
+                                            ("SETTINGS / APP SETTINGS".to_string(), None)
                                         }
                                         SettingsTab::Diagnostics => {
-                                            ("SETTINGS / DIAGNOSTICS".to_string(), false)
+                                            ("SETTINGS / DIAGNOSTICS".to_string(), None)
                                         }
                                     },
                                 };
@@ -2034,9 +2034,9 @@ impl ControlApp {
                                         .strong()
                                         .color(TEXT_WHITE),
                                 );
-                                if is_tbd {
+                                if let Some(tag) = status_tag {
                                     ui.add_space(6.0);
-                                    incomplete_badge(ui, "INCOMPLETE");
+                                    incomplete_badge(ui, tag);
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4373,7 +4373,9 @@ fn render_roadmap_card(
     badge_label: &str,
     subtitle: &str,
     bullets: &[&str],
-) {
+    cta_label: Option<&str>,
+) -> bool {
+    let mut clicked = false;
     grid_panel(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             mono_label(ui, title);
@@ -4397,13 +4399,20 @@ fn render_roadmap_card(
                 );
                 ui.label(
                     RichText::new(*item)
-                        .font(FontId::monospace(10.5))
+                        .font(FontId::proportional(12.5))
                         .color(TEXT_WHITE),
                 );
             });
             ui.add_space(4.0);
         }
+        if let Some(cta) = cta_label {
+            ui.add_space(8.0);
+            if primary_mini_button(ui, cta, vec2(128.0, 28.0)).clicked() {
+                clicked = true;
+            }
+        }
     });
+    clicked
 }
 
 #[derive(Deserialize)]

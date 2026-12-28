@@ -2284,70 +2284,6 @@ impl ControlApp {
                                         };
                                         let _ = self.handle.send(cmd);
                                     }
-
-                                    // Compact 1-click Telemetry Rail toggle chip (shows live buffer/CPU when rail auto-hides)
-                                    if can_show_rail {
-                                        let rail_tip = format!(
-                                            "Buffer {} / {} ({:.1} MB) · CPU {:.1}% · RAM {:.0}M · VRAM {:.0}M\nClick to {} Telemetry Rail ({})",
-                                            format_mm_ss(status.buffered_secs as u16),
-                                            format_mm_ss(status.target_lookback_secs),
-                                            status.buffer_mb,
-                                            status.cpu_pct,
-                                            status.ram_mb,
-                                            status.vram_mb,
-                                            if show_rail { "collapse" } else { "expand" },
-                                            if show_rail {
-                                                "+268 px canvas"
-                                            } else {
-                                                "auto-hidden on focus views"
-                                            }
-                                        );
-                                        let (rail_lbl, rail_w) = if show_rail {
-                                            ("▶".to_string(), 24.0)
-                                        } else if rem_w >= 1020.0 {
-                                            (
-                                                format!(
-                                                    "◀ {} · {:.1}%",
-                                                    format_mm_ss(status.buffered_secs as u16),
-                                                    status.cpu_pct
-                                                ),
-                                                96.0,
-                                            )
-                                        } else {
-                                            ("◀ RAIL".to_string(), 56.0)
-                                        };
-                                        let rail_fg = if show_rail {
-                                            TEXT_SECONDARY
-                                        } else if status.replay_buffering {
-                                            EMERALD
-                                        } else {
-                                            TEXT_SECONDARY
-                                        };
-                                        if ui
-                                            .add_sized(
-                                                vec2(rail_w, 26.0),
-                                                egui::Button::new(
-                                                    RichText::new(rail_lbl)
-                                                        .font(FontId::monospace(9.0))
-                                                        .strong()
-                                                        .color(rail_fg),
-                                                )
-                                                .fill(BG_CELL)
-                                                .stroke(Stroke::new(1.0_f32, BORDER_GRID))
-                                                .corner_radius(CornerRadius::same(4)),
-                                            )
-                                            .on_hover_text(rail_tip)
-                                            .clicked()
-                                        {
-                                            if in_focus_canvas {
-                                                self.right_rail_pinned_in_focus =
-                                                    !self.right_rail_pinned_in_focus;
-                                            } else {
-                                                self.right_rail_hidden_in_normal =
-                                                    !self.right_rail_hidden_in_normal;
-                                            }
-                                        }
-                                    }
                                 });
                             },
                         );
@@ -3004,8 +2940,9 @@ impl ControlApp {
                 });
             });
 
-        // ── Right Telemetry & Live Signal Rail (auto-hides on Replays & Theater for +268 px canvas!) ──
+        // ── Right Telemetry & Live Signal Rail (collapse/expand handle sits directly on the rail) ─
         if show_rail {
+            let mut collapse_rail = false;
             egui::SidePanel::right("obs_right_rail")
                 .exact_width(268.0)
                 .resizable(false)
@@ -3027,9 +2964,77 @@ impl ControlApp {
                         .id_salt("rail_scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            self.render_right_rail(ui, status);
+                            collapse_rail = self.render_right_rail(ui, status, can_show_rail);
                         });
                 });
+            if collapse_rail {
+                if in_focus_canvas {
+                    self.right_rail_pinned_in_focus = false;
+                } else {
+                    self.right_rail_hidden_in_normal = true;
+                }
+            }
+        } else if can_show_rail {
+            let mut expand_rail = false;
+            egui::SidePanel::right("obs_right_rail_collapsed")
+                .exact_width(34.0)
+                .resizable(false)
+                .frame(
+                    Frame::NONE
+                        .fill(BG_OBSIDIAN)
+                        .inner_margin(Margin::symmetric(5, 10)),
+                )
+                .show(ctx, |ui| {
+                    let r = ui.max_rect();
+                    ui.painter().line_segment(
+                        [
+                            pos2(r.left() - 5.0, r.top() - 10.0),
+                            pos2(r.left() - 5.0, r.bottom() + 10.0),
+                        ],
+                        Stroke::new(1.0_f32, BORDER_GRID),
+                    );
+                    let rail_tip = format!(
+                        "Buffer {} / {} ({:.1} MB) · CPU {:.1}% · RAM {:.0}M · VRAM {:.0}M\nClick to expand Buffer sidebar",
+                        format_mm_ss(status.buffered_secs as u16),
+                        format_mm_ss(status.target_lookback_secs),
+                        status.buffer_mb,
+                        status.cpu_pct,
+                        status.ram_mb,
+                        status.vram_mb,
+                    );
+                    let rail_fg = if status.replay_buffering {
+                        EMERALD
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    ui.vertical_centered(|ui| {
+                        if ui
+                            .add_sized(
+                                vec2(24.0, 26.0),
+                                egui::Button::new(
+                                    RichText::new("◀")
+                                        .font(FontId::monospace(9.5))
+                                        .strong()
+                                        .color(rail_fg),
+                                )
+                                .fill(BG_CELL)
+                                .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .on_hover_text(rail_tip)
+                            .clicked()
+                        {
+                            expand_rail = true;
+                        }
+                    });
+                });
+            if expand_rail {
+                if in_focus_canvas {
+                    self.right_rail_pinned_in_focus = true;
+                } else {
+                    self.right_rail_hidden_in_normal = false;
+                }
+            }
         }
 
         // ── Main Content Canvas (with architectural dot grid, zero inline banner clutter) ──

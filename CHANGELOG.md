@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updated desktop app icon (`crates/replay-app/assets/wisp_icon.ico`) and in-app brand mark (`crates/replay-ui/assets/wisp_logo.png`) to match the `wispreplay.com` dark-background rounded icon across the executable, taskbar, system tray, and installers.
+- Moved the Telemetry / Replay Buffer rail collapse button (`▶`) out of the top titlebar next to `LIVE | OFF` and anchored it directly onto the Replay Buffer sidebar header (with a slim right-edge `◀` expand strip when collapsed).
+- Set explicit Wisp branding (`username: "Wisp Releases"` and `avatar_url: "https://wispreplay.com/icon-512.png"`, overridable via `DISCORD_WEBHOOK_USERNAME` / `DISCORD_WEBHOOK_AVATAR_URL`) on Discord release webhook announcements.
 - Aligned *Library → Cloud*, *Clip Editor*, *Montages*, *Settings → Games*, and *Settings → Auto-Clips* copy and badges (`NOT INTEGRATED` / `PLANNED` / `BETA`) with currently shipped features — clarifying that Wisp Cloud is not integrated yet while 1-click Copy for Discord (`< 10 / 25 / 50 / 100 MB`), lossless trimming, and 7-track audio remixing are live today in *Library → Clips* with direct jump buttons.
 - Renamed the prerelease updater track from `Beta` / `Public Preview` to `Nightly` (`UpdateTrack::Nightly`, keeping backwards-compatible serde aliases for `beta` and `preview` in existing `config.toml` files).
 - Standardized Windows PE `ProductName` (`Wisp Replay`) and `WISP_SETUP_VERSION`-aware `ProductVersion` across `wisp.exe`, `wisp-maintenance.exe`, and `wisp-setup.exe`.

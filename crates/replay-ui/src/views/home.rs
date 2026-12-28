@@ -515,7 +515,13 @@ impl ControlApp {
         }
     }
 
-    pub(crate) fn render_right_rail(&self, ui: &mut egui::Ui, status: &EngineStatus) {
+    pub(crate) fn render_right_rail(
+        &self,
+        ui: &mut egui::Ui,
+        status: &EngineStatus,
+        can_collapse: bool,
+    ) -> bool {
+        let mut collapse_clicked = false;
         let rail_w = ui.available_width();
         ui.set_max_width(rail_w);
 
@@ -566,6 +572,36 @@ impl ControlApp {
         ui.horizontal(|ui| {
             mono_label(ui, "REPLAY BUFFER");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if can_collapse {
+                    let collapse_tip = format!(
+                        "Buffer {} / {} ({:.1} MB) · CPU {:.1}% · RAM {:.0}M · VRAM {:.0}M\nClick to hide Buffer sidebar",
+                        format_mm_ss(status.buffered_secs as u16),
+                        format_mm_ss(status.target_lookback_secs),
+                        status.buffer_mb,
+                        status.cpu_pct,
+                        status.ram_mb,
+                        status.vram_mb,
+                    );
+                    if ui
+                        .add_sized(
+                            vec2(22.0, 20.0),
+                            egui::Button::new(
+                                RichText::new("▶")
+                                    .font(FontId::monospace(8.5))
+                                    .strong()
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .fill(BG_CELL)
+                            .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+                            .corner_radius(CornerRadius::same(3)),
+                        )
+                        .on_hover_text(collapse_tip)
+                        .clicked()
+                    {
+                        collapse_clicked = true;
+                    }
+                    ui.add_space(4.0);
+                }
                 let (dot_color, bg, border, text) = match &status.state {
                     EngineState::Running if status.replay_buffering => {
                         (EMERALD, EMERALD_BG, EMERALD_BORDER, "LIVE")
@@ -776,5 +812,7 @@ impl ControlApp {
         spec_row(ui, "SAVE KEY", &hk_str, hk_color);
         spec_row(ui, "REC KEY", &rec_hk_str, rec_hk_color);
         spec_row(ui, "OVERLAY", &ov_str, ov_color);
+
+        collapse_clicked
     }
 }

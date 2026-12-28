@@ -2657,18 +2657,20 @@ fn classify_analytics_row_action(
     installed: Option<&wisp_ipc::DiscoveredExtension>,
     account: &AccountAddonSnapshot,
 ) -> AnalyticsRowAction {
-    let remote_ver = account
+    let raw_remote_ver = account
         .addon_version
         .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let display_remote_ver = raw_remote_ver
         .map(normalize_extension_version)
         .filter(|v| !v.is_empty());
 
     if let Some(ext) = installed {
-        let installed_ver = normalize_extension_version(&ext.manifest.version);
         if !ext.protocol_compatible {
             if account.beta_approved && account.addon_available {
                 return AnalyticsRowAction::Update {
-                    target_version: remote_ver.unwrap_or("latest").to_string(),
+                    target_version: display_remote_ver.unwrap_or("latest").to_string(),
                     can_open: false,
                 };
             }
@@ -2684,11 +2686,11 @@ fn classify_analytics_row_action(
 
         if account.beta_approved
             && account.addon_available
-            && let Some(rv) = remote_ver
-            && is_newer_extension_version(installed_ver, rv)
+            && let Some(raw_rv) = raw_remote_ver
+            && is_newer_extension_version(&ext.manifest.version, raw_rv)
         {
             return AnalyticsRowAction::Update {
-                target_version: rv.to_string(),
+                target_version: normalize_extension_version(raw_rv).to_string(),
                 can_open: true,
             };
         }
@@ -2713,7 +2715,7 @@ fn classify_analytics_row_action(
     if account.beta_approved {
         return if account.addon_available {
             AnalyticsRowAction::Install {
-                target_version: remote_ver.unwrap_or("beta").to_string(),
+                target_version: display_remote_ver.unwrap_or("beta").to_string(),
             }
         } else {
             AnalyticsRowAction::Unavailable

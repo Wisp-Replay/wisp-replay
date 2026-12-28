@@ -2495,6 +2495,97 @@ fn normalize_extension_version(raw: &str) -> &str {
     raw.trim().trim_start_matches(['v', 'V'])
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExtensionSemVer<'a> {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    pre: Option<&'a str>,
+}
+
+fn parse_extension_semver(raw: &str) -> Option<ExtensionSemVer<'_>> {
+    let normalized = normalize_extension_version(raw);
+    if normalized.is_empty() {
+        return None;
+    }
+    // SemVer 2.0.0 §10: build metadata (`+...`) is ignored when determining precedence.
+    let without_build = match normalized.split_once('+') {
+        Some((before, build)) if !build.is_empty() => before,
+        Some(_) => return None,
+        None => normalized,
+    };
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() && !p.split('.').any(str::is_empty) => (c, Some(p)),
+        Some(_) => return None,
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ExtensionSemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+fn compare_extension_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ap), Some(bp)) => {
+                if ap == bp {
+                    continue;
+                }
+                let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => ap.cmp(bp),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` strictly when `remote` is a newer SemVer 2.0.0 version than `installed`.
+/// Fails closed (`false`) if either side is not a valid SemVer string so downgrades or
+/// unparseable versions never falsely promote an Update action.
+fn is_newer_extension_version(installed: &str, remote: &str) -> bool {
+    use std::cmp::Ordering;
+
+    let (Some(cur), Some(cand)) = (
+        parse_extension_semver(installed),
+        parse_extension_semver(remote),
+    ) else {
+        return false;
+    };
+    let core = (cur.major, cur.minor, cur.patch).cmp(&(cand.major, cand.minor, cand.patch));
+    if core != Ordering::Equal {
+        return core == Ordering::Less;
+    }
+    match (cur.pre, cand.pre) {
+        (None, None) => false,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (Some(ap), Some(bp)) => compare_extension_prerelease(ap, bp) == Ordering::Less,
+    }
+}
+
 fn format_extension_capabilities(capabilities: &[String]) -> String {
     let mut labels = Vec::new();
     for cap in capabilities {
@@ -2545,7 +2636,7 @@ fn classify_analytics_row_action(
         if account.beta_approved
             && account.addon_available
             && let Some(rv) = remote_ver
-            && rv != installed_ver
+            && is_newer_extension_version(installed_ver, rv)
         {
             return AnalyticsRowAction::Update {
                 target_version: rv.to_string(),
@@ -2732,6 +2823,84 @@ mod extensions_tab_tests {
             AnalyticsRowAction::Update {
                 target_version: "0.1.0-beta.3".to_string(),
                 can_open: true,
+            }
+        );
+
+        let account_beta10 = AccountAddonSnapshot {
+            addon_version: Some("0.1.0-beta.10".to_string()),
+            ..account.clone()
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &account_beta10),
+            AnalyticsRowAction::Update {
+                target_version: "0.1.0-beta.10".to_string(),
+                can_open: true,
+            }
+        );
+
+        let account_stable = AccountAddonSnapshot {
+            addon_version: Some("0.1.0".to_string()),
+            ..account
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &account_stable),
+            AnalyticsRowAction::Update {
+                target_version: "0.1.0".to_string(),
+                can_open: true,
+            }
+        );
+    }
+
+    #[test]
+    fn installed_newer_than_remote_does_not_prompt_downgrade_update() {
+        let ext = fake_analytics_ext("0.1.0-beta.2", true);
+        let older_remote = AccountAddonSnapshot {
+            signed_in: true,
+            access_checked: true,
+            beta_approved: true,
+            addon_available: true,
+            addon_version: Some("0.1.0-beta.1".to_string()),
+            ..AccountAddonSnapshot::default()
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &older_remote),
+            AnalyticsRowAction::Open {
+                can_reinstall: true
+            }
+        );
+
+        let ext_beta10 = fake_analytics_ext("0.1.0-beta.10", true);
+        let remote_beta2 = AccountAddonSnapshot {
+            addon_version: Some("0.1.0-beta.2".to_string()),
+            ..older_remote.clone()
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext_beta10), &remote_beta2),
+            AnalyticsRowAction::Open {
+                can_reinstall: true
+            }
+        );
+
+        let ext_stable = fake_analytics_ext("0.1.0", true);
+        let remote_pre = AccountAddonSnapshot {
+            addon_version: Some("0.1.0-beta.9".to_string()),
+            ..older_remote.clone()
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext_stable), &remote_pre),
+            AnalyticsRowAction::Open {
+                can_reinstall: true
+            }
+        );
+
+        let remote_invalid = AccountAddonSnapshot {
+            addon_version: Some("not-a-semver".to_string()),
+            ..older_remote
+        };
+        assert_eq!(
+            classify_analytics_row_action(Some(&ext), &remote_invalid),
+            AnalyticsRowAction::Open {
+                can_reinstall: true
             }
         );
     }

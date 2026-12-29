@@ -5,8 +5,9 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use windows::Win32::Foundation::{COLORREF, CloseHandle, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
@@ -16,7 +17,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
+    GetCurrentThread, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, ProcessPowerThrottling,
+    QueryFullProcessImageNameW, SetProcessInformation, SetThreadPriority, SetWaitableTimer,
+    THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
@@ -486,4 +492,89 @@ pub(crate) fn is_valorant_window(hwnd: HWND) -> bool {
 pub(crate) fn is_valorant_foreground() -> bool {
     // SAFETY: Standard read-only Win32 foreground window query.
     is_valorant_window(unsafe { GetForegroundWindow() })
+}
+
+/// Opt out of Windows 11 background timer-resolution throttling
+/// (`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`) so the system-tray recorder daemon and
+/// clip player keep sub-millisecond timer pacing even while a fullscreen game owns the foreground.
+pub(crate) fn disable_background_timer_throttling() {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // SAFETY: Standard Win32 process power-throttling opt-out on our own process handle;
+    // safely ignored on Windows 10 builds that do not implement this control flag.
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+/// Raise the current thread's Win32 scheduling priority to `ABOVE_NORMAL` so 120–160 FPS video
+/// encoding is not starved when a game saturates CPU cores.
+pub(crate) fn elevate_current_thread_priority() {
+    // SAFETY: Raises only our own current thread's scheduling priority one step.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+/// Reusable Windows 10/11 high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+/// for sub-millisecond pacing (120–240 FPS playback without 15.6 ms timer quantization).
+pub(crate) struct HighResWaitableTimer {
+    handle: Option<HANDLE>,
+}
+
+impl HighResWaitableTimer {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        // SAFETY: Creates an unnamed anonymous high-resolution waitable timer owned by `self`.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok()
+        .filter(|h| !h.is_invalid() && !h.0.is_null());
+        Self { handle }
+    }
+
+    /// Sleep accurately for `duration` using the high-resolution waitable timer when available.
+    pub(crate) fn sleep(&self, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        if let Some(handle) = self.handle {
+            // Negative value specifies a relative due time in 100-nanosecond intervals.
+            let hns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due_time = -hns;
+            // SAFETY: Valid owned waitable timer handle and stack `i64` due-time pointer.
+            if unsafe { SetWaitableTimer(handle, &due_time, 0, None, None, false) }.is_ok() {
+                unsafe {
+                    let _ = WaitForSingleObject(handle, INFINITE);
+                }
+                return;
+            }
+        }
+        std::thread::sleep(duration);
+    }
+}
+
+impl Drop for HighResWaitableTimer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: Closes the timer handle created in `HighResWaitableTimer::new`.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
 }

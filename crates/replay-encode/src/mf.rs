@@ -23,28 +23,29 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
-    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-    ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult,
-    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTrackedSample,
-    IMFTransform, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
-    MF_E_INVALIDMEDIATYPE, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
-    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateTrackedSample, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_NOSOCKET,
-    MFSampleExtension_CleanPoint, MFSampleExtension_DecodeTimestamp, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
-    MFVideoPrimaries_BT2020, MFVideoTransFunc_2084, MFVideoTransferMatrix_BT709,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFDXGIDeviceManager,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTrackedSample, IMFTransform,
+    METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_INVALIDMEDIATYPE,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateTrackedSample,
+    MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint,
+    MFSampleExtension_DecodeTimestamp, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020,
+    MFVideoTransFunc_709, MFVideoTransFunc_2084, MFVideoTransferMatrix_BT709,
     MFVideoTransferMatrix_BT2020_10, eAVEncAV1VProfile_Main_420_8, eAVEncAV1VProfile_Main_420_10,
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
     eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
@@ -155,6 +156,12 @@ pub trait VideoEncoder {
 
     /// Drain any compressed video packets ready so far into `out`.
     fn drain_packets(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), EncodeError>;
+
+    /// Flush any pipelined in-flight frames into `out` without ending the stream (used right
+    /// before snapping a live replay clip so the final captured frame is always included).
+    fn flush_pending(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), EncodeError> {
+        self.drain_packets(out)
+    }
 
     /// Signal end-of-stream, drain all buffered hardware encoder packets, and return the AVC config.
     fn finish(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<AvcCodecConfig, EncodeError>;
@@ -1625,14 +1632,12 @@ fn build_video_media_type(
                             mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)
                         })
                         .and_then(|()| {
-                            if hdr_10bit {
-                                mt.SetUINT32(
-                                    &MF_MT_TRANSFER_FUNCTION,
-                                    MFVideoTransFunc_2084.0 as u32,
-                                )
+                            let transfer = if hdr_10bit {
+                                MFVideoTransFunc_2084.0 as u32
                             } else {
-                                Ok(())
-                            }
+                                MFVideoTransFunc_709.0 as u32
+                            };
+                            mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer)
                         })
                 } else {
                     Ok(())
@@ -1881,6 +1886,13 @@ fn configure_codec_api(
             u32::from(settings.smart_bitrate_quality.encoder_quality()),
             "Quality",
         );
+        let vbv_bytes = (peak_bitrate_bps.saturating_mul(2) / 8).max(65_536);
+        acc.buffer_size_accepted = set_codec_u32(
+            &codec,
+            &CODECAPI_AVEncCommonBufferSize,
+            vbv_bytes,
+            "BufferSize(SmartVBR)",
+        );
     } else {
         match settings.rate_control {
             RateControlMode::Vbr => {
@@ -1896,6 +1908,13 @@ fn configure_codec_api(
                     bitrate_bps,
                     "MeanBitRate",
                 );
+                let vbv_bytes = (bitrate_bps.saturating_mul(2) / 8).max(65_536);
+                acc.buffer_size_accepted = set_codec_u32(
+                    &codec,
+                    &CODECAPI_AVEncCommonBufferSize,
+                    vbv_bytes,
+                    "BufferSize(VBR)",
+                );
             }
             RateControlMode::Cbr | RateControlMode::QualityVbr { .. } => {
                 acc.rate_control_mode_accepted = set_codec_u32(
@@ -1910,12 +1929,42 @@ fn configure_codec_api(
                     bitrate_bps,
                     "MeanBitRate",
                 );
+                let vbv_bytes = (bitrate_bps / 8).max(65_536);
+                acc.buffer_size_accepted = set_codec_u32(
+                    &codec,
+                    &CODECAPI_AVEncCommonBufferSize,
+                    vbv_bytes,
+                    "BufferSize(CBR)",
+                );
             }
         }
     }
 
+    let q_vs_speed = if settings.fps > 120 { 55 } else { 70 };
+    let _ = set_codec_u32(
+        &codec,
+        &CODECAPI_AVEncCommonQualityVsSpeed,
+        q_vs_speed,
+        "QualityVsSpeed",
+    );
     let _ = set_codec_u32(&codec, &CODECAPI_AVEncMPVGOPSize, gop_frames, "MPVGOPSize");
-    let _ = set_codec_bool(&codec, &CODECAPI_AVLowLatencyMode, true, "LowLatencyMode");
+    // Enforce zero B-frames (`ctts`-free lossless trimming). Only fall back to `AVLowLatencyMode`
+    // (which restricts multi-ref search & compression quality on AMD/Intel MFTs) if the driver
+    // refuses to confirm `DefaultBPictureCount == 0`.
+    let b_set = set_codec_u32(
+        &codec,
+        &CODECAPI_AVEncMPVDefaultBPictureCount,
+        0,
+        "DefaultBPictureCount(0)",
+    );
+    acc.zero_b_frames_accepted =
+        b_set && verify_codec_u32(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    let _ = set_codec_bool(
+        &codec,
+        &CODECAPI_AVLowLatencyMode,
+        !acc.zero_b_frames_accepted,
+        "LowLatencyMode",
+    );
     acc
 }
 
@@ -2076,6 +2125,9 @@ mod tests {
 
     #[test]
     fn tracked_surface_pool_never_reuses_held_samples_until_released() {
+        let _gpu_guard = crate::GPU_ENCODER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _com = replay_capture::WinRtGuard::init_mta();
         let Ok(_mf) = MfGuard::startup() else {
             return;

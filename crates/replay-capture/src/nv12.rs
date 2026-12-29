@@ -1,5 +1,6 @@
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use replay_core::FrameMeta;
 use windows::Win32::Foundation::RECT;
@@ -9,11 +10,12 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
-    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Resource,
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -51,10 +53,21 @@ impl YuvOutputFormat {
     }
 }
 
+/// Query the actual hardware dimensions `(width, height)` of an `ID3D11Texture2D` via `GetDesc`.
+#[must_use]
+pub fn texture_dimensions(texture: &ID3D11Texture2D) -> (u32, u32) {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `texture` is a valid live `ID3D11Texture2D`; `GetDesc` writes to our stack struct.
+    unsafe {
+        texture.GetDesc(&mut desc);
+    }
+    (desc.Width, desc.Height)
+}
+
 /// GPU-only BGRA/FP16 -> NV12/P010 color converter and hardware scaler using `ID3D11VideoProcessor`.
 ///
 /// Allocates a fixed ring of NV12 or P010 `ID3D11Texture2D` surfaces once on the shared `ID3D11Device`,
-/// caches `ID3D11VideoProcessorInputView`s for the double-buffered handoff textures (avoiding
+/// caches `ID3D11VideoProcessorInputView`s for the triple-buffered handoff textures (avoiding
 /// per-frame COM kernel allocations/frees), scales cleanly in a single GPU pass when output
 /// dimensions differ from capture dimensions, and performs zero CPU pixel copies on the hot path.
 pub struct GpuColorConverter {
@@ -64,12 +77,18 @@ pub struct GpuColorConverter {
     processor: ID3D11VideoProcessor,
     nv12_textures: Vec<ID3D11Texture2D>,
     output_views: Vec<ID3D11VideoProcessorOutputView>,
-    /// Cached `(texture_raw_ptr, retained_texture, input_view)` entries (typically 2 entries).
-    cached_input_views: Vec<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
+    /// Cached `(texture_raw_ptr, retained_texture, input_view, tex_width, tex_height)` entries.
+    cached_input_views: Vec<(
+        usize,
+        ID3D11Texture2D,
+        ID3D11VideoProcessorInputView,
+        u32,
+        u32,
+    )>,
     input_size: (u32, u32),
     last_input_format: Option<DXGI_FORMAT>,
     next_slot: usize,
-    last_converted: Option<(u64, usize)>,
+    last_converted: Option<(u64, (u32, u32), usize)>,
     output_frame_index: u32,
 }
 
@@ -170,7 +189,16 @@ impl GpuColorConverter {
                     source,
                 })?;
 
-        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+        // Prefer `OPTIMAL_QUALITY` when scaling (crisp 4K -> 1440p/1080p/720p and
+        // 1440p -> 1080p/720p downscaling) and `PLAYBACK_NORMAL` for 1:1 color conversion
+        // (lower GPU cost at 1440p160), falling back seamlessly if a driver rejects it.
+        let is_scaling = in_w != even_w || in_h != even_h;
+        let preferred_usage = if is_scaling {
+            D3D11_VIDEO_USAGE_OPTIMAL_QUALITY
+        } else {
+            D3D11_VIDEO_USAGE_PLAYBACK_NORMAL
+        };
+        let mut content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL {
                 Numerator: fps.max(1),
@@ -184,15 +212,23 @@ impl GpuColorConverter {
             },
             OutputWidth: even_w,
             OutputHeight: even_h,
-            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            Usage: preferred_usage,
         };
 
         // SAFETY: `content_desc` is a valid stack descriptor for progressive 4:2:0 video processing.
-        let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }
-            .map_err(|source| CaptureError::Win32 {
-                context: "ID3D11VideoDevice::CreateVideoProcessorEnumerator",
-                source,
-            })?;
+        let enumerator = match unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }
+        {
+            Ok(e) => e,
+            Err(_) => {
+                content_desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+                unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }.map_err(
+                    |source| CaptureError::Win32 {
+                        context: "ID3D11VideoDevice::CreateVideoProcessorEnumerator",
+                        source,
+                    },
+                )?
+            }
+        };
 
         // SAFETY: `enumerator` was just created on `video_device`.
         let processor =
@@ -203,8 +239,8 @@ impl GpuColorConverter {
                 }
             })?;
 
-        // Set explicit source/destination/target rects so GPU scaling works consistently across
-        // NVIDIA, AMD, and Intel drivers whenever output resolution differs from capture size.
+        // Set explicit source/destination/target rects and disable driver auto-processing
+        // (denoise/dynamic-contrast/edge-enhancement TV filters that blur sharp PC game text/HUD).
         let src_rect = RECT {
             left: 0,
             top: 0,
@@ -219,6 +255,12 @@ impl GpuColorConverter {
         };
         // SAFETY: `processor` belongs to `video_device`/`video_context`; RECTs are valid stack values.
         unsafe {
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
             video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
@@ -332,29 +374,14 @@ impl GpuColorConverter {
             .is_ok_and(|flags| (flags & (D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32)) != 0)
     }
 
-    fn get_or_create_input_view(
-        &mut self,
-        bgra_texture: &ID3D11Texture2D,
-    ) -> Result<ID3D11VideoProcessorInputView, CaptureError> {
-        let key = bgra_texture.as_raw() as usize;
-        if let Some((_, _, view)) = self.cached_input_views.iter().find(|(k, _, _)| *k == key) {
-            return Ok(view.clone());
-        }
-
-        // If a captured window resized dynamically, update the video processor's source rect
-        // once when the new BGRA handoff texture is first encountered.
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `bgra_texture` is a valid D3D11 texture; `GetDesc` writes to a stack struct.
-        unsafe {
-            bgra_texture.GetDesc(&mut desc);
-        }
-        if desc.Width > 0 && desc.Height > 0 && (desc.Width, desc.Height) != self.input_size {
-            self.input_size = (desc.Width, desc.Height);
+    fn update_source_rect(&mut self, eff_src: (u32, u32)) {
+        if eff_src.0 > 0 && eff_src.1 > 0 && eff_src != self.input_size {
+            self.input_size = eff_src;
             let src_rect = RECT {
                 left: 0,
                 top: 0,
-                right: desc.Width as i32,
-                bottom: desc.Height as i32,
+                right: eff_src.0 as i32,
+                bottom: eff_src.1 as i32,
             };
             // SAFETY: Updates source scaling rect on our active `ID3D11VideoProcessor`.
             unsafe {
@@ -366,6 +393,39 @@ impl GpuColorConverter {
                 );
             }
         }
+    }
+
+    fn get_or_create_input_view(
+        &mut self,
+        bgra_texture: &ID3D11Texture2D,
+        source_size: Option<(u32, u32)>,
+    ) -> Result<(ID3D11VideoProcessorInputView, (u32, u32)), CaptureError> {
+        let key = bgra_texture.as_raw() as usize;
+        if let Some((_, _, view, tex_w, tex_h)) = self
+            .cached_input_views
+            .iter()
+            .find(|(k, _, _, _, _)| *k == key)
+            .cloned()
+        {
+            let eff_src = match source_size {
+                Some((cw, ch)) if cw > 0 && ch > 0 => (cw.min(tex_w), ch.min(tex_h)),
+                _ => (tex_w, tex_h),
+            };
+            self.update_source_rect(eff_src);
+            return Ok((view, eff_src));
+        }
+
+        // Query actual hardware dimensions and format for newly encountered textures.
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `bgra_texture` is a valid D3D11 texture; `GetDesc` writes to a stack struct.
+        unsafe {
+            bgra_texture.GetDesc(&mut desc);
+        }
+        let eff_src = match source_size {
+            Some((cw, ch)) if cw > 0 && ch > 0 => (cw.min(desc.Width), ch.min(desc.Height)),
+            _ => (desc.Width, desc.Height),
+        };
+        self.update_source_rect(eff_src);
 
         // Automatically match stream input color space to the arriving texture format
         // (scRGB linear FP16 for HDR WGC, PQ RGB10A2, NV12 BT.709, P010 BT.2020 PQ, or sRGB BGRA8).
@@ -427,9 +487,14 @@ impl GpuColorConverter {
         if self.cached_input_views.len() >= 4 {
             self.cached_input_views.remove(0);
         }
-        self.cached_input_views
-            .push((key, bgra_texture.clone(), in_view.clone()));
-        Ok(in_view)
+        self.cached_input_views.push((
+            key,
+            bgra_texture.clone(),
+            in_view.clone(),
+            desc.Width,
+            desc.Height,
+        ));
+        Ok((in_view, eff_src))
     }
 
     /// Convert a BGRA `ID3D11Texture2D` into the next NV12 `ID3D11Texture2D` in the GPU ring.
@@ -437,7 +502,16 @@ impl GpuColorConverter {
         &mut self,
         bgra_texture: &ID3D11Texture2D,
     ) -> Result<ID3D11Texture2D, CaptureError> {
-        let in_view = self.get_or_create_input_view(bgra_texture)?;
+        self.convert_bgra_to_nv12_with_source_rect(bgra_texture, None)
+            .map(|(tex, _)| tex)
+    }
+
+    fn convert_bgra_to_nv12_with_source_rect(
+        &mut self,
+        bgra_texture: &ID3D11Texture2D,
+        source_size: Option<(u32, u32)>,
+    ) -> Result<(ID3D11Texture2D, (u32, u32)), CaptureError> {
+        let (in_view, eff_src) = self.get_or_create_input_view(bgra_texture, source_size)?;
 
         let slot = self.next_slot;
         self.next_slot = (self.next_slot + 1) % self.nv12_textures.len();
@@ -471,7 +545,7 @@ impl GpuColorConverter {
         })?;
 
         self.output_frame_index = self.output_frame_index.wrapping_add(1);
-        Ok(self.nv12_textures[slot].clone())
+        Ok((self.nv12_textures[slot].clone(), eff_src))
     }
 
     /// Convert a BGRA `ID3D11Texture2D` into NV12, or reuse the already-converted GPU NV12
@@ -482,14 +556,33 @@ impl GpuColorConverter {
         bgra_texture: &ID3D11Texture2D,
         frame_index: u64,
     ) -> Result<ID3D11Texture2D, CaptureError> {
-        if let Some((last_idx, last_slot)) = self.last_converted
+        self.convert_bgra_to_nv12_for_frame_with_source_rect(bgra_texture, frame_index, None)
+    }
+
+    /// Convert a BGRA `ID3D11Texture2D` into NV12 using an explicit active `source_size`
+    /// (clamped to actual `ID3D11Texture2D` dimensions), reusing the cached slot when both
+    /// `frame_index` and active source rect match.
+    pub fn convert_bgra_to_nv12_for_frame_with_source_rect(
+        &mut self,
+        bgra_texture: &ID3D11Texture2D,
+        frame_index: u64,
+        source_size: Option<(u32, u32)>,
+    ) -> Result<ID3D11Texture2D, CaptureError> {
+        let tex_dims = texture_dimensions(bgra_texture);
+        let eff_src = match source_size {
+            Some((cw, ch)) if cw > 0 && ch > 0 => (cw.min(tex_dims.0), ch.min(tex_dims.1)),
+            _ => tex_dims,
+        };
+        if let Some((last_idx, last_src, last_slot)) = self.last_converted
             && last_idx == frame_index
+            && last_src == eff_src
         {
             return Ok(self.nv12_textures[last_slot].clone());
         }
         let slot = self.next_slot;
-        let tex = self.convert_bgra_to_nv12(bgra_texture)?;
-        self.last_converted = Some((frame_index, slot));
+        let (tex, used_src) =
+            self.convert_bgra_to_nv12_with_source_rect(bgra_texture, Some(eff_src))?;
+        self.last_converted = Some((frame_index, used_src, slot));
         Ok(tex)
     }
 }
@@ -506,20 +599,59 @@ unsafe impl<T: Interface> Send for SendD3d<T> {}
 struct LatestFrameInner {
     device: SendD3d<ID3D11Device>,
     context: SendD3d<ID3D11DeviceContext>,
-    // Two alternating GPU-local handoff textures (BGRA8 SDR or RGBA16F HDR) so the encoder
-    // thread can safely read the committed slot while WGC copies the next arriving frame.
-    slots: [Option<SendD3d<ID3D11Texture2D>>; 2],
+    // Triple-buffered GPU-local handoff textures (BGRA8 SDR or RGBA16F HDR): at most 1 slot is
+    // published as `active_slot` and at most 1 slot is `pinned_slot` (actively read by the encoder
+    // or VideoProcessor), so WGC always has a guaranteed-free 3rd slot with zero overwrite races
+    // and zero stalling even at 160–360 Hz capture rates.
+    slots: [Option<SendD3d<ID3D11Texture2D>>; 3],
     slot_size: (u32, u32),
     slot_format: DXGI_FORMAT,
     active_slot: usize,
+    pinned_slot: Option<usize>,
     latest_meta: Option<FrameMeta>,
+    /// Incremented whenever the engine wakes the waiter early (e.g. incoming command/shutdown).
+    wake_generation: u64,
 }
 
-/// Thread-safe handle for reading the latest GPU-resident BGRA texture captured by WGC
+/// RAII lease pinning one GPU texture slot in [`LatestFrameSlot`] so WGC can never overwrite
+/// the surface while `GpuColorConverter` or the hardware encoder is reading from it.
+pub struct PinnedGpuFrame {
+    texture: ID3D11Texture2D,
+    meta: FrameMeta,
+    slot_idx: usize,
+    inner: Arc<Mutex<LatestFrameInner>>,
+}
+
+impl PinnedGpuFrame {
+    #[must_use]
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
+
+    #[must_use]
+    pub const fn meta(&self) -> FrameMeta {
+        self.meta
+    }
+}
+
+impl Drop for PinnedGpuFrame {
+    fn drop(&mut self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.pinned_slot == Some(self.slot_idx) {
+            guard.pinned_slot = None;
+        }
+    }
+}
+
+/// Thread-safe handle for reading or awaiting the latest GPU-resident BGRA texture captured by WGC
 /// without stalling the WGC `FrameArrived` callback or performing CPU copies.
 #[derive(Clone)]
 pub struct LatestFrameSlot {
     inner: Arc<Mutex<LatestFrameInner>>,
+    frame_notify: Arc<Condvar>,
 }
 
 impl LatestFrameSlot {
@@ -528,17 +660,24 @@ impl LatestFrameSlot {
         let inner = Arc::new(Mutex::new(LatestFrameInner {
             device: SendD3d(d3d11.device().clone()),
             context: SendD3d(d3d11.immediate_context().clone()),
-            slots: [None, None],
+            slots: [None, None, None],
             slot_size: (0, 0),
             slot_format: DXGI_FORMAT_B8G8R8A8_UNORM,
             active_slot: 0,
+            pinned_slot: None,
             latest_meta: None,
+            wake_generation: 0,
         }));
+        let frame_notify = Arc::new(Condvar::new());
         Ok((
             Self {
                 inner: Arc::clone(&inner),
+                frame_notify: Arc::clone(&frame_notify),
             },
-            LatestFrameTap { inner },
+            LatestFrameTap {
+                inner,
+                frame_notify,
+            },
         ))
     }
 
@@ -556,12 +695,78 @@ impl LatestFrameSlot {
         };
         Ok(Some((tex_ref.0.clone(), meta)))
     }
+
+    /// Pin and return the latest GPU texture slot so WGC cannot overwrite it until the returned
+    /// [`PinnedGpuFrame`] guard is dropped.
+    pub fn pin_latest(&self) -> Result<Option<PinnedGpuFrame>, CaptureError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(meta) = guard.latest_meta else {
+            return Ok(None);
+        };
+        let slot_idx = guard.active_slot;
+        let Some(texture) = guard.slots[slot_idx].as_ref().map(|t| t.0.clone()) else {
+            return Ok(None);
+        };
+        guard.pinned_slot = Some(slot_idx);
+        Ok(Some(PinnedGpuFrame {
+            texture,
+            meta,
+            slot_idx,
+            inner: Arc::clone(&self.inner),
+        }))
+    }
+
+    /// Block until a WGC frame newer than `last_frame_index` arrives (or `timeout` elapses).
+    /// Returns `true` if a newer frame is immediately available.
+    #[must_use]
+    pub fn wait_for_new_frame(&self, last_frame_index: Option<u64>, timeout: Duration) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .latest_meta
+            .is_some_and(|m| Some(m.frame_index) != last_frame_index)
+        {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let start_wake_gen = guard.wake_generation;
+        let (guard, _) = self
+            .frame_notify
+            .wait_timeout_while(guard, timeout, |g| {
+                g.wake_generation == start_wake_gen
+                    && g.latest_meta
+                        .is_none_or(|m| Some(m.frame_index) == last_frame_index)
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .latest_meta
+            .is_some_and(|m| Some(m.frame_index) != last_frame_index)
+    }
+
+    /// Wake any thread currently blocked in [`Self::wait_for_new_frame`].
+    pub fn wake_waiter(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.wake_generation = guard.wake_generation.wrapping_add(1);
+        drop(guard);
+        self.frame_notify.notify_all();
+    }
 }
 
 /// [`GpuFrameTap`] implementation that performs a pure GPU-to-GPU `CopyResource` into a
-/// double-buffered BGRA texture slot and returns immediately so WGC never stalls.
+/// triple-buffered BGRA texture slot and notifies the encoder thread immediately so WGC never stalls.
 pub struct LatestFrameTap {
     inner: Arc<Mutex<LatestFrameInner>>,
+    frame_notify: Arc<Condvar>,
 }
 
 impl GpuFrameTap for LatestFrameTap {
@@ -581,11 +786,10 @@ impl GpuFrameTap for LatestFrameTap {
             return;
         }
 
-        // Reallocate the 2 GPU handoff slots only on initial frame, format switch, or resize.
+        // Reallocate the 3 GPU handoff slots only on initial frame, format switch, or resize.
         if guard.slot_size != dims
             || guard.slot_format != src_desc.Format
-            || guard.slots[0].is_none()
-            || guard.slots[1].is_none()
+            || guard.slots.iter().any(Option::is_none)
         {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: dims.0,
@@ -603,7 +807,7 @@ impl GpuFrameTap for LatestFrameTap {
                 MiscFlags: 0,
             };
 
-            let mut created: [Option<SendD3d<ID3D11Texture2D>>; 2] = [None, None];
+            let mut created: [Option<SendD3d<ID3D11Texture2D>>; 3] = [None, None, None];
             for slot in &mut created {
                 let mut tex_opt: Option<ID3D11Texture2D> = None;
                 // SAFETY: Valid default-usage GPU texture descriptor matching arriving WGC format.
@@ -625,20 +829,28 @@ impl GpuFrameTap for LatestFrameTap {
             guard.slots = created;
             guard.slot_size = dims;
             guard.slot_format = src_desc.Format;
+            guard.active_slot = 0;
+            guard.pinned_slot = None;
         }
 
-        let back_idx = 1 - guard.active_slot;
+        // Pick a slot that is neither currently published (`active_slot`) nor actively pinned
+        // by the downstream encoder (`pinned_slot`).
+        let back_idx = (0..3)
+            .find(|&idx| idx != guard.active_slot && guard.pinned_slot != Some(idx))
+            .unwrap_or((guard.active_slot + 1) % 3);
         let Some(dst_tex) = guard.slots[back_idx].as_ref().map(|s| s.0.clone()) else {
             return;
         };
 
-        // SAFETY: Both `dst_tex` and `texture` are identical-dimension BGRA textures on the
-        // same multithread-protected D3D11 device; `CopyResource` runs strictly on the GPU.
+        // SAFETY: Both `dst_tex` and `texture` are identical-dimension textures on the same
+        // multithread-protected D3D11 device; `CopyResource` runs strictly on the GPU.
         unsafe {
             guard.context.0.CopyResource(&dst_tex, texture);
         }
 
         guard.active_slot = back_idx;
         guard.latest_meta = Some(*meta);
+        drop(guard);
+        self.frame_notify.notify_all();
     }
 }

@@ -394,6 +394,9 @@ fn main() -> ExitCode {
         eprintln!("Wisp startup refused: {err}");
         return ExitCode::from(err.reason.u8_code());
     }
+    // Opt out of Windows 11 background timer-resolution throttling so tray capture and playback
+    // keep sub-millisecond timing accuracy when a fullscreen game is active.
+    win32_util::disable_background_timer_throttling();
 
     // Ultra-fast isolated child worker modes (pure binary/JSON stdio; zero console/logging noise).
     {

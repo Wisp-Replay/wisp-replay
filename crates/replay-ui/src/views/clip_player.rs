@@ -543,9 +543,18 @@ impl ControlApp {
 
                             ui.add_space(6.0);
                             let mut toggle_play_now = false;
+                            let video_tex = preview
+                                .shared_gpu_frame
+                                .map(|f| {
+                                    (
+                                        SHARED_VIDEO_TEXTURE_ID,
+                                        [f.width as usize, f.height as usize],
+                                    )
+                                })
+                                .or_else(|| preview.texture.as_ref().map(|t| (t.id(), t.size())));
                             let _video_frame_rect = render_preview_video_canvas(
                                 ui,
-                                preview.texture.as_ref(),
+                                video_tex,
                                 snap.is_playing,
                                 snap.error.as_deref(),
                                 video_max_h,
@@ -1510,7 +1519,7 @@ impl ControlApp {
 
 pub(crate) fn render_preview_video_canvas(
     ui: &mut egui::Ui,
-    texture: Option<&TextureHandle>,
+    texture: Option<(TextureId, [usize; 2])>,
     is_playing: bool,
     error: Option<&str>,
     max_height: f32,
@@ -1530,15 +1539,14 @@ pub(crate) fn render_preview_video_canvas(
         painted_video_rect = rect;
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::same(2), BG_OBSIDIAN);
-        if let Some(tex) = texture {
-            let [tw, th] = tex.size();
+        if let Some((tex_id, [tw, th])) = texture {
             let aspect = (tw as f32 / (th.max(1) as f32)).max(0.1);
             let fit_w = (ideal_h * aspect).min(canvas_w);
             let fit_h = (fit_w / aspect).min(ideal_h);
             let img_rect = Rect::from_center_size(rect.center(), vec2(fit_w, fit_h));
             painted_video_rect = img_rect;
             p.image(
-                tex.id(),
+                tex_id,
                 img_rect,
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                 Color32::WHITE,

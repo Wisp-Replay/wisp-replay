@@ -395,6 +395,7 @@ struct HighResTimerGuard {
 impl HighResTimerGuard {
     fn acquire_if(enable: bool) -> Self {
         if enable {
+            crate::win32_util::disable_background_timer_throttling();
             // SAFETY: Paired with `timeEndPeriod(1)` in `Drop`.
             let ok = unsafe { timeBeginPeriod(1) } == 0;
             Self { active: ok }
@@ -575,13 +576,15 @@ struct ActivePipeline {
     backend_capabilities: RuntimeBackendCapabilities,
     performance: PipelinePerformance,
     capture_size: (u32, u32),
+    last_observed_tex_size: (u32, u32),
+    last_observed_meta_size: (u32, u32),
     enc_size: (u32, u32),
     dropped_frames: u64,
-    next_tick: Instant,
-    frame_period: Duration,
     frame_duration_hns: i64,
+    gop_interval_hns: i64,
     last_encoded_frame_index: Option<u64>,
-    last_frame_change_at: Instant,
+    last_encoded_pts_hns: Option<i64>,
+    last_idr_qpc_hns: Option<i64>,
     last_encoded_at: Instant,
     last_telemetry_update: Instant,
     last_os_telemetry_update: Instant,
@@ -789,7 +792,14 @@ impl ActivePipeline {
                 CapturePixelFormat::Bgra8 => "bgra8".into(),
                 CapturePixelFormat::Rgba16Float => "rgba16_float".into(),
             },
-            encode_format: if hdr_active { "p010" } else { "nv12" }.into(),
+            encode_format: if hdr_active {
+                "p010"
+            } else if direct_bgra_active {
+                "bgra8"
+            } else {
+                "nv12"
+            }
+            .into(),
             direct_texture_input: direct_bgra_active,
             nv12_video_processor_ready: d3d11.nv12_support().is_ready(),
             p010_video_processor_ready: d3d11.nv12_support().is_hdr_p010_ready(),
@@ -835,13 +845,15 @@ impl ActivePipeline {
             backend_capabilities,
             performance: PipelinePerformance::new(direct_bgra_active),
             capture_size: (cap_w, cap_h),
+            last_observed_tex_size: (cap_w, cap_h),
+            last_observed_meta_size: (cap_w, cap_h),
             enc_size: (enc_w, enc_h),
             dropped_frames: 0,
-            next_tick: now,
-            frame_period: Duration::from_nanos(1_000_000_000 / u64::from(fps)),
             frame_duration_hns: HNS_PER_SECOND / i64::from(fps),
+            gop_interval_hns: i64::from(cfg.replay.gop_secs.max(1)) * HNS_PER_SECOND,
             last_encoded_frame_index: None,
-            last_frame_change_at: now,
+            last_encoded_pts_hns: None,
+            last_idr_qpc_hns: None,
             last_encoded_at: now - Duration::from_secs(1),
             last_telemetry_update: now,
             last_os_telemetry_update: now - Duration::from_secs(5),
@@ -1065,6 +1077,16 @@ impl ActivePipeline {
         synchronous: bool,
         interrupted_reason: Option<String>,
     ) -> Option<JoinHandle<()>> {
+        let mut flushed = Vec::new();
+        if let Err(err) = self.encoder.flush_pending(&mut flushed) {
+            debug!(error = %err, "encoder flush_pending before stopping recording failed");
+        } else if !flushed.is_empty() {
+            let want_replay = self.replay_buffering_flag.load(Ordering::Relaxed);
+            for pkt in flushed {
+                self.route_video_packet(pkt, want_replay);
+            }
+        }
+
         self.audio_rec_active.store(false, Ordering::Release);
         *self
             .audio_rec_tx
@@ -1235,20 +1257,20 @@ impl ActivePipeline {
             self.continuous_rec,
             Some(ActiveContinuousRec::WaitingForKeyframe { .. })
         );
-        if let Some((bgra_tex, meta)) = self.latest_slot.latest().map_err(|e| e.to_string())? {
+        if let Some(pinned) = self.latest_slot.pin_latest().map_err(|e| e.to_string())? {
+            let meta = pinned.meta();
             let now = Instant::now();
             let frame_changed = self.last_encoded_frame_index != Some(meta.frame_index);
             if frame_changed {
                 self.last_encoded_frame_index = Some(meta.frame_index);
-                self.last_frame_change_at = now;
             } else if !waiting_rec_kf
-                && now.saturating_duration_since(self.last_frame_change_at)
-                    >= Duration::from_millis(200)
                 && now.saturating_duration_since(self.last_encoded_at) < Duration::from_millis(250)
             {
-                // Smart Idle VFR: desktop/screen is completely static, so skip submitting duplicate
-                // frames to the hardware encoder (4 FPS heartbeat keeps MP4 seek tables smooth
-                // while cutting idle CPU, GPU encode load, and buffer size dramatically).
+                // Event-driven VFR: never duplicate unchanged frames during active capture or idle
+                // desktop screens. Emit only a 4 FPS heartbeat when static so MP4 seek tables stay
+                // responsive while every active frame is a real unique rendered frame with zero
+                // wasted bitrate or pulldown judder.
+                drop(pinned);
                 scratch.clear();
                 self.encoder
                     .drain_packets(scratch)
@@ -1259,18 +1281,89 @@ impl ActivePipeline {
                 return Ok(now_qpc);
             }
 
-            // Direct NVENC can consume native-size BGRA textures without an additional GPU
-            // color-conversion pass. Keep the converter for scaled output, HDR, MF fallback,
-            // and a source resize that no longer matches the encoder dimensions.
+            // Stamp active frames with their true hardware WGC composition timestamp (`meta.qpc_hns`)
+            // so MP4 `stts` durations reflect exact capture cadence without thread-wake jitter,
+            // falling back to `now_qpc` for static-screen heartbeats and enforcing strict monotonicity.
+            let raw_pts_hns = if frame_changed {
+                let cap = meta.qpc_hns.as_hns();
+                let drift = now_qpc.as_hns().saturating_sub(cap).abs();
+                if drift <= HNS_PER_SECOND / 2 {
+                    cap
+                } else {
+                    now_qpc.as_hns()
+                }
+            } else {
+                now_qpc.as_hns()
+            };
+            let pts_hns = match self.last_encoded_pts_hns {
+                Some(prev) if raw_pts_hns <= prev => QpcTimestamp::from_hns(prev + 1_000),
+                _ => QpcTimestamp::from_hns(raw_pts_hns),
+            };
+            self.last_encoded_pts_hns = Some(pts_hns.as_hns());
+
+            // Enforce wall-clock keyframe cadence (`gop_secs`) even under VFR or idle heartbeats
+            // so Instant Replay GOP windows and lossless trim points never drift past `gop_secs`.
+            let due_idr = match self.last_idr_qpc_hns {
+                None => true,
+                Some(prev_idr) => {
+                    pts_hns.as_hns().saturating_sub(prev_idr) >= self.gop_interval_hns
+                }
+            };
+            if due_idr {
+                if self.last_idr_qpc_hns.is_some() {
+                    self.encoder.request_keyframe();
+                }
+                self.last_idr_qpc_hns = Some(pts_hns.as_hns());
+            }
+
+            // Validate the actual `ID3D11Texture2D` dimensions via `GetDesc` instead of trusting
+            // `FrameMeta` alone: during dynamic display/game resolution switches (e.g. stretched
+            // `1280x880` <-> `1920x1080`), WGC's `ContentSize` can lead or lag the pooled surface
+            // by one frame. Whenever either actual texture size or content size differs from
+            // `self.enc_size`, route seamlessly through the GPU VideoProcessor scaler instead of
+            // feeding a mismatched texture to Direct NVENC (preventing encoder errors & 500 ms restarts).
             let conversion_started = Instant::now();
-            let direct_input =
-                self.encoder.accepts_bgra_directly() && (meta.width, meta.height) == self.enc_size;
+            let tex_size = replay_capture::texture_dimensions(pinned.texture());
+            let meta_size = (meta.width, meta.height);
+            let content_size = (
+                meta_size.0.min(tex_size.0).max(1),
+                meta_size.1.min(tex_size.1).max(1),
+            );
+            let direct_input = self.encoder.accepts_bgra_directly()
+                && tex_size == self.enc_size
+                && meta_size == self.enc_size;
+            if tex_size != self.last_observed_tex_size || meta_size != self.last_observed_meta_size
+            {
+                let old_tex = self.last_observed_tex_size;
+                let old_meta = self.last_observed_meta_size;
+                self.last_observed_tex_size = tex_size;
+                self.last_observed_meta_size = meta_size;
+                self.capture_size = content_size;
+                self.backend_capabilities.direct_texture_input = direct_input;
+                if self.backend_capabilities.encode_format != "p010" {
+                    self.backend_capabilities.encode_format =
+                        if direct_input { "bgra8" } else { "nv12" }.into();
+                }
+                info!(
+                    old_tex = %format!("{}x{}", old_tex.0, old_tex.1),
+                    new_tex = %format!("{}x{}", tex_size.0, tex_size.1),
+                    old_meta = %format!("{}x{}", old_meta.0, old_meta.1),
+                    new_meta = %format!("{}x{}", meta_size.0, meta_size.1),
+                    encoder_size = %format!("{}x{}", self.enc_size.0, self.enc_size.1),
+                    direct_input,
+                    "WGC capture dimensions changed; adapting input path without restarting encoder"
+                );
+            }
             let input_texture = if direct_input {
-                bgra_tex
+                pinned.texture().clone()
             } else {
                 let texture = self
                     .converter
-                    .convert_bgra_to_nv12_for_frame(&bgra_tex, meta.frame_index)
+                    .convert_bgra_to_nv12_for_frame_with_source_rect(
+                        pinned.texture(),
+                        meta.frame_index,
+                        Some(content_size),
+                    )
                     .map_err(|e| e.to_string())?;
                 self.performance
                     .conversion
@@ -1279,8 +1372,9 @@ impl ActivePipeline {
             };
             let encoder_started = Instant::now();
             self.encoder
-                .submit_texture(&input_texture, now_qpc, self.frame_duration_hns)
+                .submit_texture(&input_texture, pts_hns, self.frame_duration_hns)
                 .map_err(|e| e.to_string())?;
+            drop(pinned);
             self.last_encoded_at = now;
             scratch.clear();
             self.encoder
@@ -1309,6 +1403,15 @@ impl ActivePipeline {
         companion_bus: Option<CompanionEventBus>,
     ) {
         let is_auto_clip = !trigger.event_tags.is_empty() || trigger.merge_key.is_some();
+        let mut flushed = Vec::new();
+        if let Err(err) = self.encoder.flush_pending(&mut flushed) {
+            debug!(error = %err, "encoder flush_pending before save failed");
+        } else {
+            let want_replay = self.replay_buffering_flag.load(Ordering::Relaxed);
+            for pkt in flushed {
+                self.route_video_packet(pkt, want_replay);
+            }
+        }
         let Some(video_config) = self.encoder.video_codec_config() else {
             warn!(
                 auto = is_auto_clip,
@@ -1541,6 +1644,7 @@ impl ActivePipeline {
             // so zero footage is missed after the clip boundary.
             self.encoder.request_keyframe();
             self.last_encoded_frame_index = None;
+            self.last_idr_qpc_hns = None;
             {
                 let mut st = status
                     .lock()
@@ -3099,6 +3203,7 @@ fn run_engine_supervisor(
             return;
         }
     };
+    crate::win32_util::elevate_current_thread_priority();
 
     // Crash-recovery sweep: finalize any orphaned `.mp4.part` + `.mp4.wispidx` continuous
     // recording left behind by a prior unexpected crash or power cut.
@@ -4036,21 +4141,30 @@ fn run_engine_supervisor(
         }
 
         if let Some(ref mut active) = pipeline {
-            let now = Instant::now();
-            if active.next_tick > now {
-                let wait = active.next_tick.saturating_duration_since(now);
-                match rx.recv_timeout(wait) {
-                    Ok(cmd) => {
-                        buffered_cmd = Some(cmd);
-                        continue;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            // Event-driven WGC wakeup: block until WGC delivers a fresh paced frame (zero polling
+            // phase-beating and zero duplicate frames), waking periodically (<= 10 ms) when static
+            // to service commands, idle 4 FPS heartbeats, and telemetry smoothly.
+            let waiting_rec_kf = matches!(
+                active.continuous_rec,
+                Some(ActiveContinuousRec::WaitingForKeyframe { .. })
+            );
+            let wait_timeout = if waiting_rec_kf {
+                Duration::ZERO
+            } else {
+                let until_heartbeat =
+                    Duration::from_millis(250).saturating_sub(active.last_encoded_at.elapsed());
+                until_heartbeat.min(Duration::from_millis(10))
+            };
+            let _ = active
+                .latest_slot
+                .wait_for_new_frame(active.last_encoded_frame_index, wait_timeout);
+            match rx.try_recv() {
+                Ok(cmd) => {
+                    buffered_cmd = Some(cmd);
+                    continue;
                 }
-            }
-            active.next_tick += active.frame_period;
-            if now.saturating_duration_since(active.next_tick) > Duration::from_millis(250) {
-                active.next_tick = now + active.frame_period;
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => break,
             }
 
             let step_started = Instant::now();

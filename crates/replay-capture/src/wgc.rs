@@ -7,7 +7,7 @@ use replay_core::{
 };
 use thiserror::Error;
 use tracing::{debug, warn};
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -213,7 +213,7 @@ impl WgcCapturer {
         })?;
 
         let dx_format = pixel_format.to_directx();
-        let pool_buffers: i32 = if target_fps > 60 { 3 } else { 2 };
+        let pool_buffers: i32 = if target_fps > 60 { 4 } else { 2 };
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             d3d11.winrt_device(),
             dx_format,
@@ -246,6 +246,19 @@ impl WgcCapturer {
                 "SetIsCursorCaptureEnabled unavailable; continuing"
             );
         }
+        // Unlock high-refresh WGC frame delivery (> 60 FPS, up to 160–240+ FPS) on Windows 11
+        // 24H2/26H2+ (build 26100+), where DWM throttles capture sessions to ~60 Hz by default
+        // unless `MinUpdateInterval` (`IGraphicsCaptureSession5`) is set explicitly. Using 1 ms
+        // (`10_000` HNS) avoids both the 60 Hz DWM throttle and integer-multiple aliasing on
+        // 144/165/240/360 Hz displays so `FramePacer` locks cleanly onto the exact target FPS.
+        let min_update_interval = TimeSpan { duration: 10_000 };
+        if let Err(err) = session.SetMinUpdateInterval(min_update_interval) {
+            debug!(
+                error = %err,
+                target_fps,
+                "SetMinUpdateInterval(1ms) unavailable (pre-Win11 24H2); continuing"
+            );
+        }
 
         let expected_frames = (expected_duration_secs as usize).saturating_mul(target_fps as usize);
         let state = Arc::new(Mutex::new(SharedCaptureState {
@@ -269,108 +282,113 @@ impl WgcCapturer {
                 let Some(pool) = sender.as_ref() else {
                     return Ok(());
                 };
-                let frame = match pool.TryGetNextFrame() {
-                    Ok(f) => f,
-                    Err(_) => return Ok(()),
-                };
+                // Drain every coalesced frame waiting in the WGC pool (bounded to 8) so high-refresh
+                // 165–360 Hz displays never back up the frame pool and stall DWM capture.
+                for _ in 0..8 {
+                    let frame = match pool.TryGetNextFrame() {
+                        Ok(f) => f,
+                        Err(_) => break,
+                    };
 
-                let content_size = match frame.ContentSize() {
-                    Ok(sz) => sz,
-                    Err(_) => {
-                        if let Ok(mut guard) = state_for_cb.lock() {
-                            guard.stats.record_dropped();
+                    let content_size = match frame.ContentSize() {
+                        Ok(sz) => sz,
+                        Err(_) => {
+                            if let Ok(mut guard) = state_for_cb.lock() {
+                                guard.stats.record_dropped();
+                            }
+                            continue;
                         }
+                    };
+
+                    let sys_rel_hns = frame
+                        .SystemRelativeTime()
+                        .map(|t| t.duration)
+                        .unwrap_or_default();
+
+                    let Ok(mut guard) = state_for_cb.lock() else {
                         return Ok(());
+                    };
+
+                    // Align WinRT `SystemRelativeTime` onto the shared QPC 100ns monotonic baseline once.
+                    let qpc_hns = match guard.qpc_offset_hns {
+                        Some(offset) => QpcTimestamp::from_hns(sys_rel_hns.saturating_add(offset)),
+                        None => {
+                            let now_qpc = query_qpc_timestamp()
+                                .map(|q| q.as_hns())
+                                .unwrap_or(sys_rel_hns);
+                            let offset = now_qpc.saturating_sub(sys_rel_hns);
+                            guard.qpc_offset_hns = Some(offset);
+                            QpcTimestamp::from_hns(now_qpc)
+                        }
+                    };
+
+                    // Resize frame pool if the captured window/display dimensions changed.
+                    let needs_recreate = content_size.Width != guard.last_size.Width
+                        || content_size.Height != guard.last_size.Height;
+                    if needs_recreate && content_size.Width > 0 && content_size.Height > 0 {
+                        match winrt_device_for_cb.resolve() {
+                            Ok(dev) => {
+                                if let Err(err) =
+                                    pool.Recreate(&dev, dx_format, pool_buffers, content_size)
+                                {
+                                    warn!(error = %err, "WGC frame pool Recreate failed");
+                                    guard.stats.record_dropped();
+                                } else {
+                                    guard.last_size = content_size;
+                                    guard.stats.record_recreate();
+                                }
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "AgileReference::resolve failed during Recreate");
+                                guard.stats.record_dropped();
+                            }
+                        }
                     }
-                };
 
-                let sys_rel_hns = frame
-                    .SystemRelativeTime()
-                    .map(|t| t.duration)
-                    .unwrap_or_default();
-
-                let Ok(mut guard) = state_for_cb.lock() else {
-                    return Ok(());
-                };
-
-                // Align WinRT `SystemRelativeTime` onto the shared QPC 100ns monotonic baseline once.
-                let qpc_hns = match guard.qpc_offset_hns {
-                    Some(offset) => QpcTimestamp::from_hns(sys_rel_hns.saturating_add(offset)),
-                    None => {
-                        let now_qpc = query_qpc_timestamp()
-                            .map(|q| q.as_hns())
-                            .unwrap_or(sys_rel_hns);
-                        let offset = now_qpc.saturating_sub(sys_rel_hns);
-                        guard.qpc_offset_hns = Some(offset);
-                        QpcTimestamp::from_hns(now_qpc)
-                    }
-                };
-
-                // Resize frame pool if the captured window/display dimensions changed.
-                let needs_recreate = content_size.Width != guard.last_size.Width
-                    || content_size.Height != guard.last_size.Height;
-                if needs_recreate && content_size.Width > 0 && content_size.Height > 0 {
-                    match winrt_device_for_cb.resolve() {
-                        Ok(dev) => {
-                            if let Err(err) =
-                                pool.Recreate(&dev, dx_format, pool_buffers, content_size)
+                    match guard.pacer.evaluate(qpc_hns) {
+                        PaceDecision::Accept => {
+                            let surface = match frame.Surface() {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    guard.stats.record_dropped();
+                                    continue;
+                                }
+                            };
+                            let access: IDirect3DDxgiInterfaceAccess = match surface.cast() {
+                                Ok(a) => a,
+                                Err(_) => {
+                                    guard.stats.record_dropped();
+                                    continue;
+                                }
+                            };
+                            // SAFETY: WGC surface backs an `ID3D11Texture2D` on our D3D11 device;
+                            // `GetInterface` increments COM refcount and returns an owned texture handle.
+                            let texture = match unsafe { access.GetInterface::<ID3D11Texture2D>() }
                             {
-                                warn!(error = %err, "WGC frame pool Recreate failed");
-                                guard.stats.record_dropped();
-                            } else {
-                                guard.last_size = content_size;
-                                guard.stats.record_recreate();
-                            }
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "AgileReference::resolve failed during Recreate");
-                            guard.stats.record_dropped();
-                        }
-                    }
-                }
+                                Ok(tex) => tex,
+                                Err(_) => {
+                                    guard.stats.record_dropped();
+                                    continue;
+                                }
+                            };
 
-                match guard.pacer.evaluate(qpc_hns) {
-                    PaceDecision::Accept => {
-                        let surface = match frame.Surface() {
-                            Ok(s) => s,
-                            Err(_) => {
-                                guard.stats.record_dropped();
-                                return Ok(());
-                            }
-                        };
-                        let access: IDirect3DDxgiInterfaceAccess = match surface.cast() {
-                            Ok(a) => a,
-                            Err(_) => {
-                                guard.stats.record_dropped();
-                                return Ok(());
-                            }
-                        };
-                        // SAFETY: WGC surface backs an `ID3D11Texture2D` on our D3D11 device;
-                        // `GetInterface` increments COM refcount and returns an owned texture handle.
-                        let texture = match unsafe { access.GetInterface::<ID3D11Texture2D>() } {
-                            Ok(tex) => tex,
-                            Err(_) => {
-                                guard.stats.record_dropped();
-                                return Ok(());
-                            }
-                        };
-
-                        let meta = FrameMeta {
-                            qpc_hns,
-                            width: content_size.Width.max(0) as u32,
-                            height: content_size.Height.max(0) as u32,
-                            frame_index: guard.next_frame_index,
-                        };
-                        guard.next_frame_index += 1;
-                        guard.stats.record_accepted(qpc_hns);
-                        guard.tap.on_frame(&texture, &meta);
-                        // `texture`, `surface`, and `frame` drop here immediately so WGC reuses the slot.
-                    }
-                    PaceDecision::SkipExcess => {
-                        guard.stats.record_paced_skip();
-                    }
-                    PaceDecision::NonMonotonic => {
-                        guard.stats.record_non_monotonic();
+                            let meta = FrameMeta {
+                                qpc_hns,
+                                width: content_size.Width.max(0) as u32,
+                                height: content_size.Height.max(0) as u32,
+                                frame_index: guard.next_frame_index,
+                            };
+                            guard.next_frame_index += 1;
+                            guard.stats.record_accepted(qpc_hns);
+                            guard.tap.on_frame(&texture, &meta);
+                            // `texture`, `surface`, and `frame` drop here immediately so WGC reuses the slot.
+                        }
+                        PaceDecision::SkipExcess => {
+                            guard.stats.record_paced_skip();
+                        }
+                        PaceDecision::NonMonotonic => {
+                            guard.stats.record_non_monotonic();
+                        }
                     }
                 }
 

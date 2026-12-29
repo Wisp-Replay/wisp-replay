@@ -195,16 +195,40 @@ impl SmartBitrateQuality {
     }
 }
 
+/// Compute a perceptual target video bitrate in Mbps for `(width, height, fps, codec)` so
+/// fast-motion gameplay stays sharp across 720p, 1080p, 1440p, 4K, and 30..=160+ FPS.
+///
+/// Anchored at `24 Mbps` for `1920x1080 @ 60 FPS` H.264 with sub-linear resolution (`^0.85`)
+/// and frame-rate (`^0.72`) scaling plus codec efficiency factors (`HEVC 0.72x`, `AV1 0.65x`).
+#[must_use]
+pub fn recommended_bitrate_mbps(width: u32, height: u32, fps: u32, codec: VideoCodec) -> u32 {
+    let pixels = (f64::from(width.max(2)) * f64::from(height.max(2))).max(1.0);
+    let res_factor = (pixels / (1920.0 * 1080.0)).powf(0.85);
+    let fps_factor = (f64::from(fps.clamp(15, 240)) / 60.0).powf(0.72);
+    let codec_factor = match codec {
+        VideoCodec::H264 => 1.0,
+        VideoCodec::Hevc => 0.72,
+        VideoCodec::Av1 => 0.65,
+    };
+    let raw = 24.0 * res_factor * fps_factor * codec_factor;
+    let rounded = if raw < 12.0 {
+        raw.round() as u32
+    } else {
+        ((raw / 2.0).round() as u32) * 2
+    };
+    rounded.clamp(6, 200)
+}
+
 /// Curated one-click recording quality preset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QualityPreset {
-    /// 720p · 30 FPS · 6 Mbps
+    /// 720p · 30 FPS · 8 Mbps
     Low,
-    /// 1080p · 60 FPS · 12 Mbps
+    /// 1080p · 60 FPS · 20 Mbps
     Standard,
-    /// Native · 60 FPS · 20 Mbps
+    /// Native · 60 FPS · 32 Mbps
     High,
-    /// Native · 60 FPS · 40 Mbps
+    /// Native · 60 FPS · 60 Mbps
     Ultra,
     /// User customized resolution, FPS, bitrate, or smart bitrate settings.
     Custom,
@@ -225,10 +249,10 @@ impl QualityPreset {
     #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::Low => "720p · 30 FPS · 6 Mbps",
-            Self::Standard => "1080p · 60 FPS · 12 Mbps",
-            Self::High => "Native · 60 FPS · 20 Mbps",
-            Self::Ultra => "Native · 60 FPS · 40 Mbps",
+            Self::Low => "720p · 30 FPS · 8 Mbps",
+            Self::Standard => "1080p · 60 FPS · 20 Mbps",
+            Self::High => "Native · 60 FPS · 32 Mbps",
+            Self::Ultra => "Native · 60 FPS · 60 Mbps",
             Self::Custom => "Tailored resolution, FPS & bitrate",
         }
     }
@@ -1063,7 +1087,7 @@ pub struct ReplaySettings {
     pub codec: VideoCodec,
     /// Enable 10-bit HDR (`P010` BT.2020 PQ) capture & encoding (requires `HEVC` or `AV1`).
     pub hdr_10bit: bool,
-    /// Target video bitrate in Mbps (`1..=200`, default `20`).
+    /// Target video bitrate in Mbps (`1..=200`, default `32`).
     pub bitrate_mbps: u32,
     /// Smart bitrate: busy moments boost above target bitrate while calm moments use less.
     pub smart_bitrate: bool,
@@ -1090,7 +1114,7 @@ impl Default for ReplaySettings {
             resolution: OutputResolution::Native,
             codec: VideoCodec::H264,
             hdr_10bit: false,
-            bitrate_mbps: 20,
+            bitrate_mbps: 32,
             smart_bitrate: true,
             smart_bitrate_quality: SmartBitrateQuality::High,
             rate_control: RateControlMode::QualityVbr {
@@ -1142,6 +1166,16 @@ impl ReplaySettings {
         }
     }
 
+    /// Recommended target bitrate in Mbps for this setting's resolved encode dimensions, FPS,
+    /// and codec given the source display/window size `(src_w, src_h)`.
+    #[must_use]
+    pub fn recommended_bitrate_mbps(&self, src_w: u32, src_h: u32) -> u32 {
+        let (out_w, out_h) = self
+            .resolution
+            .resolve_dimensions_for_codec(src_w, src_h, self.codec);
+        recommended_bitrate_mbps(out_w, out_h, self.fps, self.codec)
+    }
+
     /// Detect which curated [`QualityPreset`] matches the current resolution, FPS, bitrate,
     /// and smart-bitrate settings (returns [`QualityPreset::Custom`] if tweaked).
     #[must_use]
@@ -1150,10 +1184,10 @@ impl ReplaySettings {
             return QualityPreset::Custom;
         }
         match (self.resolution, self.fps, self.bitrate_mbps) {
-            (OutputResolution::P720, 30, 6) => QualityPreset::Low,
-            (OutputResolution::P1080, 60, 12) => QualityPreset::Standard,
-            (OutputResolution::Native, 60, 20) => QualityPreset::High,
-            (OutputResolution::Native, 60, 40) => QualityPreset::Ultra,
+            (OutputResolution::P720, 30, 8) => QualityPreset::Low,
+            (OutputResolution::P1080, 60, 20) => QualityPreset::Standard,
+            (OutputResolution::Native, 60, 32) => QualityPreset::High,
+            (OutputResolution::Native, 60, 60) => QualityPreset::Ultra,
             _ => QualityPreset::Custom,
         }
     }
@@ -1164,22 +1198,22 @@ impl ReplaySettings {
             QualityPreset::Low => {
                 self.resolution = OutputResolution::P720;
                 self.fps = 30;
-                self.bitrate_mbps = 6;
+                self.bitrate_mbps = 8;
             }
             QualityPreset::Standard => {
                 self.resolution = OutputResolution::P1080;
                 self.fps = 60;
-                self.bitrate_mbps = 12;
+                self.bitrate_mbps = 20;
             }
             QualityPreset::High => {
                 self.resolution = OutputResolution::Native;
                 self.fps = 60;
-                self.bitrate_mbps = 20;
+                self.bitrate_mbps = 32;
             }
             QualityPreset::Ultra => {
                 self.resolution = OutputResolution::Native;
                 self.fps = 60;
-                self.bitrate_mbps = 40;
+                self.bitrate_mbps = 60;
             }
             QualityPreset::Custom => return,
         }
@@ -2010,9 +2044,41 @@ mod tests {
         let settings = ReplaySettings::default();
         assert_eq!(settings.lookback_secs, 60);
         assert_eq!(settings.fps, 60);
-        assert_eq!(settings.bitrate_mbps, 20);
+        assert_eq!(settings.bitrate_mbps, 32);
         assert_eq!(settings.validate(), Ok(()));
-        assert!((settings.estimated_ring_payload_mb() - 150.0).abs() < f64::EPSILON);
+        assert!((settings.estimated_ring_payload_mb() - 240.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn recommended_bitrate_scales_with_resolution_fps_and_codec() {
+        assert_eq!(
+            recommended_bitrate_mbps(1280, 720, 60, VideoCodec::H264),
+            12
+        );
+        assert_eq!(
+            recommended_bitrate_mbps(1920, 1080, 60, VideoCodec::H264),
+            24
+        );
+        assert_eq!(
+            recommended_bitrate_mbps(1920, 1080, 160, VideoCodec::H264),
+            48
+        );
+        assert_eq!(
+            recommended_bitrate_mbps(2560, 1440, 60, VideoCodec::H264),
+            40
+        );
+        assert_eq!(
+            recommended_bitrate_mbps(2560, 1440, 160, VideoCodec::H264),
+            80
+        );
+        assert!(
+            recommended_bitrate_mbps(1920, 1080, 160, VideoCodec::Hevc)
+                < recommended_bitrate_mbps(1920, 1080, 160, VideoCodec::H264)
+        );
+        assert!(
+            recommended_bitrate_mbps(1920, 1080, 160, VideoCodec::Av1)
+                < recommended_bitrate_mbps(1920, 1080, 160, VideoCodec::Hevc)
+        );
     }
 
     #[test]
@@ -2270,24 +2336,24 @@ mod tests {
         // Quality presets & Smart Bitrate peak headroom
         let mut s = ReplaySettings::default();
         assert_eq!(s.detect_preset(), QualityPreset::High);
-        assert_eq!(s.effective_peak_bitrate_bps(), 34_000_000); // 20M * 1.7x
+        assert_eq!(s.effective_peak_bitrate_bps(), 54_400_000); // 32M * 1.7x
         s.apply_preset(QualityPreset::Low);
         assert_eq!(s.detect_preset(), QualityPreset::Low);
         assert_eq!(
             (s.resolution, s.fps, s.bitrate_mbps),
-            (OutputResolution::P720, 30, 6)
+            (OutputResolution::P720, 30, 8)
         );
         s.apply_preset(QualityPreset::Standard);
         assert_eq!(s.detect_preset(), QualityPreset::Standard);
         assert_eq!(
             (s.resolution, s.fps, s.bitrate_mbps),
-            (OutputResolution::P1080, 60, 12)
+            (OutputResolution::P1080, 60, 20)
         );
         s.apply_preset(QualityPreset::Ultra);
         assert_eq!(s.detect_preset(), QualityPreset::Ultra);
         assert_eq!(
             (s.resolution, s.fps, s.bitrate_mbps),
-            (OutputResolution::Native, 60, 40)
+            (OutputResolution::Native, 60, 60)
         );
         s.fps = 160;
         assert_eq!(s.detect_preset(), QualityPreset::Custom);

@@ -18,8 +18,9 @@ use egui::{
     Context, TextureFilter, TextureId, TextureOptions, TextureWrapMode, ViewportCommand, ViewportId,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use replay_core::SharedGpuTextureFrame;
 use thiserror::Error;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
@@ -55,7 +56,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_MWA_NO_ALT_ENTER,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
-    IDXGISwapChain1,
+    IDXGIKeyedMutex, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -63,7 +64,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
 };
-use windows_core::{BOOL, Interface, PCSTR};
+use windows_core::{BOOL, HRESULT, Interface, PCSTR};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -84,12 +85,23 @@ pub enum UiHostError {
     },
 }
 
+/// Reserved egui [`TextureId`] rendered directly from the active zero-copy DXGI shared GPU
+/// video frame in [`D3d11EguiRenderer`] (opaque RGB sampling with `IDXGIKeyedMutex`).
+pub const SHARED_VIDEO_TEXTURE_ID: TextureId = TextureId::User(0x5753_5056);
+
 /// Application trait hosted inside the native D3D11 `egui` window.
 pub trait D3d11EguiApp {
     fn clear_color(&self) -> [f32; 4] {
         [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0]
     }
     fn update(&mut self, ctx: &Context);
+    /// Optional zero-copy DXGI shared GPU video frame bound to [`SHARED_VIDEO_TEXTURE_ID`].
+    fn shared_video_frame(&self) -> Option<SharedGpuTextureFrame> {
+        None
+    }
+    /// Called if the UI D3D11 device cannot open the shared GPU handle (e.g. WARP/multi-GPU)
+    /// so the app falls back seamlessly to CPU preview frames.
+    fn on_shared_video_failed(&mut self) {}
     fn should_exit(&self) -> bool {
         false
     }
@@ -306,6 +318,8 @@ impl<A: D3d11EguiApp> D3d11WindowHost<A> {
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
         let clear_color = self.app.clear_color();
+        let shared_video = self.app.shared_video_frame();
+        let mut shared_video_status = SharedVideoRenderStatus::Ok;
         let render_res = match self.renderer.as_mut() {
             Some(renderer) => renderer.render(
                 size,
@@ -313,9 +327,21 @@ impl<A: D3d11EguiApp> D3d11WindowHost<A> {
                 clear_color,
                 &full_output.textures_delta,
                 &primitives,
+                shared_video,
+                &mut shared_video_status,
             ),
             None => return,
         };
+        match shared_video_status {
+            SharedVideoRenderStatus::Ok => {}
+            SharedVideoRenderStatus::RetrySoon => {
+                self.schedule_repaint(Duration::from_millis(8));
+            }
+            SharedVideoRenderStatus::Failed => {
+                self.app.on_shared_video_failed();
+                self.schedule_repaint(Duration::ZERO);
+            }
+        }
         if let Err(err) = render_res {
             // If D3D11 device was removed/reset (e.g. driver update), recreate renderer cleanly.
             if let Ok(hwnd) = extract_hwnd(&window)
@@ -677,6 +703,11 @@ SamplerState samp0 : register(s0);
 float4 ps_main(PsIn inp) : SV_TARGET {
     return inp.color * tex0.Sample(samp0, inp.uv);
 }
+
+float4 ps_video(PsIn inp) : SV_TARGET {
+    float3 rgb = tex0.Sample(samp0, inp.uv).rgb;
+    return float4(rgb * inp.color.rgb, inp.color.a);
+}
 "#;
 
 #[repr(C)]
@@ -719,6 +750,120 @@ struct DrawBatch {
     base_vertex: i32,
 }
 
+struct SharedVideoResource {
+    _texture: ID3D11Texture2D,
+    mutex: IDXGIKeyedMutex,
+    srv: ID3D11ShaderResourceView,
+}
+
+const HR_WAIT_ABANDONED: HRESULT = HRESULT(0x0000_0080);
+const HR_WAIT_TIMEOUT: HRESULT = HRESULT(0x0000_0102);
+const SHARED_VIDEO_MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SharedVideoRenderStatus {
+    Ok,
+    /// Transient `WAIT_TIMEOUT` while the producer briefly held the keyed mutex; schedule a
+    /// prompt repaint so even a paused frame never stays blank.
+    RetrySoon,
+    /// Unrecoverable shared-video failure (`OpenSharedResource`, `ReleaseSync`, `WAIT_ABANDONED`,
+    /// device error, or repeated timeouts); switch the active player session to CPU fallback.
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeyedMutexAcquire {
+    Acquired,
+    Timeout,
+    Abandoned,
+    Error(HRESULT),
+}
+
+fn classify_acquire_hr(hr: HRESULT) -> KeyedMutexAcquire {
+    if hr == S_OK {
+        KeyedMutexAcquire::Acquired
+    } else if hr == HR_WAIT_TIMEOUT {
+        KeyedMutexAcquire::Timeout
+    } else if hr == HR_WAIT_ABANDONED {
+        KeyedMutexAcquire::Abandoned
+    } else {
+        KeyedMutexAcquire::Error(hr)
+    }
+}
+
+/// Strictly acquire a DXGI keyed mutex, classifying raw `HRESULT` so positive non-`S_OK` codes
+/// (`WAIT_TIMEOUT`, `WAIT_ABANDONED`) are never mistaken for successful acquisition.
+fn acquire_keyed_mutex(mutex: &IDXGIKeyedMutex, key: u64, timeout_ms: u32) -> KeyedMutexAcquire {
+    // SAFETY: Standard COM vtable invocation on a live `IDXGIKeyedMutex`.
+    let hr = unsafe {
+        (windows_core::Interface::vtable(mutex).AcquireSync)(
+            windows_core::Interface::as_raw(mutex),
+            key,
+            timeout_ms,
+        )
+    };
+    classify_acquire_hr(hr)
+}
+
+/// Strictly release a DXGI keyed mutex, verifying raw `HRESULT == S_OK`.
+fn release_keyed_mutex(mutex: &IDXGIKeyedMutex, key: u64) -> Result<(), HRESULT> {
+    // SAFETY: Standard COM vtable invocation on a live `IDXGIKeyedMutex`.
+    let hr = unsafe {
+        (windows_core::Interface::vtable(mutex).ReleaseSync)(
+            windows_core::Interface::as_raw(mutex),
+            key,
+        )
+    };
+    if hr == S_OK { Ok(()) } else { Err(hr) }
+}
+
+/// Execute a shared-video keyed-mutex acquire -> draw -> release cycle, updating consecutive
+/// timeout state and returning the resulting render status.
+///
+/// Any `ReleaseSync(0)` failure, `WAIT_ABANDONED`, error HRESULT, or sustained `WAIT_TIMEOUT`
+/// escalates to [`SharedVideoRenderStatus::Failed`] so the host evicts the shared texture cache
+/// and falls back cleanly to CPU RGBA frames.
+fn run_shared_video_sync<FAcq, FDraw, FRel>(
+    consecutive_timeouts: &mut u32,
+    acquire: FAcq,
+    draw: FDraw,
+    release: FRel,
+) -> SharedVideoRenderStatus
+where
+    FAcq: FnOnce() -> KeyedMutexAcquire,
+    FDraw: FnOnce(),
+    FRel: FnOnce() -> Result<(), HRESULT>,
+{
+    match acquire() {
+        KeyedMutexAcquire::Acquired => {
+            draw();
+            match release() {
+                Ok(()) => {
+                    *consecutive_timeouts = 0;
+                    SharedVideoRenderStatus::Ok
+                }
+                Err(_) => {
+                    *consecutive_timeouts = 0;
+                    SharedVideoRenderStatus::Failed
+                }
+            }
+        }
+        KeyedMutexAcquire::Timeout => {
+            *consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+            if *consecutive_timeouts >= SHARED_VIDEO_MAX_CONSECUTIVE_TIMEOUTS {
+                *consecutive_timeouts = 0;
+                SharedVideoRenderStatus::Failed
+            } else {
+                SharedVideoRenderStatus::RetrySoon
+            }
+        }
+        KeyedMutexAcquire::Abandoned | KeyedMutexAcquire::Error(_) => {
+            *consecutive_timeouts = 0;
+            SharedVideoRenderStatus::Failed
+        }
+    }
+}
+
 struct D3d11EguiRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -727,6 +872,7 @@ struct D3d11EguiRenderer {
     size: PhysicalSize<u32>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    ps_video: ID3D11PixelShader,
     input_layout: ID3D11InputLayout,
     blend_state: ID3D11BlendState,
     rasterizer_state: ID3D11RasterizerState,
@@ -734,6 +880,9 @@ struct D3d11EguiRenderer {
     vertex_buffer: Option<(ID3D11Buffer, usize)>,
     index_buffer: Option<(ID3D11Buffer, usize)>,
     textures: HashMap<TextureId, D3dTexture>,
+    shared_video_session_id: Option<u64>,
+    shared_video_cache: HashMap<u64, SharedVideoResource>,
+    shared_video_consecutive_timeouts: u32,
     samplers: HashMap<SamplerKey, ID3D11SamplerState>,
     default_sampler: ID3D11SamplerState,
     cpu_vertices: Vec<Vertex>,
@@ -763,9 +912,11 @@ impl D3d11EguiRenderer {
 
         let vs_blob = compile_hlsl(EGUI_HLSL, "vs_main", "vs_4_0")?;
         let ps_blob = compile_hlsl(EGUI_HLSL, "ps_main", "ps_4_0")?;
+        let ps_video_blob = compile_hlsl(EGUI_HLSL, "ps_video", "ps_4_0")?;
 
         let vs_bytes = blob_bytes(&vs_blob);
         let ps_bytes = blob_bytes(&ps_blob);
+        let ps_video_bytes = blob_bytes(&ps_video_blob);
 
         let mut vs_opt: Option<ID3D11VertexShader> = None;
         // SAFETY: Compiled valid DXBC vertex shader bytecode.
@@ -778,6 +929,13 @@ impl D3d11EguiRenderer {
         unsafe { device.CreatePixelShader(ps_bytes, None, Some(&mut ps_opt)) }
             .map_err(|e| d3d_err("CreatePixelShader", e))?;
         let ps = ps_opt.ok_or_else(|| d3d_msg("CreatePixelShader", "null pixel shader"))?;
+
+        let mut ps_video_opt: Option<ID3D11PixelShader> = None;
+        // SAFETY: Compiled valid DXBC opaque-video pixel shader bytecode.
+        unsafe { device.CreatePixelShader(ps_video_bytes, None, Some(&mut ps_video_opt)) }
+            .map_err(|e| d3d_err("CreatePixelShader(video)", e))?;
+        let ps_video = ps_video_opt
+            .ok_or_else(|| d3d_msg("CreatePixelShader(video)", "null video pixel shader"))?;
 
         let input_elems = [
             D3D11_INPUT_ELEMENT_DESC {
@@ -878,6 +1036,7 @@ impl D3d11EguiRenderer {
             size: PhysicalSize::new(width, height),
             vs,
             ps,
+            ps_video,
             input_layout,
             blend_state,
             rasterizer_state,
@@ -885,6 +1044,9 @@ impl D3d11EguiRenderer {
             vertex_buffer: None,
             index_buffer: None,
             textures: HashMap::new(),
+            shared_video_session_id: None,
+            shared_video_cache: HashMap::new(),
+            shared_video_consecutive_timeouts: 0,
             samplers,
             default_sampler,
             cpu_vertices: Vec::with_capacity(4096),
@@ -991,6 +1153,62 @@ impl D3d11EguiRenderer {
         Ok(())
     }
 
+    fn invalidate_shared_video_cache(&mut self) {
+        self.shared_video_session_id = None;
+        self.shared_video_cache.clear();
+        self.shared_video_consecutive_timeouts = 0;
+    }
+
+    fn prepare_shared_video(
+        &mut self,
+        frame: Option<SharedGpuTextureFrame>,
+    ) -> Result<Option<u64>, ()> {
+        let Some(f) = frame else {
+            self.invalidate_shared_video_cache();
+            return Ok(None);
+        };
+        if f.shared_handle == 0 || f.resource_id == 0 {
+            return Err(());
+        }
+        if self.shared_video_session_id != Some(f.session_id) {
+            self.shared_video_cache.clear();
+            self.shared_video_session_id = Some(f.session_id);
+            self.shared_video_consecutive_timeouts = 0;
+        }
+        if !self.shared_video_cache.contains_key(&f.resource_id) {
+            if self.shared_video_cache.len() >= 6 {
+                self.shared_video_cache.clear();
+            }
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            // SAFETY: `f.shared_handle` is a live DXGI shared resource handle from `player.rs`.
+            unsafe {
+                self.device
+                    .OpenSharedResource(HANDLE(f.shared_handle as *mut c_void), &mut tex_opt)
+            }
+            .map_err(|_| ())?;
+            let texture = tex_opt.ok_or(())?;
+            let mutex: IDXGIKeyedMutex = texture.cast().map_err(|_| ())?;
+            let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+            // Passing `None` for SRV desc inherits the exact texture format (`B8G8R8A8`/`B8G8R8X8`).
+            unsafe {
+                self.device
+                    .CreateShaderResourceView(&texture, None, Some(&mut srv_opt))
+            }
+            .map_err(|_| ())?;
+            let srv = srv_opt.ok_or(())?;
+            self.shared_video_cache.insert(
+                f.resource_id,
+                SharedVideoResource {
+                    _texture: texture,
+                    mutex,
+                    srv,
+                },
+            );
+        }
+        Ok(Some(f.resource_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
         window_size: PhysicalSize<u32>,
@@ -998,9 +1216,19 @@ impl D3d11EguiRenderer {
         clear_color: [f32; 4],
         textures_delta: &egui::TexturesDelta,
         primitives: &[ClippedPrimitive],
+        shared_video: Option<SharedGpuTextureFrame>,
+        shared_video_status: &mut SharedVideoRenderStatus,
     ) -> Result<(), UiHostError> {
         self.resize(window_size)?;
         self.apply_textures_delta(textures_delta)?;
+        let active_shared_resource_id = match self.prepare_shared_video(shared_video) {
+            Ok(id) => id,
+            Err(()) => {
+                self.invalidate_shared_video_cache();
+                *shared_video_status = SharedVideoRenderStatus::Failed;
+                None
+            }
+        };
 
         let Some(rtv) = self.rtv.clone() else {
             return Ok(());
@@ -1090,6 +1318,7 @@ impl D3d11EguiRenderer {
             self.context.RSSetViewports(Some(&[viewport]));
         }
 
+        let mut shared_video_errored = false;
         if !self.cpu_batches.is_empty() {
             self.ensure_dynamic_buffers(self.cpu_vertices.len(), self.cpu_indices.len())?;
             let (vb, _) = self.vertex_buffer.as_ref().expect("VB initialized");
@@ -1141,6 +1370,50 @@ impl D3d11EguiRenderer {
                     .OMSetBlendState(&self.blend_state, Some(&[0.0; 4]), 0xFFFF_FFFF);
 
                 for batch in &self.cpu_batches {
+                    if batch.texture_id == SHARED_VIDEO_TEXTURE_ID {
+                        if shared_video_errored {
+                            continue;
+                        }
+                        if let Some(res_id) = active_shared_resource_id
+                            && let Some(shared) = self.shared_video_cache.get(&res_id)
+                        {
+                            let status = run_shared_video_sync(
+                                &mut self.shared_video_consecutive_timeouts,
+                                || acquire_keyed_mutex(&shared.mutex, 0, 50),
+                                || {
+                                    self.context.RSSetScissorRects(Some(&[batch.clip_rect]));
+                                    self.context.PSSetShader(&self.ps_video, None);
+                                    self.context
+                                        .PSSetShaderResources(0, Some(&[Some(shared.srv.clone())]));
+                                    self.context.PSSetSamplers(
+                                        0,
+                                        Some(&[Some(self.default_sampler.clone())]),
+                                    );
+                                    self.context.DrawIndexed(
+                                        batch.index_count,
+                                        batch.start_index,
+                                        batch.base_vertex,
+                                    );
+                                    self.context.PSSetShaderResources(0, Some(&[None]));
+                                    self.context.PSSetShader(&self.ps, None);
+                                },
+                                || release_keyed_mutex(&shared.mutex, 0),
+                            );
+                            match status {
+                                SharedVideoRenderStatus::Ok => {}
+                                SharedVideoRenderStatus::RetrySoon => {
+                                    if *shared_video_status == SharedVideoRenderStatus::Ok {
+                                        *shared_video_status = SharedVideoRenderStatus::RetrySoon;
+                                    }
+                                }
+                                SharedVideoRenderStatus::Failed => {
+                                    shared_video_errored = true;
+                                    *shared_video_status = SharedVideoRenderStatus::Failed;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let Some(tex) = self.textures.get(&batch.texture_id) else {
                         continue;
                     };
@@ -1160,6 +1433,9 @@ impl D3d11EguiRenderer {
                     );
                 }
             }
+        }
+        if shared_video_errored {
+            self.invalidate_shared_video_cache();
         }
 
         // Present with VSync (1) so UI stays tear-free and never spins GPU.
@@ -1555,5 +1831,172 @@ mod tests {
         upload_texture_into(&device, &ctx, &mut samplers, &mut textures, id, &delta3)
             .expect("resized replace");
         assert_eq!((textures[&id].width, textures[&id].height), (8, 4));
+    }
+
+    #[test]
+    fn shared_video_sync_escalates_release_failure_abandoned_error_and_repeated_timeouts() {
+        let e_fail = HRESULT(0x8000_4005u32 as i32);
+        let mut timeouts = 0_u32;
+
+        // 1. ReleaseSync failure after draw must immediately escalate to Failed (CPU fallback).
+        let mut drew = false;
+        let st = run_shared_video_sync(
+            &mut timeouts,
+            || KeyedMutexAcquire::Acquired,
+            || drew = true,
+            || Err(e_fail),
+        );
+        assert!(drew);
+        assert_eq!(st, SharedVideoRenderStatus::Failed);
+        assert_eq!(timeouts, 0);
+
+        // 2. Transient timeouts return RetrySoon up to threshold, then escalate to Failed.
+        let mut drew_on_timeout = false;
+        for expected in [
+            SharedVideoRenderStatus::RetrySoon,
+            SharedVideoRenderStatus::RetrySoon,
+            SharedVideoRenderStatus::Failed,
+        ] {
+            let st = run_shared_video_sync(
+                &mut timeouts,
+                || KeyedMutexAcquire::Timeout,
+                || drew_on_timeout = true,
+                || Ok(()),
+            );
+            assert_eq!(st, expected);
+        }
+        assert!(!drew_on_timeout);
+        assert_eq!(timeouts, 0);
+
+        // 3. Recovery after a single timeout resets consecutive timeout count.
+        assert_eq!(
+            run_shared_video_sync(
+                &mut timeouts,
+                || KeyedMutexAcquire::Timeout,
+                || {},
+                || Ok(()),
+            ),
+            SharedVideoRenderStatus::RetrySoon
+        );
+        assert_eq!(timeouts, 1);
+        assert_eq!(
+            run_shared_video_sync(
+                &mut timeouts,
+                || KeyedMutexAcquire::Acquired,
+                || {},
+                || Ok(()),
+            ),
+            SharedVideoRenderStatus::Ok
+        );
+        assert_eq!(timeouts, 0);
+
+        // 4. WAIT_ABANDONED and device errors immediately fail without drawing or releasing.
+        for acq in [
+            KeyedMutexAcquire::Abandoned,
+            KeyedMutexAcquire::Error(DXGI_ERROR_DEVICE_REMOVED),
+        ] {
+            let mut drew = false;
+            let mut released = false;
+            let st = run_shared_video_sync(
+                &mut timeouts,
+                || acq,
+                || drew = true,
+                || {
+                    released = true;
+                    Ok(())
+                },
+            );
+            assert!(!drew);
+            assert!(!released);
+            assert_eq!(st, SharedVideoRenderStatus::Failed);
+        }
+    }
+
+    #[test]
+    fn keyed_mutex_helpers_enforce_exact_s_ok_on_real_d3d11_shared_texture() {
+        use windows::Win32::Graphics::Direct3D11::D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::Graphics::Dxgi::IDXGIResource;
+
+        let Ok((dev_a, _ctx_a)) = create_d3d11_ui_device() else {
+            return;
+        };
+        let Ok((dev_b, _ctx_b)) = create_d3d11_ui_device() else {
+            return;
+        };
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 16,
+            Height: 16,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
+        };
+        let is_software_device = |dev: &ID3D11Device| -> bool {
+            dev.cast::<IDXGIDevice>()
+                .ok()
+                .and_then(|dxgi| unsafe { dxgi.GetAdapter().ok() })
+                .and_then(|adapter| unsafe { adapter.GetDesc().ok() })
+                .is_some_and(|desc| desc.VendorId == 0x1414)
+        };
+        let software = is_software_device(&dev_a) || is_software_device(&dev_b);
+
+        let mut tex_a_opt: Option<ID3D11Texture2D> = None;
+        let create_res = unsafe { dev_a.CreateTexture2D(&desc, None, Some(&mut tex_a_opt)) };
+        if let Err(err) = create_res {
+            if software {
+                return;
+            }
+            panic!("CreateTexture2D(shared) failed on hardware GPU: {err}");
+        }
+        let tex_a = tex_a_opt.expect("tex_a");
+        let mutex_a: IDXGIKeyedMutex = tex_a.cast().expect("mutex_a");
+        let res_a: IDXGIResource = tex_a.cast().expect("res_a");
+        let handle = match unsafe { res_a.GetSharedHandle() } {
+            Ok(h) => h,
+            Err(err) if software => {
+                let _ = err;
+                return;
+            }
+            Err(err) => panic!("GetSharedHandle failed on hardware GPU: {err}"),
+        };
+
+        let mut tex_b_opt: Option<ID3D11Texture2D> = None;
+        if let Err(err) = unsafe { dev_b.OpenSharedResource(handle, &mut tex_b_opt) } {
+            if software {
+                return;
+            }
+            panic!("OpenSharedResource failed on hardware GPU: {err}");
+        }
+        let mutex_b: IDXGIKeyedMutex = tex_b_opt.expect("tex_b").cast().expect("mutex_b");
+
+        // Unacquired ReleaseSync(0) must fail strictly.
+        assert!(release_keyed_mutex(&mutex_a, 0).is_err());
+
+        // Device A acquires key 0; Device B must see Timeout (not Acquired or Error).
+        assert_eq!(
+            acquire_keyed_mutex(&mutex_a, 0, 50),
+            KeyedMutexAcquire::Acquired
+        );
+        assert_eq!(
+            acquire_keyed_mutex(&mutex_b, 0, 5),
+            KeyedMutexAcquire::Timeout
+        );
+        assert_eq!(release_keyed_mutex(&mutex_a, 0), Ok(()));
+
+        // Now Device B acquires and releases cleanly.
+        assert_eq!(
+            acquire_keyed_mutex(&mutex_b, 0, 50),
+            KeyedMutexAcquire::Acquired
+        );
+        assert_eq!(release_keyed_mutex(&mutex_b, 0), Ok(()));
     }
 }

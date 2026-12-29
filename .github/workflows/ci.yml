@@ -259,7 +259,7 @@ jobs:
             }
           }
           Write-Host "Testing crates: $($selected -join ', ')"
-          $args = @("test", "--lib", "--bins", "--tests", "--locked")
+          $args = @("test", "--bins", "--tests", "--locked")
           if ($env:CACHE_HIT -eq "true") {
             $PSNativeCommandUseErrorActionPreference = $false
             & cargo metadata --filter-platform x86_64-pc-windows-msvc --locked --offline --format-version 1 *> $null

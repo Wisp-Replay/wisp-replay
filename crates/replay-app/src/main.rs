@@ -246,6 +246,12 @@ enum Command {
     /// Probe hardware GPUs, HDR displays, Direct NVENC, AMD AMF / Intel QSV Media Foundation MFTs,
     /// 10-bit P010 HDR support, and Pure-Rust AAC-LC encoder parity.
     EncoderProbe,
+    /// Emit a structured, read-only platform and hardware capability report for support and porting.
+    CapabilityProbe {
+        /// Output machine-readable JSON instead of a human-readable summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Phase 3 P3-01: read-only live discovery of active Windows audio endpoints, sessions,
     /// resolved per-app categories, depth-bounded disjoint roots, and SourceConfidence.
     AudioProbe {
@@ -609,6 +615,7 @@ fn main() -> ExitCode {
             Ok(())
         })(),
         Command::EncoderProbe => run_encoder_probe(),
+        Command::CapabilityProbe { json } => run_capability_probe(json),
         Command::AudioProbe { json } => run_audio_probe(json),
         Command::AudioIsolationTest {
             mode,
@@ -2364,6 +2371,144 @@ fn run_encoder_probe() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     println!("\nEncoder parity probe completed.");
+    Ok(())
+}
+
+fn run_capability_probe(json_output: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let os = diagnostics::query_windows_os_info();
+    let cpu = diagnostics::query_cpu_memory_info();
+    let adapters = list_dxgi_adapters();
+    let adapter_rows: Vec<serde_json::Value> = adapters
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "index": a.index,
+                "name": a.name,
+                "vendor_id": format!("0x{:04X}", a.vendor_id),
+                "device_id": format!("0x{:04X}", a.device_id),
+                "driver_version": a.driver_version,
+                "dedicated_vram_mb": a.dedicated_vram_mb,
+                "shared_system_mem_mb": a.shared_system_mem_mb,
+                "is_software": a.is_software,
+                "owns_target_output": a.owns_target_output,
+            })
+        })
+        .collect();
+
+    let mut report = serde_json::json!({
+        "schema_version": 1,
+        "platform": {
+            "os": os.product_name,
+            "display_version": os.display_version,
+            "build": os.build,
+            "arch": os.arch,
+            "cpu": cpu.cpu_brand,
+            "physical_cores": cpu.physical_cores,
+            "logical_cores": cpu.logical_cores,
+            "total_ram_gib": cpu.total_ram_gib,
+        },
+        "capture_backends": [
+            {"id": "windows_graphics_capture", "graphics_api": "d3d11", "status": "available"}
+        ],
+        "adapters": adapter_rows,
+        "initialization_error": serde_json::Value::Null,
+    });
+
+    let _winrt = WinRtGuard::init_mta()?;
+    let target_monitor = resolve_target(&CaptureTarget::PrimaryMonitor)
+        .ok()
+        .map(|target| target.monitor());
+    let d3d11 = match D3d11Context::new_for_monitor(target_monitor) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            report["capture_backends"][0]["status"] = serde_json::json!("unavailable");
+            report["initialization_error"] = serde_json::json!(err.to_string());
+            if json_output {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            return Err(err.into());
+        }
+    };
+
+    let adapter = d3d11.adapter_info();
+    let nv12 = d3d11.nv12_support();
+    let direct_nvenc = probe_direct_nvenc_codecs(&d3d11);
+    let mf_codecs = probe_hardware_video_codecs(adapter.luid);
+    let mfts: Vec<serde_json::Value> = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1]
+        .into_iter()
+        .flat_map(|codec| {
+            list_hardware_video_mfts(codec)
+                .into_iter()
+                .map(move |(name, vendor, luid)| {
+                    serde_json::json!({
+                        "codec": codec.label(),
+                        "name": name,
+                        "vendor": vendor.label(),
+                        "adapter_luid": format!("0x{luid:016X}"),
+                    })
+                })
+        })
+        .collect();
+    report["selected_adapter"] = serde_json::json!({
+        "name": adapter.name,
+        "vendor_id": format!("0x{:04X}", adapter.vendor_id),
+        "device_id": format!("0x{:04X}", adapter.device_id),
+        "driver_version": adapter.driver_version,
+        "target_output_match": adapter.owns_target_output,
+        "target_monitor_resolved": target_monitor.is_some(),
+    });
+    report["video_processor"] = serde_json::json!({
+        "nv12_ready": nv12.is_ready(),
+        "p010_ready": nv12.is_hdr_p010_ready(),
+        "bgra_input_supported": nv12.bgra_input_supported,
+        "fp16_input_supported": nv12.fp16_input_supported,
+        "nv12_output_supported": nv12.nv12_output_supported,
+        "p010_output_supported": nv12.p010_output_supported,
+    });
+    report["encoders"] = serde_json::json!({
+        "direct_nvenc": direct_nvenc.map(|c| serde_json::json!({
+            "h264": c.h264,
+            "hevc": c.hevc,
+            "hevc_10bit": c.hevc_10bit,
+            "av1": c.av1,
+            "av1_10bit": c.av1_10bit,
+        })),
+        "media_foundation_active_adapter": {
+            "h264": mf_codecs.h264,
+            "hevc": mf_codecs.hevc,
+            "hevc_10bit": mf_codecs.hevc_10bit,
+            "av1": mf_codecs.av1,
+            "av1_10bit": mf_codecs.av1_10bit,
+        },
+        "media_foundation_mfts": mfts,
+    });
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("=== Wisp Capability Probe ===");
+        println!(
+            "platform:             {} {} build {}",
+            os.product_name, os.display_version, os.build
+        );
+        println!(
+            "cpu:                  {} ({}P/{}L)",
+            cpu.cpu_brand, cpu.physical_cores, cpu.logical_cores
+        );
+        println!("adapters:             {}", adapters.len());
+        println!("selected_adapter:      {}", adapter.name);
+        println!(
+            "driver_version:        {}",
+            adapter.driver_version.as_deref().unwrap_or("unknown")
+        );
+        println!("target_output_match:   {}", adapter.owns_target_output);
+        println!("capture_backend:       windows_graphics_capture / d3d11");
+        println!("nv12_video_processor:  {}", nv12.is_ready());
+        println!("p010_video_processor:  {}", nv12.is_hdr_p010_ready());
+        println!("direct_nvenc:          {}", direct_nvenc.is_some());
+        println!("mf_hardware_mfts:      {}", mfts.len());
+    }
     Ok(())
 }
 

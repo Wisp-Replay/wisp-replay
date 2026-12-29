@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use replay_capture::{AdapterInfo, MonitorDiagInfo, list_dxgi_adapters, list_monitors_diag_info};
 use replay_core::{
     AppConfig, AudioTrackMode, AvailableCodecs, EngineState, EngineStatus, MAX_VST3_SLOTS,
-    RemoteControlStatus, VideoCodec, Vst3SlotState, resolve_diag_scenario_id,
+    RemoteControlStatus, RuntimeBackendCapabilities, RuntimePerformanceCounters, VideoCodec,
+    Vst3SlotState, resolve_diag_scenario_id,
 };
 use replay_encode::{list_hardware_video_mfts, probe_hardware_video_codecs};
 use serde::{Deserialize, Serialize};
@@ -55,7 +56,7 @@ pub const MAX_SYSTEM_REPORT_BYTES: usize = 128 * 1024;
 pub const MAX_DIAG_ZIP_BYTES: usize = 8 * 1024 * 1024;
 
 /// Version of the structured `runtime-telemetry.json` artifact embedded in diagnostics ZIPs.
-pub const RUNTIME_TELEMETRY_SCHEMA_VERSION: u32 = 1;
+pub const RUNTIME_TELEMETRY_SCHEMA_VERSION: u32 = 3;
 /// Marker recording the redaction/scrubber ruleset applied to `runtime-telemetry.json`.
 pub const RUNTIME_TELEMETRY_REDACTION_MARKER: &str = "wisp-scrub-v1";
 /// Hard byte ceiling for `runtime-telemetry.json` inside diagnostics archives (64 KiB).
@@ -872,6 +873,8 @@ pub struct TelemetryPipelineInfo {
     pub ram_mb: f64,
     pub vram_mb: f64,
     pub idle_disk_write_bps: f64,
+    #[serde(default)]
+    pub performance: RuntimePerformanceCounters,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -957,6 +960,8 @@ pub struct RuntimeTelemetryReport {
     pub os: TelemetryOsInfo,
     pub host_environment: HostEnvironmentKind,
     pub hardware: TelemetryHardwareInfo,
+    #[serde(default)]
+    pub backend: RuntimeBackendCapabilities,
     pub pipeline: TelemetryPipelineInfo,
     pub control_api: TelemetryControlApiInfo,
     pub vst3: TelemetryVst3Info,
@@ -1353,6 +1358,7 @@ pub fn build_runtime_telemetry_report_from_snapshot(
                 .then(|| sanitize_and_cap_text(&status.encoder_name, MAX_TELEMETRY_NAME_CHARS)),
             active_codec: status.active_codec.label().to_string(),
         },
+        backend: rt.backend.clone(),
         pipeline: TelemetryPipelineInfo {
             state: state_label.to_string(),
             replay_buffering: status.replay_buffering,
@@ -1368,6 +1374,7 @@ pub fn build_runtime_telemetry_report_from_snapshot(
             ram_mb: round2(status.ram_mb),
             vram_mb: round2(status.vram_mb),
             idle_disk_write_bps: round2(status.idle_disk_write_bps),
+            performance: rt.performance.clone(),
         },
         control_api: TelemetryControlApiInfo {
             enabled: cfg.remote_control.enabled,
@@ -1583,6 +1590,8 @@ pub fn build_compact_summary_with_scenario(
             "Pipeline:    {:?} (Replay={} · Rec={}) · {}x{} -> {}x{} @ {} FPS · {} Mbps (Smart={}/{})\n",
             "Buffer:      {}s ({}) · Long {}s / Short {}s · Ring RAM {:.1} MB / Disk {:.1} MB · Eff {:.1} Mbps\n",
             "Telemetry:   CPU {:.1}% · Process RAM {:.0} MB · VRAM {:.0} MB · Drops {}\n",
+            "Backend:     {} / {} / {} · Format {} -> {} · DirectTexture={} · Fallback={}\n",
+            "Performance: DirectBGRA={} · Capture {:.1} FPS · Accepted {} · Skipped {} · Drops {} · Step P99 {} us · Convert P99 {} us · Encode P99 {} us\n",
             "Audio:       Active={} · Sys={} · Mic={} ({} · {} kbps)\n",
             "Logging:     lock_failures={} · dropped_file_writes={} · tee_write_errors={}\n",
             "Last Error:  {}\n"
@@ -1633,6 +1642,49 @@ pub fn build_compact_summary_with_scenario(
         status.ram_mb,
         status.vram_mb,
         status.dropped_frames,
+        if status.runtime_telemetry.backend.platform.is_empty() {
+            "unknown"
+        } else {
+            &status.runtime_telemetry.backend.platform
+        },
+        if status.runtime_telemetry.backend.capture_backend.is_empty() {
+            "unknown"
+        } else {
+            &status.runtime_telemetry.backend.capture_backend
+        },
+        if status.runtime_telemetry.backend.encoder_backend.is_empty() {
+            "unknown"
+        } else {
+            &status.runtime_telemetry.backend.encoder_backend
+        },
+        if status.runtime_telemetry.backend.capture_format.is_empty() {
+            "unknown"
+        } else {
+            &status.runtime_telemetry.backend.capture_format
+        },
+        if status.runtime_telemetry.backend.encode_format.is_empty() {
+            "unknown"
+        } else {
+            &status.runtime_telemetry.backend.encode_format
+        },
+        yes_no(status.runtime_telemetry.backend.direct_texture_input),
+        status
+            .runtime_telemetry
+            .backend
+            .fallback_reason_code
+            .as_deref()
+            .unwrap_or("none"),
+        yes_no(status.runtime_telemetry.performance.direct_bgra_active),
+        status.runtime_telemetry.performance.capture_avg_fps,
+        status.runtime_telemetry.performance.capture_accepted_frames,
+        status
+            .runtime_telemetry
+            .performance
+            .capture_paced_skipped_frames,
+        status.runtime_telemetry.performance.capture_dropped_frames,
+        status.runtime_telemetry.performance.frame_step_p99_us,
+        status.runtime_telemetry.performance.conversion_p99_us,
+        status.runtime_telemetry.performance.encoder_p99_us,
         yes_no(status.audio_active),
         safe_audio_dev,
         safe_mic_dev,
@@ -2724,7 +2776,60 @@ mod tests {
         assert!(parsed.vst3.slots.is_empty());
         assert!(!parsed.audio_loopback.seven_track_enabled);
         assert!(!parsed.pipeline.mic_enabled);
+        assert!(!parsed.pipeline.performance.direct_bgra_active);
+        assert_eq!(parsed.pipeline.performance.frame_step_samples, 0);
         assert_eq!(parsed.last_error, None);
+    }
+
+    #[test]
+    fn runtime_telemetry_exports_pipeline_performance_counters() {
+        let mut status = EngineStatus::default();
+        status.runtime_telemetry.backend.platform = "windows".into();
+        status.runtime_telemetry.backend.capture_backend = "windows_graphics_capture".into();
+        status.runtime_telemetry.backend.graphics_api = "d3d11".into();
+        status.runtime_telemetry.backend.encoder_backend = "direct_nvenc".into();
+        status.runtime_telemetry.backend.capture_format = "bgra8".into();
+        status.runtime_telemetry.backend.encode_format = "nv12".into();
+        status.runtime_telemetry.backend.direct_texture_input = true;
+        status.runtime_telemetry.backend.target_output_match = true;
+        status.runtime_telemetry.backend.selected_gpu_vendor_id = 0x10DE;
+        status.runtime_telemetry.backend.selected_gpu_device_id = 0x2684;
+        status.runtime_telemetry.performance.direct_bgra_active = true;
+        status.runtime_telemetry.performance.capture_avg_fps = 143.5;
+        status.runtime_telemetry.performance.capture_interval_p95_ms = 8.4;
+        status.runtime_telemetry.performance.frame_step_samples = 128;
+        status.runtime_telemetry.performance.frame_step_p99_us = 2_400;
+        status.runtime_telemetry.performance.conversion_samples = 0;
+        status.runtime_telemetry.performance.encoder_p99_us = 1_100;
+
+        let report = build_runtime_telemetry_report_from_snapshot(
+            &status,
+            &AppConfig::default(),
+            Some("SC-08_pipeline-perf"),
+            &sample_os(),
+            &sample_cpu(),
+            &[sample_hw_adapter()],
+            HostEnvironmentKind::Physical,
+        );
+        let parsed: RuntimeTelemetryReport =
+            serde_json::from_str(&serialize_runtime_telemetry_bounded(report)).unwrap();
+        assert_eq!(parsed.backend.platform, "windows");
+        assert_eq!(parsed.backend.capture_backend, "windows_graphics_capture");
+        assert_eq!(parsed.backend.graphics_api, "d3d11");
+        assert_eq!(parsed.backend.encoder_backend, "direct_nvenc");
+        assert_eq!(parsed.backend.capture_format, "bgra8");
+        assert_eq!(parsed.backend.encode_format, "nv12");
+        assert!(parsed.backend.direct_texture_input);
+        assert!(parsed.backend.target_output_match);
+        assert_eq!(parsed.backend.selected_gpu_vendor_id, 0x10DE);
+        assert_eq!(parsed.backend.selected_gpu_device_id, 0x2684);
+        assert!(parsed.pipeline.performance.direct_bgra_active);
+        assert_eq!(parsed.pipeline.performance.capture_avg_fps, 143.5);
+        assert_eq!(parsed.pipeline.performance.capture_interval_p95_ms, 8.4);
+        assert_eq!(parsed.pipeline.performance.frame_step_samples, 128);
+        assert_eq!(parsed.pipeline.performance.frame_step_p99_us, 2_400);
+        assert_eq!(parsed.pipeline.performance.conversion_samples, 0);
+        assert_eq!(parsed.pipeline.performance.encoder_p99_us, 1_100);
     }
 
     #[test]

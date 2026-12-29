@@ -54,9 +54,9 @@ pub use config::{
 pub use control::{
     Cs2GsiStatus, DEFAULT_TOAST_DURATION_MS, DIAG_SCENARIO_ENV_VAR, DIAG_SCENARIO_ID_MAX_LEN,
     ENGINE_COMMAND_QUEUE_CAP, EngineCommand, EngineHandle, EngineState, EngineStatus,
-    MAINTENANCE_PREPARE_LEASE_TTL, MaintenanceShutdownResponse, RuntimeTelemetryCounters,
-    SavedClipInfo, SavedScreenshotInfo, ToastAction, ToastMessage, ToastTone, UiWakeFn,
-    resolve_diag_scenario_id, sanitize_scenario_id,
+    MAINTENANCE_PREPARE_LEASE_TTL, MaintenanceShutdownResponse, RuntimeBackendCapabilities,
+    RuntimePerformanceCounters, RuntimeTelemetryCounters, SavedClipInfo, SavedScreenshotInfo,
+    ToastAction, ToastMessage, ToastTone, UiWakeFn, resolve_diag_scenario_id, sanitize_scenario_id,
 };
 pub use h264::{
     annex_b_to_avcc, annex_b_to_avcc_into, annex_b_to_avcc_len, annex_b_to_hvcc,

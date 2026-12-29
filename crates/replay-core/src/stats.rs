@@ -29,6 +29,7 @@ pub struct CaptureSummary {
     pub dropped_frame_pct: f64,
     pub interval_min_ms: f64,
     pub interval_avg_ms: f64,
+    pub interval_p95_ms: f64,
     pub interval_p99_ms: f64,
     pub interval_max_ms: f64,
 }
@@ -134,18 +135,22 @@ impl CaptureStats {
             (self.dropped_frames as f64 / denom as f64) * 100.0
         };
 
-        let (interval_min_ms, interval_avg_ms, interval_p99_ms, interval_max_ms) =
+        let (interval_min_ms, interval_avg_ms, interval_p95_ms, interval_p99_ms, interval_max_ms) =
             if self.interval_count == 0 {
-                (0.0, 0.0, 0.0, 0.0)
+                (0.0, 0.0, 0.0, 0.0, 0.0)
             } else {
                 let mut sorted: Vec<f64> = self.recent_intervals_ms.iter().copied().collect();
                 sorted.sort_by(f64::total_cmp);
                 let avg = self.interval_sum_ms / self.interval_count as f64;
+                let p95_idx = ((sorted.len() as f64 * 0.95).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(sorted.len() - 1);
                 let p99_idx = ((sorted.len() as f64 * 0.99).ceil() as usize)
                     .saturating_sub(1)
                     .min(sorted.len() - 1);
+                let p95 = sorted[p95_idx];
                 let p99 = sorted[p99_idx];
-                (self.interval_min_ms, avg, p99, self.interval_max_ms)
+                (self.interval_min_ms, avg, p95, p99, self.interval_max_ms)
             };
 
         CaptureSummary {
@@ -160,6 +165,7 @@ impl CaptureStats {
             dropped_frame_pct,
             interval_min_ms,
             interval_avg_ms,
+            interval_p95_ms,
             interval_p99_ms,
             interval_max_ms,
         }
@@ -186,6 +192,7 @@ mod tests {
         assert_eq!(summary.dropped_frames, 1);
         assert!((summary.dropped_frame_pct - (100.0 / 101.0)).abs() < 0.01);
         assert!((summary.interval_min_ms - 16.0).abs() < 0.01);
+        assert!((summary.interval_p95_ms - 16.0).abs() < 0.01);
         assert!((summary.interval_p99_ms - 16.0).abs() < 0.01);
     }
 }

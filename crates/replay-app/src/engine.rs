@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -28,8 +28,9 @@ use replay_core::{
     EncodedAudioPacket, EncodedVideoPacket, EngineCommand, EngineHandle, EngineState, EngineStatus,
     GopRingBuffer, HNS_PER_SECOND, LibraryMetadata, MIXER_CHANNEL_COUNT,
     MaintenanceShutdownResponse, MicInputMode, PendingTriggerQueue, ProcessKey, QpcTimestamp,
-    RemoteControlEffect, RemoteControlStatus, ReplayTrigger, SUBMIX_BUS_COUNT, SavedClipInfo,
-    SavedScreenshotInfo, SourceConfidence, ToastAction, ToastMessage, ToastTone, VideoCodec,
+    RemoteControlEffect, RemoteControlStatus, ReplayTrigger, RuntimeBackendCapabilities,
+    RuntimePerformanceCounters, SUBMIX_BUS_COUNT, SavedClipInfo, SavedScreenshotInfo,
+    SourceConfidence, ToastAction, ToastMessage, ToastTone, VideoCodec,
     apply_remote_control_action_with_runtime, audio_manifest_sidecar_path,
     cleanup_stale_ring_cache, run_storage_retention,
 };
@@ -425,6 +426,116 @@ enum ActiveContinuousRec {
     Writing(ContinuousRecorderSession),
 }
 
+fn pipeline_prefers_direct_bgra(
+    capture_format: CapturePixelFormat,
+    capture_size: (u32, u32),
+    encode_size: (u32, u32),
+) -> bool {
+    capture_format == CapturePixelFormat::Bgra8 && capture_size == encode_size
+}
+
+const PERF_WINDOW_SAMPLES: usize = 4096;
+
+#[derive(Default)]
+struct TimingWindow {
+    samples_us: VecDeque<u64>,
+    sum_us: u64,
+    max_us: u64,
+    max_count: usize,
+}
+
+impl TimingWindow {
+    fn observe(&mut self, elapsed: Duration) {
+        let sample_us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        if self.samples_us.len() >= PERF_WINDOW_SAMPLES
+            && let Some(old) = self.samples_us.pop_front()
+        {
+            self.sum_us = self.sum_us.saturating_sub(old);
+            if old == self.max_us {
+                self.max_count = self.max_count.saturating_sub(1);
+                if self.max_count == 0 {
+                    self.max_us = self.samples_us.iter().copied().max().unwrap_or(0);
+                    self.max_count = self
+                        .samples_us
+                        .iter()
+                        .filter(|&&sample| sample == self.max_us)
+                        .count();
+                }
+            }
+        }
+        self.samples_us.push_back(sample_us);
+        self.sum_us = self.sum_us.saturating_add(sample_us);
+        if sample_us > self.max_us {
+            self.max_us = sample_us;
+            self.max_count = 1;
+        } else if sample_us == self.max_us {
+            self.max_count += 1;
+        }
+    }
+
+    fn summary(&self) -> (u64, u64, u64, u64, u64) {
+        if self.samples_us.is_empty() {
+            return (0, 0, 0, 0, 0);
+        }
+        let mut sorted: Vec<u64> = self.samples_us.iter().copied().collect();
+        sorted.sort_unstable();
+        let p95_idx = ((sorted.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        let p99_idx = ((sorted.len() as f64 * 0.99).ceil() as usize)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        (
+            sorted.len() as u64,
+            self.sum_us / sorted.len() as u64,
+            sorted[p95_idx],
+            sorted[p99_idx],
+            self.max_us,
+        )
+    }
+}
+
+#[derive(Default)]
+struct PipelinePerformance {
+    direct_bgra_active: bool,
+    frame_step: TimingWindow,
+    conversion: TimingWindow,
+    encoder: TimingWindow,
+}
+
+impl PipelinePerformance {
+    fn new(direct_bgra_active: bool) -> Self {
+        Self {
+            direct_bgra_active,
+            ..Self::default()
+        }
+    }
+
+    fn write_to(&self, out: &mut RuntimePerformanceCounters) {
+        out.direct_bgra_active = self.direct_bgra_active;
+        let (count, avg, p95, p99, max) = self.frame_step.summary();
+        out.frame_step_samples = count;
+        out.frame_step_avg_us = avg;
+        out.frame_step_p95_us = p95;
+        out.frame_step_p99_us = p99;
+        out.frame_step_max_us = max;
+
+        let (count, avg, p95, p99, max) = self.conversion.summary();
+        out.conversion_samples = count;
+        out.conversion_avg_us = avg;
+        out.conversion_p95_us = p95;
+        out.conversion_p99_us = p99;
+        out.conversion_max_us = max;
+
+        let (count, avg, p95, p99, max) = self.encoder.summary();
+        out.encoder_samples = count;
+        out.encoder_avg_us = avg;
+        out.encoder_p95_us = p95;
+        out.encoder_p99_us = p99;
+        out.encoder_max_us = max;
+    }
+}
+
 struct ActivePipeline {
     _high_res_timer: HighResTimerGuard,
     d3d11: D3d11Context,
@@ -461,6 +572,8 @@ struct ActivePipeline {
     audio_guard: Option<WasapiCaptureGuard>,
     seven_track_guard: Option<SevenTrackPerAppGuard>,
     telemetry: ProcessTelemetry,
+    backend_capabilities: RuntimeBackendCapabilities,
+    performance: PipelinePerformance,
     capture_size: (u32, u32),
     enc_size: (u32, u32),
     dropped_frames: u64,
@@ -536,29 +649,41 @@ impl ActivePipeline {
                 .resolve_dimensions_for_codec(cap_w, cap_h, cfg.replay.codec);
         let enc_w = (target_w & !1).max(2);
         let enc_h = (target_h & !1).max(2);
+        let prefer_direct_bgra =
+            pipeline_prefers_direct_bgra(capture_fmt, (cap_w, cap_h), (enc_w, enc_h));
 
         // Try 10-bit HDR encoder when requested; seamlessly fall back to 8-bit SDR if GPU lacks 10-bit.
         let mut effective_replay = cfg.replay.clone();
         if !want_hdr {
             effective_replay.hdr_10bit = false;
         }
-        let (encoder, hdr_active) =
-            match HardwareVideoEncoder::new(&d3d11, enc_w, enc_h, false, &effective_replay) {
-                Ok(enc) => (enc, effective_replay.effective_hdr_10bit()),
-                Err(hdr_err) if effective_replay.effective_hdr_10bit() => {
-                    warn!(
-                        error = %hdr_err,
-                        codec = effective_replay.codec.label(),
-                        "10-bit HDR encoder unavailable; falling back to 8-bit SDR NV12"
-                    );
-                    effective_replay.hdr_10bit = false;
-                    let sdr_enc =
-                        HardwareVideoEncoder::new(&d3d11, enc_w, enc_h, false, &effective_replay)
-                            .map_err(|e| e.to_string())?;
-                    (sdr_enc, false)
-                }
-                Err(err) => return Err(err.to_string()),
-            };
+        let (encoder, hdr_active) = match HardwareVideoEncoder::new(
+            &d3d11,
+            enc_w,
+            enc_h,
+            prefer_direct_bgra,
+            &effective_replay,
+        ) {
+            Ok(enc) => (enc, effective_replay.effective_hdr_10bit()),
+            Err(hdr_err) if effective_replay.effective_hdr_10bit() => {
+                warn!(
+                    error = %hdr_err,
+                    codec = effective_replay.codec.label(),
+                    "10-bit HDR encoder unavailable; falling back to 8-bit SDR NV12"
+                );
+                effective_replay.hdr_10bit = false;
+                let sdr_enc = HardwareVideoEncoder::new(
+                    &d3d11,
+                    enc_w,
+                    enc_h,
+                    prefer_direct_bgra,
+                    &effective_replay,
+                )
+                .map_err(|e| e.to_string())?;
+                (sdr_enc, false)
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         let available_codecs = encoder
             .available_codecs()
             .unwrap_or_else(|| probe_hardware_video_codecs(d3d11.adapter_info().luid));
@@ -602,6 +727,7 @@ impl ActivePipeline {
             hw_av1_10bit = available_codecs.av1_10bit,
             fps = cfg.replay.fps,
             cursor = cfg.replay.capture_cursor,
+            direct_bgra = encoder.accepts_bgra_directly(),
             storage = cfg.replay.buffer_storage.label(),
             high_res_timer = high_res_timer.active,
             "configured capture, GPU scaling, and multi-codec encoder pipeline"
@@ -645,6 +771,30 @@ impl ActivePipeline {
         let telemetry = ProcessTelemetry::start().map_err(|e| e.to_string())?;
         let fps = cfg.replay.fps.max(1);
         let now = Instant::now();
+        let direct_bgra_active = encoder.accepts_bgra_directly()
+            && capture_fmt == CapturePixelFormat::Bgra8
+            && (cap_w, cap_h) == (enc_w, enc_h);
+        let adapter_info = d3d11.adapter_info();
+        let backend_capabilities = RuntimeBackendCapabilities {
+            platform: "windows".into(),
+            capture_backend: "windows_graphics_capture".into(),
+            graphics_api: "d3d11".into(),
+            encoder_backend: encoder.backend_label().into(),
+            fallback_reason_code: encoder.fallback_reason_code().map(str::to_string),
+            selected_gpu_vendor_id: adapter_info.vendor_id,
+            selected_gpu_device_id: adapter_info.device_id,
+            selected_gpu_driver_version: adapter_info.driver_version.clone(),
+            target_output_match: adapter_info.owns_target_output,
+            capture_format: match capture_fmt {
+                CapturePixelFormat::Bgra8 => "bgra8".into(),
+                CapturePixelFormat::Rgba16Float => "rgba16_float".into(),
+            },
+            encode_format: if hdr_active { "p010" } else { "nv12" }.into(),
+            direct_texture_input: direct_bgra_active,
+            nv12_video_processor_ready: d3d11.nv12_support().is_ready(),
+            p010_video_processor_ready: d3d11.nv12_support().is_hdr_p010_ready(),
+            fp16_capture_supported: d3d11.nv12_support().fp16_input_supported,
+        };
 
         let mut active = Self {
             _high_res_timer: high_res_timer,
@@ -682,6 +832,8 @@ impl ActivePipeline {
             audio_guard: None,
             seven_track_guard: None,
             telemetry,
+            backend_capabilities,
+            performance: PipelinePerformance::new(direct_bgra_active),
             capture_size: (cap_w, cap_h),
             enc_size: (enc_w, enc_h),
             dropped_frames: 0,
@@ -1107,18 +1259,34 @@ impl ActivePipeline {
                 return Ok(now_qpc);
             }
 
-            let nv12 = self
-                .converter
-                .convert_bgra_to_nv12_for_frame(&bgra_tex, meta.frame_index)
-                .map_err(|e| e.to_string())?;
+            // Direct NVENC can consume native-size BGRA textures without an additional GPU
+            // color-conversion pass. Keep the converter for scaled output, HDR, MF fallback,
+            // and a source resize that no longer matches the encoder dimensions.
+            let conversion_started = Instant::now();
+            let direct_input =
+                self.encoder.accepts_bgra_directly() && (meta.width, meta.height) == self.enc_size;
+            let input_texture = if direct_input {
+                bgra_tex
+            } else {
+                let texture = self
+                    .converter
+                    .convert_bgra_to_nv12_for_frame(&bgra_tex, meta.frame_index)
+                    .map_err(|e| e.to_string())?;
+                self.performance
+                    .conversion
+                    .observe(conversion_started.elapsed());
+                texture
+            };
+            let encoder_started = Instant::now();
             self.encoder
-                .submit_texture(&nv12, now_qpc, self.frame_duration_hns)
+                .submit_texture(&input_texture, now_qpc, self.frame_duration_hns)
                 .map_err(|e| e.to_string())?;
             self.last_encoded_at = now;
             scratch.clear();
             self.encoder
                 .drain_packets(scratch)
                 .map_err(|e| e.to_string())?;
+            self.performance.encoder.observe(encoder_started.elapsed());
             for pkt in scratch.drain(..) {
                 self.route_video_packet(pkt, want_replay);
             }
@@ -3782,6 +3950,7 @@ fn run_engine_supervisor(
                             st.audio_active = active.audio_ring.is_some();
                             st.audio_device_name = active.audio_device_name.clone();
                             st.mic_device_name = active.mic_device_name.clone();
+                            st.runtime_telemetry.backend = active.backend_capabilities.clone();
                             st.system_audio_db = -96.0;
                             st.mic_audio_db = -96.0;
                             st.mic_ptt_active = false;
@@ -3851,7 +4020,13 @@ fn run_engine_supervisor(
                 active.next_tick = now + active.frame_period;
             }
 
-            match active.step_one_frame(&mut video_scratch, want_replay) {
+            let step_started = Instant::now();
+            let step_result = active.step_one_frame(&mut video_scratch, want_replay);
+            active
+                .performance
+                .frame_step
+                .observe(step_started.elapsed());
+            match step_result {
                 Ok(now_qpc) => {
                     // Detect background continuous recording writer failures (e.g. disk full or
                     // queue saturation) or failed file open promptly so state never stays stuck.
@@ -4081,7 +4256,7 @@ fn run_engine_supervisor(
                         } else {
                             None
                         };
-                        let (_, _, _, cap_drops) = active.capture_session.live_counts();
+                        let capture_summary = active.capture_session.live_summary();
                         let sys_audio_bytes = active
                             .audio_ring
                             .as_ref()
@@ -4149,7 +4324,22 @@ fn run_engine_supervisor(
                         st.buffer_evicted_gops = active.video_ring.evicted_gops();
                         st.effective_bitrate_mbps = active.video_ring.effective_bitrate_mbps();
                         st.active_bookmarks = active.bookmarks.len();
-                        st.dropped_frames = active.dropped_frames + cap_drops;
+                        st.dropped_frames = active.dropped_frames + capture_summary.dropped_frames;
+                        let performance = &mut st.runtime_telemetry.performance;
+                        performance.capture_arrived_frames = capture_summary.arrived_frames;
+                        performance.capture_accepted_frames = capture_summary.accepted_frames;
+                        performance.capture_paced_skipped_frames =
+                            capture_summary.paced_skipped_frames;
+                        performance.capture_dropped_frames = capture_summary.dropped_frames;
+                        performance.capture_non_monotonic_frames =
+                            capture_summary.non_monotonic_frames;
+                        performance.capture_recreate_count = capture_summary.recreate_count;
+                        performance.capture_avg_fps = capture_summary.avg_fps;
+                        performance.capture_interval_avg_ms = capture_summary.interval_avg_ms;
+                        performance.capture_interval_p95_ms = capture_summary.interval_p95_ms;
+                        performance.capture_interval_p99_ms = capture_summary.interval_p99_ms;
+                        performance.capture_interval_max_ms = capture_summary.interval_max_ms;
+                        active.performance.write_to(performance);
                         st.system_audio_db = if sys_db > st.system_audio_db {
                             sys_db
                         } else {
@@ -4791,6 +4981,53 @@ pub fn dispatch_toggle_recording(handle: &EngineHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_sdr_capture_prefers_direct_bgra_input() {
+        assert!(pipeline_prefers_direct_bgra(
+            CapturePixelFormat::Bgra8,
+            (1920, 1080),
+            (1920, 1080),
+        ));
+        assert!(!pipeline_prefers_direct_bgra(
+            CapturePixelFormat::Bgra8,
+            (2560, 1440),
+            (1920, 1080),
+        ));
+        assert!(!pipeline_prefers_direct_bgra(
+            CapturePixelFormat::Rgba16Float,
+            (1920, 1080),
+            (1920, 1080),
+        ));
+    }
+
+    #[test]
+    fn timing_window_keeps_bounded_percentiles_and_maximum() {
+        let mut window = TimingWindow::default();
+        for sample_us in [100_u64, 200, 300, 400, 1_000] {
+            window.observe(Duration::from_micros(sample_us));
+        }
+
+        assert_eq!(window.summary(), (5, 400, 1_000, 1_000, 1_000));
+
+        for _ in 0..PERF_WINDOW_SAMPLES {
+            window.observe(Duration::from_micros(2_000));
+        }
+        let (count, avg, p95, p99, max) = window.summary();
+        assert_eq!(count as usize, PERF_WINDOW_SAMPLES);
+        assert_eq!(avg, 2_000);
+        assert_eq!(p95, 2_000);
+        assert_eq!(p99, 2_000);
+        assert_eq!(max, 2_000);
+
+        for _ in 0..PERF_WINDOW_SAMPLES {
+            window.observe(Duration::from_micros(100));
+        }
+        assert_eq!(
+            window.summary(),
+            (PERF_WINDOW_SAMPLES as u64, 100, 100, 100, 100)
+        );
+    }
 
     #[test]
     fn aligns_leading_offset_and_midstream_hot_reload_gap_with_silent_aac_frames() {

@@ -2117,66 +2117,6 @@ pub(crate) fn clip_event_tag_colors(tag: &str) -> (Color32, Color32, Color32) {
     }
 }
 
-pub(crate) fn autoclip_event_chip(
-    ui: &mut egui::Ui,
-    title: &str,
-    subtitle: &str,
-    enabled: bool,
-    active_bg: Color32,
-    active_border: Color32,
-    active_fg: Color32,
-) -> bool {
-    let chip_w = 114.0_f32;
-    let chip_h = 44.0_f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(chip_w, chip_h), Sense::click());
-    let bg = if enabled {
-        active_bg
-    } else if resp.hovered() {
-        BG_CELL_HOVER
-    } else {
-        BG_CELL
-    };
-    let bd = if enabled {
-        active_border
-    } else if resp.hovered() {
-        INDIGO_BORDER
-    } else {
-        BORDER_GRID
-    };
-    let fg = if enabled { active_fg } else { TEXT_SECONDARY };
-    let sub_fg = if enabled { TEXT_SECONDARY } else { TEXT_LABEL };
-
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(2), bg);
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(2),
-        Stroke::new(if enabled { 1.2_f32 } else { 1.0_f32 }, bd),
-        egui::StrokeKind::Inside,
-    );
-    // Crisp status indicator dot top-right
-    p.circle_filled(
-        pos2(rect.right() - 10.0, rect.top() + 10.0),
-        3.0,
-        if enabled { active_fg } else { BORDER_GRID },
-    );
-    p.text(
-        pos2(rect.left() + 10.0, rect.top() + 13.0),
-        egui::Align2::LEFT_CENTER,
-        title,
-        FontId::monospace(10.5),
-        fg,
-    );
-    p.text(
-        pos2(rect.left() + 10.0, rect.bottom() - 13.0),
-        egui::Align2::LEFT_CENTER,
-        subtitle,
-        FontId::monospace(9.0),
-        sub_fg,
-    );
-    resp.clicked()
-}
-
 pub(crate) fn sharp_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -2445,61 +2385,6 @@ pub(crate) fn mute_toggle_button(
     )
     .on_hover_text(tooltip)
     .clicked()
-}
-
-pub(crate) fn empty_triggers_warning(ui: &mut egui::Ui, message: &str) {
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        icon_widget(
-            ui,
-            WispIcon::AlertTriangle,
-            13.0,
-            active_theme(ui.ctx()).icon_warning,
-        );
-        ui.label(
-            RichText::new(message)
-                .font(FontId::monospace(10.0))
-                .color(AMBER),
-        );
-    });
-}
-
-pub(crate) fn clip_window_slider_row<T: egui::emath::Numeric>(
-    ui: &mut egui::Ui,
-    title: &str,
-    desc: &str,
-    value: &mut T,
-    range: std::ops::RangeInclusive<T>,
-) -> bool {
-    let mut changed = false;
-    split_setting_row(
-        ui,
-        220.0,
-        |ui| {
-            ui.label(
-                RichText::new(title)
-                    .font(FontId::monospace(10.0))
-                    .strong()
-                    .color(TEXT_SECONDARY),
-            );
-            ui.label(
-                RichText::new(desc)
-                    .font(FontId::monospace(9.5))
-                    .color(TEXT_LABEL),
-            );
-        },
-        |ui| {
-            let mut val = *value;
-            if ui
-                .add(egui::Slider::new(&mut val, range).suffix(" s"))
-                .changed()
-            {
-                *value = val;
-                changed = true;
-            }
-        },
-    );
-    changed
 }
 
 pub(crate) fn retention_tier_row(

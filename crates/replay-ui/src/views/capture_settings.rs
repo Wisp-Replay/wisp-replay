@@ -910,7 +910,7 @@ impl ControlApp {
                 .lookback_secs
                 .clamp(MIN_LONG_CLIP_SECS, MAX_LOOKBACK_SECS);
             self.draft.clamp_long_clip_to_buffer();
-            let long_hotkey_lbl = self.draft.save_hotkey.clone();
+            let long_hotkey_lbl = self.draft.save_hotkey.trim().to_string();
             ui.horizontal(|ui| {
                 mono_label(
                     ui,
@@ -931,12 +931,17 @@ impl ControlApp {
                     );
                 });
             });
-            ui.label(
-                RichText::new(format!(
+            let long_desc = if long_hotkey_lbl.is_empty() {
+                "Long highlight · independent slice from the tail of the replay buffer".to_string()
+            } else {
+                format!(
                     "Long highlight ({long_hotkey_lbl}) · independent slice from the tail of the replay buffer"
-                ))
-                .font(FontId::monospace(10.0))
-                .color(TEXT_LABEL),
+                )
+            };
+            ui.label(
+                RichText::new(long_desc)
+                    .font(FontId::monospace(10.0))
+                    .color(TEXT_LABEL),
             );
             ui.add_space(8.0);
 
@@ -1038,18 +1043,23 @@ impl ControlApp {
 
             obs_divider(ui);
 
-            let short_hotkey_lbl = self.draft.short_clip_hotkey.clone();
+            let short_hotkey_lbl = self.draft.short_clip_hotkey.trim().to_string();
             split_setting_row(
                 ui,
                 184.0,
                 |ui| {
                     mono_label(ui, "SHORT CLIP LENGTH (10–30S)");
-                    ui.label(
-                        RichText::new(format!(
+                    let short_desc = if short_hotkey_lbl.is_empty() {
+                        "Quick highlight · slices tail of replay buffer".to_string()
+                    } else {
+                        format!(
                             "Quick highlight ({short_hotkey_lbl}) · slices tail of replay buffer"
-                        ))
-                        .font(FontId::monospace(10.0))
-                        .color(TEXT_LABEL),
+                        )
+                    };
+                    ui.label(
+                        RichText::new(short_desc)
+                            .font(FontId::monospace(10.0))
+                            .color(TEXT_LABEL),
                     );
                 },
                 |ui| {
@@ -1095,6 +1105,34 @@ impl ControlApp {
     }
 
     pub(crate) fn render_hotkeys_tab(&mut self, ui: &mut egui::Ui, status: &EngineStatus) {
+        let mut commit_msg: Option<&'static str> = None;
+
+        // Capture a live key combination when a row is listening.
+        if let Some(slot) = self.recording_keybind
+            && let Some(captured) = capture_egui_keybind(ui.ctx())
+        {
+            match captured {
+                CapturedKeybind::Cancel => {
+                    self.recording_keybind = None;
+                }
+                CapturedKeybind::Disable => {
+                    let prev = slot.value(&self.draft).trim().to_string();
+                    if !prev.is_empty() {
+                        self.last_bound_keybinds.insert(slot, prev);
+                    }
+                    slot.value_mut(&mut self.draft).clear();
+                    self.recording_keybind = None;
+                    commit_msg = Some("Keybind disabled.");
+                }
+                CapturedKeybind::Shortcut(shortcut) => {
+                    self.last_bound_keybinds.insert(slot, shortcut.clone());
+                    *slot.value_mut(&mut self.draft) = shortcut;
+                    self.recording_keybind = None;
+                    commit_msg = Some("Keybind updated.");
+                }
+            }
+        }
+
         let conflicts = status.conflicting_hotkeys(&self.draft);
         if !conflicts.is_empty() {
             let list = conflicts
@@ -1105,142 +1143,316 @@ impl ControlApp {
             Frame::NONE
                 .fill(AMBER_BG)
                 .stroke(Stroke::new(1.0_f32, AMBER_BORDER))
-                .corner_radius(CornerRadius::same(3))
-                .inner_margin(Margin::symmetric(12, 9))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
+                    ui.set_width((ui.available_width()).max(160.0));
                     ui.label(
-                        RichText::new(format!("GLOBAL HOTKEY CONFLICT · {list}"))
-                            .font(FontId::monospace(10.5))
+                        RichText::new("Shortcut conflict")
+                            .font(FontId::proportional(12.5))
                             .strong()
                             .color(AMBER),
                     );
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new(
-                            "Windows reported that another application (for example NVIDIA, AMD, or Discord overlay) already owns this shortcut. Choose a different preset or type a custom key combo below.",
-                        )
-                        .font(FontId::monospace(10.0))
+                        RichText::new(format!(
+                            "Another app is already using {list}. Click a highlighted shortcut to rebind it or turn it off."
+                        ))
+                        .font(FontId::proportional(11.5))
                         .color(TEXT_SECONDARY),
                     );
                 });
-            ui.add_space(10.0);
+            ui.add_space(12.0);
         }
 
+        let defaults = AppConfig::default();
+        let any_non_default = KeybindSlot::ALL.iter().any(|&slot| {
+            !slot
+                .value(&self.draft)
+                .trim()
+                .eq_ignore_ascii_case(slot.value(&defaults))
+        });
+
+        let mut interacted_any_recorder = false;
+
         grid_panel(ui, |ui| {
-            mono_label(ui, "CAPTURE HOTKEYS (ZERO INJECTION · ANTI-CHEAT SAFE)");
-            ui.add_space(10.0);
-
-            let mut commit_msg: Option<&'static str> = None;
-
-            if render_hotkey_row(
+            split_setting_row(
                 ui,
-                "OVERLAY TOGGLE",
-                !status.hotkeys_checked || status.overlay_hotkey_registered,
-                &mut self.draft.overlay_hotkey,
-                &["Alt+X", "Alt+Z", "Ctrl+Shift+O", "F8"],
-            ) {
-                commit_msg = Some("Overlay hotkey updated.");
-            }
-            obs_divider(ui);
-
-            if render_hotkey_row(
-                ui,
-                "VALORANT MALD OVERLAY · EXPERIMENTAL",
-                !status.hotkeys_checked || status.cope_overlay_hotkey_registered,
-                &mut self.draft.cope_overlay_hotkey,
-                &["Alt+C", "Alt+V", "Ctrl+Shift+C", "F6"],
-            ) {
-                commit_msg = Some("Valorant MALD overlay hotkey updated.");
-            }
-            obs_divider(ui);
-
-            let short_title = format!("SHORT CLIP ({}S)", self.draft.short_clip_secs);
-            if render_hotkey_row(
-                ui,
-                &short_title,
-                !status.hotkeys_checked || status.short_clip_hotkey_registered,
-                &mut self.draft.short_clip_hotkey,
-                &["Ctrl+Shift+F9", "Alt+F8", "F7"],
-            ) {
-                commit_msg = Some("Short clip hotkey updated.");
-            }
-            obs_divider(ui);
-
-            let long_title = format!(
-                "LONG CLIP ({})",
-                format_compact_dur(self.draft.effective_long_clip_secs())
+                124.0,
+                |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Keybinds")
+                                    .font(FontId::proportional(14.0))
+                                    .strong()
+                                    .color(TEXT_WHITE),
+                            );
+                        },
+                    );
+                },
+                |ui| {
+                    ui.add_enabled_ui(any_non_default, |ui| {
+                        if ui_secondary_button(ui, "Reset defaults", 112.0)
+                            .on_hover_text("Restore all default keybinds")
+                            .clicked()
+                        {
+                            for &slot in KeybindSlot::ALL {
+                                let default_val = slot.value(&defaults).to_string();
+                                *slot.value_mut(&mut self.draft) = default_val;
+                            }
+                            self.last_bound_keybinds.clear();
+                            self.recording_keybind = None;
+                            self.custom_keybind_edit = None;
+                            commit_msg = Some("Default keybinds restored.");
+                        }
+                    });
+                },
             );
-            if render_hotkey_row(
-                ui,
-                &long_title,
-                !status.hotkeys_checked || status.hotkey_registered,
-                &mut self.draft.save_hotkey,
-                &["Ctrl+Shift+F10", "Alt+F9", "F9"],
-            ) {
-                commit_msg = Some("Long clip hotkey updated.");
-            }
-            obs_divider(ui);
 
-            if render_hotkey_row(
-                ui,
-                "CONTINUOUS RECORDING (START / STOP)",
-                status.record_hotkey_registered,
-                &mut self.draft.record_hotkey,
-                &["Ctrl+Shift+F8", "Alt+F10", "F10"],
-            ) {
-                commit_msg = Some("Continuous recording hotkey updated.");
-            }
-            obs_divider(ui);
+            for &slot in KeybindSlot::ALL {
+                obs_divider(ui);
 
-            if render_hotkey_row(
-                ui,
-                "SCREENSHOT (PNG)",
-                !status.hotkeys_checked || status.screenshot_hotkey_registered,
-                &mut self.draft.screenshot_hotkey,
-                &["Ctrl+Shift+F11", "Alt+F11", "PrintScreen"],
-            ) {
-                commit_msg = Some("Screenshot hotkey updated.");
-            }
-            obs_divider(ui);
+                let current = slot.value(&self.draft).trim().to_string();
+                let is_enabled = !current.is_empty();
+                let is_recording = self.recording_keybind == Some(slot);
+                let has_conflict =
+                    status.hotkeys_checked && is_enabled && !slot.is_registered(status);
+                let row_label = slot.label(&self.draft);
+                let row_tip = slot.tooltip();
 
-            if render_hotkey_row(
-                ui,
-                "BOOKMARK MARKER",
-                !status.hotkeys_checked || status.bookmark_hotkey_registered,
-                &mut self.draft.bookmark_hotkey,
-                &["Ctrl+Shift+B", "Alt+B", "F12"],
-            ) {
-                commit_msg = Some("Bookmark hotkey updated.");
-            }
-            obs_divider(ui);
+                split_setting_row(
+                    ui,
+                    226.0,
+                    |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), 28.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let lbl_resp = ui.label(
+                                    RichText::new(row_label)
+                                        .font(FontId::proportional(13.0))
+                                        .color(if is_enabled {
+                                            TEXT_WHITE
+                                        } else {
+                                            TEXT_SECONDARY
+                                        }),
+                                );
+                                if !row_tip.is_empty() {
+                                    lbl_resp.on_hover_text(row_tip);
+                                }
+                                if has_conflict {
+                                    ui_badge(ui, "In use", AMBER_BG, AMBER_BORDER, AMBER)
+                                        .on_hover_text(
+                                            "Another application already owns this shortcut. Rebind or turn it off.",
+                                        );
+                                }
+                            },
+                        );
+                    },
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
 
-            if render_optional_hotkey_row(
-                ui,
-                "MUTE / UNMUTE MIC",
-                "Mutes or restores your mic globally without opening Wisp.",
-                status.mic_mute_hotkey_registered,
-                &mut self.draft.mic_mute_hotkey,
-                &["Ctrl+Shift+M", "Alt+M", "Ctrl+Alt+M"],
-            ) {
-                commit_msg = Some("Mic mute hotkey updated.");
-            }
-            obs_divider(ui);
+                            // 1. Click-to-bind shortcut box (fixed width so all rows align cleanly)
+                            let rec_resp = keybind_capture_button(
+                                ui,
+                                &current,
+                                is_recording,
+                                has_conflict,
+                                144.0,
+                            );
+                            if rec_resp.hovered() || rec_resp.clicked() {
+                                interacted_any_recorder = true;
+                            }
+                            if rec_resp.clicked() {
+                                self.recording_keybind =
+                                    if is_recording { None } else { Some(slot) };
+                            }
 
-            if render_optional_hotkey_row(
-                ui,
-                "SWITCH AUDIO PROFILE",
-                "Cycles Gaming, Streaming, Clean VOD, and Meeting audio mixes.",
-                status.audio_profile_hotkey_registered,
-                &mut self.draft.audio_profile_hotkey,
-                &["Ctrl+Shift+P", "Alt+P", "Ctrl+Alt+P"],
-            ) {
-                commit_msg = Some("Audio profile hotkey updated.");
-            }
+                            // 2. Presets & custom shortcut popover button
+                            let theme = active_theme(ui.ctx());
+                            let menu_btn = icon_only_button(
+                                ui,
+                                WispIcon::ChevronDown,
+                                12.0,
+                                theme.icon_muted,
+                                false,
+                                vec2(26.0, 28.0),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Presets and custom shortcut");
+                            if menu_btn.clicked() {
+                                self.recording_keybind = None;
+                                self.custom_keybind_edit = Some((slot, current.clone()));
+                            }
 
-            if let Some(msg) = commit_msg {
-                self.commit_config_now(Some(msg));
+                            egui::Popup::from_toggle_button_response(&menu_btn)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .gap(4.0)
+                                .width(220.0)
+                                .frame(
+                                    Frame::NONE
+                                        .fill(BG_SURFACE)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::same(8)),
+                                )
+                                .show(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    for &preset in slot.presets() {
+                                        let active = current.eq_ignore_ascii_case(preset);
+                                        if keybind_menu_option(ui, preset, active, true) {
+                                            self.last_bound_keybinds
+                                                .insert(slot, preset.to_string());
+                                            *slot.value_mut(&mut self.draft) = preset.to_string();
+                                            commit_msg = Some("Keybind updated.");
+                                            egui::Popup::close_all(ui.ctx());
+                                        }
+                                    }
+
+                                    obs_divider(ui);
+
+                                    let edit_buf = match self.custom_keybind_edit {
+                                        Some((s, ref mut text)) if s == slot => text,
+                                        _ => {
+                                            self.custom_keybind_edit =
+                                                Some((slot, current.clone()));
+                                            &mut self
+                                                .custom_keybind_edit
+                                                .as_mut()
+                                                .expect("just initialized")
+                                                .1
+                                        }
+                                    };
+
+                                    let trimmed = edit_buf.trim().to_string();
+                                    let valid =
+                                        trimmed.is_empty() || parse_hotkey_spec(&trimmed).is_ok();
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let te = ui.add(
+                                            egui::TextEdit::singleline(edit_buf)
+                                                .font(FontId::monospace(11.0))
+                                                .desired_width(136.0)
+                                                .hint_text("e.g. PrintScreen"),
+                                        );
+                                        let enter_pressed = te.lost_focus()
+                                            && ui.input(|i| i.key_pressed(Key::Enter));
+                                        let apply_clicked = ui
+                                            .add_enabled(
+                                                valid,
+                                                egui::Button::new(
+                                                    RichText::new("Apply")
+                                                        .font(FontId::proportional(11.5))
+                                                        .color(if valid {
+                                                            TEXT_WHITE
+                                                        } else {
+                                                            TEXT_LABEL
+                                                        }),
+                                                )
+                                                .fill(if valid { INDIGO_SOLID } else { BG_CELL })
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    if valid { INDIGO_BORDER } else { BORDER_GRID },
+                                                ))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(vec2(54.0, 24.0)),
+                                            )
+                                            .on_hover_cursor(if valid {
+                                                egui::CursorIcon::PointingHand
+                                            } else {
+                                                egui::CursorIcon::Default
+                                            })
+                                            .clicked();
+
+                                        if (apply_clicked || enter_pressed) && valid {
+                                            if trimmed.is_empty() {
+                                                if !current.is_empty() {
+                                                    self.last_bound_keybinds
+                                                        .insert(slot, current.clone());
+                                                }
+                                                slot.value_mut(&mut self.draft).clear();
+                                                commit_msg = Some("Keybind disabled.");
+                                            } else {
+                                                self.last_bound_keybinds
+                                                    .insert(slot, trimmed.clone());
+                                                *slot.value_mut(&mut self.draft) = trimmed;
+                                                commit_msg = Some("Keybind updated.");
+                                            }
+                                            egui::Popup::close_all(ui.ctx());
+                                        }
+                                    });
+                                    if !valid {
+                                        ui.label(
+                                            RichText::new("Use e.g. Ctrl+Shift+F9 or PrintScreen")
+                                                .font(FontId::proportional(10.5))
+                                                .color(AMBER),
+                                        );
+                                    }
+
+                                    if is_enabled {
+                                        obs_divider(ui);
+                                        if keybind_menu_option(ui, "Disable keybind", false, false)
+                                        {
+                                            self.last_bound_keybinds.insert(slot, current.clone());
+                                            slot.value_mut(&mut self.draft).clear();
+                                            commit_msg = Some("Keybind disabled.");
+                                            egui::Popup::close_all(ui.ctx());
+                                        }
+                                    }
+                                });
+
+                            ui.add_space(4.0);
+
+                            // 3. Enable / disable toggle switch (far right)
+                            let mut enabled_toggle = is_enabled;
+                            let toggle_resp = ui_toggle_switch(ui, &mut enabled_toggle)
+                                .on_hover_text(if is_enabled {
+                                    "Disable keybind"
+                                } else {
+                                    "Enable keybind"
+                                });
+                            if toggle_resp.clicked() {
+                                self.recording_keybind = None;
+                                if enabled_toggle {
+                                    let restored = self
+                                        .last_bound_keybinds
+                                        .get(&slot)
+                                        .filter(|s| {
+                                            !s.trim().is_empty() && parse_hotkey_spec(s).is_ok()
+                                        })
+                                        .cloned()
+                                        .unwrap_or_else(|| slot.enable_fallback().to_string());
+                                    *slot.value_mut(&mut self.draft) = restored;
+                                    commit_msg = Some("Keybind enabled.");
+                                } else {
+                                    if !current.is_empty() {
+                                        self.last_bound_keybinds.insert(slot, current.clone());
+                                    }
+                                    slot.value_mut(&mut self.draft).clear();
+                                    commit_msg = Some("Keybind disabled.");
+                                }
+                            }
+                        });
+                    },
+                );
             }
         });
+
+        if self.recording_keybind.is_some()
+            && !interacted_any_recorder
+            && ui.input(|i| i.pointer.any_pressed())
+        {
+            self.recording_keybind = None;
+        }
+
+        if let Some(msg) = commit_msg {
+            self.commit_config_now(Some(msg));
+        }
     }
 
     pub(crate) fn render_tbd_games_tab(&mut self, ui: &mut egui::Ui) {
@@ -1262,154 +1474,174 @@ impl ControlApp {
     }
 
     pub(crate) fn render_autoclips_tab(&mut self, ui: &mut egui::Ui, status: &EngineStatus) {
+        // ── Game Icon Selector Strip ────────────────────────────────────────────────
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+            for &game in AutoClipGame::ALL {
+                let selected = self.selected_autoclip_game == game;
+                let (state_text, state_color) = match game {
+                    AutoClipGame::Valorant => {
+                        if self.draft.valorant_auto_clip.enabled {
+                            ("Enabled".to_string(), EMERALD)
+                        } else {
+                            ("Off".to_string(), TEXT_LABEL)
+                        }
+                    }
+                    AutoClipGame::Cs2 => {
+                        if !self.draft.cs2_auto_clip.enabled {
+                            ("Off".to_string(), TEXT_LABEL)
+                        } else {
+                            cs2_status_summary(&status.cs2_gsi_status)
+                        }
+                    }
+                };
+                if autoclip_game_icon_tile(
+                    ui,
+                    game.icon_key(),
+                    game.display_name(),
+                    &state_text,
+                    state_color,
+                    selected,
+                )
+                .clicked()
+                {
+                    self.selected_autoclip_game = game;
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+
+        match self.selected_autoclip_game {
+            AutoClipGame::Valorant => self.render_valorant_autoclip_panel(ui),
+            AutoClipGame::Cs2 => self.render_cs2_autoclip_panel(ui, status),
+        }
+    }
+
+    fn render_valorant_autoclip_panel(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
 
-        // ── Valorant Zero-Injection Auto-Clipping Card ──────────────────────────────
         grid_panel(ui, |ui| {
-            let active = self.draft.valorant_auto_clip.enabled;
             split_setting_row(
                 ui,
-                104.0,
+                60.0,
                 |ui| {
-                    ui.horizontal(|ui| {
-                        mono_label(ui, "VALORANT AUTO-CLIPPING");
-                        ui.add_space(6.0);
-                        Frame::NONE
-                            .fill(if active { EMERALD_BG } else { BG_CELL })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if active { EMERALD_BORDER } else { BORDER_GRID },
-                            ))
-                            .corner_radius(CornerRadius::same(2))
-                            .inner_margin(Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("ZERO-INJECTION · PASSIVE ROI")
-                                        .font(FontId::monospace(9.0))
-                                        .strong()
-                                        .color(if active { EMERALD } else { TEXT_LABEL }),
-                                );
-                            });
-                    });
-                    ui.label(
-                        RichText::new(
-                            "Detects kills passively from your screen with zero game injection · Vanguard-safe · 0% cost when off",
-                        )
-                        .font(FontId::monospace(10.0))
-                        .color(TEXT_LABEL),
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Valorant")
+                                    .font(FontId::proportional(14.5))
+                                    .strong()
+                                    .color(TEXT_WHITE),
+                            )
+                            .on_hover_text(
+                                "Detects kills passively from captured frames with no game injection. Compatible with Streamer Mode and performance graphs.",
+                            );
+                        },
                     );
                 },
                 |ui| {
-                    let mut idx = usize::from(!self.draft.valorant_auto_clip.enabled);
-                    if segmented_group_toned(
-                        ui,
-                        &mut idx,
-                        &[("ON", SegmentTone::Emerald), ("OFF", SegmentTone::Crimson)],
-                        46.0,
-                        24.0,
-                    ) {
-                        self.draft.valorant_auto_clip.enabled = idx == 0;
-                        changed = true;
-                    }
+                    ui.allocate_ui_with_layout(
+                        vec2(44.0, 24.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            if ui_toggle_switch(ui, &mut self.draft.valorant_auto_clip.enabled)
+                                .on_hover_text(if self.draft.valorant_auto_clip.enabled {
+                                    "Turn off Valorant auto-clips"
+                                } else {
+                                    "Turn on Valorant auto-clips"
+                                })
+                                .clicked()
+                            {
+                                changed = true;
+                            }
+                        },
+                    );
                 },
             );
 
             obs_divider(ui);
 
-            ui.horizontal(|ui| {
-                field_label(ui, "EVENT TRIGGERS");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if sharp_button(ui, "CLEAR", false, vec2(52.0, 22.0)).clicked() {
-                        let v = &mut self.draft.valorant_auto_clip;
-                        v.kill = false;
-                        v.double_kill = false;
-                        v.triple_kill = false;
-                        v.quadra_kill = false;
-                        v.ace = false;
-                        v.death = false;
-                        v.assist = false;
-                        v.knife_kill = false;
-                        v.utility_kill = false;
-                        changed = true;
-                    }
-                    if sharp_button(ui, "EVERYTHING", false, vec2(84.0, 22.0)).clicked() {
-                        let v = &mut self.draft.valorant_auto_clip;
-                        v.kill = true;
-                        v.double_kill = true;
-                        v.triple_kill = true;
-                        v.quadra_kill = true;
-                        v.ace = true;
-                        v.death = true;
-                        v.assist = true;
-                        v.knife_kill = true;
-                        v.utility_kill = true;
-                        changed = true;
-                    }
-                    if sharp_button(ui, "2K+ & SPECIALS", false, vec2(106.0, 22.0)).clicked() {
-                        let v = &mut self.draft.valorant_auto_clip;
-                        v.kill = false;
-                        v.double_kill = true;
-                        v.triple_kill = true;
-                        v.quadra_kill = true;
-                        v.ace = true;
-                        v.death = false;
-                        v.assist = false;
-                        v.knife_kill = true;
-                        v.utility_kill = true;
-                        changed = true;
-                    }
-                });
-            });
-            ui.add_space(6.0);
+            split_setting_row(
+                ui,
+                168.0,
+                |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Triggers")
+                                    .font(FontId::proportional(12.5))
+                                    .strong()
+                                    .color(TEXT_WHITE),
+                            );
+                        },
+                    );
+                },
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui_compact_button(ui, "2K+", 46.0)
+                            .on_hover_text("Select 2K through Ace plus knife and ability kills")
+                            .clicked()
+                        {
+                            let v = &mut self.draft.valorant_auto_clip;
+                            v.kill = false;
+                            v.double_kill = true;
+                            v.triple_kill = true;
+                            v.quadra_kill = true;
+                            v.ace = true;
+                            v.death = false;
+                            v.assist = false;
+                            v.knife_kill = true;
+                            v.utility_kill = true;
+                            changed = true;
+                        }
+                        if ui_compact_button(ui, "All", 42.0).clicked() {
+                            let v = &mut self.draft.valorant_auto_clip;
+                            v.kill = true;
+                            v.double_kill = true;
+                            v.triple_kill = true;
+                            v.quadra_kill = true;
+                            v.ace = true;
+                            v.death = true;
+                            v.assist = true;
+                            v.knife_kill = true;
+                            v.utility_kill = true;
+                            changed = true;
+                        }
+                        if ui_compact_button(ui, "Clear", 52.0).clicked() {
+                            let v = &mut self.draft.valorant_auto_clip;
+                            v.kill = false;
+                            v.double_kill = false;
+                            v.triple_kill = false;
+                            v.quadra_kill = false;
+                            v.ace = false;
+                            v.death = false;
+                            v.assist = false;
+                            v.knife_kill = false;
+                            v.utility_kill = false;
+                            changed = true;
+                        }
+                    });
+                },
+            );
+            ui.add_space(8.0);
 
-            // Row 1: Kill Streak Tiers (Kill -> 2K -> 3K -> 4K -> Ace)
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 let v = &mut self.draft.valorant_auto_clip;
-                for (title, sub, flag, bg, bd, fg) in [
-                    (
-                        "KILL",
-                        "Single 1K",
-                        &mut v.kill,
-                        INDIGO_TINT,
-                        INDIGO_BORDER,
-                        TEXT_WHITE,
-                    ),
-                    (
-                        "2K",
-                        "Double Kill",
-                        &mut v.double_kill,
-                        INDIGO_TINT,
-                        INDIGO_BORDER,
-                        TEXT_WHITE,
-                    ),
-                    (
-                        "3K",
-                        "Triple Kill",
-                        &mut v.triple_kill,
-                        INDIGO_TINT,
-                        INDIGO_BORDER,
-                        TEXT_WHITE,
-                    ),
-                    (
-                        "4K",
-                        "Quadra Kill",
-                        &mut v.quadra_kill,
-                        INDIGO_TINT,
-                        INDIGO_BORDER,
-                        TEXT_WHITE,
-                    ),
-                    (
-                        "ACE / 5K+",
-                        "5K Ace / DM 5K+",
-                        &mut v.ace,
-                        EMERALD_BG,
-                        EMERALD_BORDER,
-                        EMERALD,
-                    ),
+                for (label, flag) in [
+                    ("Kill", &mut v.kill),
+                    ("Double kill", &mut v.double_kill),
+                    ("Triple kill", &mut v.triple_kill),
+                    ("Quadra kill", &mut v.quadra_kill),
+                    ("Ace", &mut v.ace),
                 ] {
-                    if autoclip_event_chip(ui, title, sub, *flag, bg, bd, fg) {
+                    if trigger_toggle_chip(ui, label, *flag) {
                         *flag = !*flag;
                         changed = true;
                     }
@@ -1417,45 +1649,16 @@ impl ControlApp {
             });
             ui.add_space(8.0);
 
-            // Row 2: Special Kills, Assist & Death
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 let v = &mut self.draft.valorant_auto_clip;
-                for (title, sub, flag, bg, bd, fg) in [
-                    (
-                        "KNIFE KILL",
-                        "Melee Elim",
-                        &mut v.knife_kill,
-                        CYAN_BG,
-                        CYAN_BORDER,
-                        CYAN,
-                    ),
-                    (
-                        "UTILITY KILL",
-                        "Ability / Molly",
-                        &mut v.utility_kill,
-                        CYAN_BG,
-                        CYAN_BORDER,
-                        CYAN,
-                    ),
-                    (
-                        "ASSIST",
-                        "Killfeed Assist",
-                        &mut v.assist,
-                        AMBER_BG,
-                        AMBER_BORDER,
-                        AMBER,
-                    ),
-                    (
-                        "DEATH",
-                        "Own Death VOD",
-                        &mut v.death,
-                        CRIMSON_BG,
-                        CRIMSON_BORDER,
-                        CRIMSON,
-                    ),
+                for (label, flag) in [
+                    ("Knife kill", &mut v.knife_kill),
+                    ("Ability kill", &mut v.utility_kill),
+                    ("Assist", &mut v.assist),
+                    ("Death", &mut v.death),
                 ] {
-                    if autoclip_event_chip(ui, title, sub, *flag, bg, bd, fg) {
+                    if trigger_toggle_chip(ui, label, *flag) {
                         *flag = !*flag;
                         changed = true;
                     }
@@ -1465,74 +1668,52 @@ impl ControlApp {
             if self.draft.valorant_auto_clip.enabled
                 && !self.draft.valorant_auto_clip.any_event_enabled()
             {
-                empty_triggers_warning(
-                    ui,
-                    "Auto-clipping is ON, but no event triggers are selected above.",
-                );
+                autoclip_empty_triggers_notice(ui);
             }
 
             obs_divider(ui);
 
-            field_label(ui, "CLIP WINDOW & FULL-ROUND SINGLE-CLIP MERGING");
             ui.label(
-                RichText::new(
-                    "Round-based matches hold ONE full-round clip across your replay buffer (up to ~2 min) with exact kill-by-kill Skull / Crosshair markers, saving silently to logs with zero in-game pop-ups.",
-                )
-                .font(FontId::monospace(10.0))
-                .color(TEXT_LABEL),
+                RichText::new("Clip timing")
+                    .font(FontId::proportional(12.5))
+                    .strong()
+                    .color(TEXT_WHITE),
             );
             ui.add_space(8.0);
 
-            changed |= clip_window_slider_row(
+            changed |= timing_slider_row(
                 ui,
-                "PRE-EVENT LOOKBACK",
-                "Seconds captured before the first kill / event",
+                "Before event",
+                "Seconds captured before the first kill or event.",
                 &mut self.draft.valorant_auto_clip.pre_sec,
                 4..=60,
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
-            changed |= clip_window_slider_row(
+            changed |= timing_slider_row(
                 ui,
-                "POST-EVENT TAIL",
-                "Seconds kept after the last kill (shortened to 2s on round end)",
+                "After event",
+                "Seconds kept after the last kill. Shortened to 2 seconds when a round ends.",
                 &mut self.draft.valorant_auto_clip.post_sec,
                 2..=20,
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
-            changed |= clip_window_slider_row(
+            changed |= timing_slider_row(
                 ui,
-                "MULTI-KILL MERGE CAP",
-                "Max extra span when extending one clip across chained kills",
+                "Merge window",
+                "Maximum extra duration when combining chained kills into a single clip.",
                 &mut self.draft.valorant_auto_clip.merge_window_sec,
                 10..=90,
             );
-
-            ui.add_space(8.0);
-            Frame::NONE
-                .fill(BG_OBSIDIAN)
-                .stroke(Stroke::new(1.0_f32, BORDER_GRID))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "COMPATIBILITY: Works with Streamer Mode ON and in-game Performance Stats Graphs ON (uses outer gold highlight + bottom kill emblem fallback). Also tags manual & auto clips with Match ID + Round so Library playback syncs directly to the match's .vrf MALD timeline.",
-                        )
-                        .font(FontId::monospace(9.5))
-                        .color(TEXT_SECONDARY),
-                    );
-                });
         });
 
         if changed {
             self.commit_config_now(Some("Valorant auto-clip settings saved."));
         }
+    }
 
-        ui.add_space(12.0);
-
-        // ── Counter-Strike 2 Official Valve GSI Auto-Clipping Card ──────────────────
+    fn render_cs2_autoclip_panel(&mut self, ui: &mut egui::Ui, status: &EngineStatus) {
         let mut cs2_changed = false;
         let detected_cs2 = self
             .cs2_detected_dir
@@ -1545,205 +1726,159 @@ impl ControlApp {
 
         grid_panel(ui, |ui| {
             let cs2_active = self.draft.cs2_auto_clip.enabled;
-            let (st_bg, st_bd, st_fg) = match &status.cs2_gsi_status {
-                Cs2GsiStatus::Connected { .. } => (EMERALD_BG, EMERALD_BORDER, EMERALD),
-                Cs2GsiStatus::Ready {
-                    needs_restart: false,
-                    ..
-                } => (CYAN_BG, CYAN_BORDER, CYAN),
-                Cs2GsiStatus::Ready {
-                    needs_restart: true,
-                    ..
-                }
-                | Cs2GsiStatus::GameNotFound => (AMBER_BG, AMBER_BORDER, AMBER),
-                Cs2GsiStatus::ConfigWriteFailed { .. } | Cs2GsiStatus::PortInUse { .. } => {
-                    (CRIMSON_BG, CRIMSON_BORDER, CRIMSON)
-                }
-                Cs2GsiStatus::Disabled => (BG_CELL, BORDER_GRID, TEXT_LABEL),
-            };
-            let status_badge = if cs2_active {
-                status.cs2_gsi_status.short_label()
-            } else {
-                "OFFICIAL VALVE GSI · VAC-SAFE".to_string()
-            };
-
             split_setting_row(
                 ui,
-                104.0,
+                60.0,
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        mono_label(ui, "COUNTER-STRIKE 2 AUTO-CLIPPING");
-                        ui.add_space(6.0);
-                        Frame::NONE
-                            .fill(AMBER_BG)
-                            .stroke(Stroke::new(1.0_f32, AMBER_BORDER))
-                            .corner_radius(CornerRadius::same(2))
-                            .inner_margin(Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("BETA")
-                                        .font(FontId::monospace(9.0))
-                                        .strong()
-                                        .color(AMBER),
-                                )
-                                .on_hover_text(
-                                    "Works today: Valve GSI localhost listener, auto cfg setup, and CS2 .dem COPE parsing. Still in progress: full live-match verification across CS2 updates and tactical parity with Valorant.",
-                                );
-                            });
-                        Frame::NONE
-                            .fill(st_bg)
-                            .stroke(Stroke::new(1.0_f32, st_bd))
-                            .corner_radius(CornerRadius::same(2))
-                            .inner_margin(Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(&status_badge)
-                                        .font(FontId::monospace(9.0))
-                                        .strong()
-                                        .color(st_fg),
-                                );
-                            });
-                    });
-                    ui.label(
-                        RichText::new(
-                            "Uses Valve's official Game State Integration · VAC-safe, local-only · 0% cost when off",
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new("Counter-Strike 2")
+                                .font(FontId::proportional(14.5))
+                                .strong()
+                                .color(TEXT_WHITE),
                         )
-                        .font(FontId::monospace(10.0))
-                        .color(TEXT_LABEL),
-                    );
+                        .on_hover_text(
+                            "Uses Valve Game State Integration locally on 127.0.0.1. Warmup and spectated teammates are ignored automatically.",
+                        );
+                        ui_badge(ui, "Beta", BG_CELL, BORDER_GRID, TEXT_SECONDARY).on_hover_text(
+                            "Valve GSI listener and automatic config setup are live; additional game update testing is ongoing.",
+                        );
+                        if cs2_active
+                            && let Some((badge_text, bg, bd, fg, tip)) =
+                                cs2_status_badge(&status.cs2_gsi_status)
+                        {
+                            let resp = ui_badge(ui, &badge_text, bg, bd, fg);
+                            if let Some(tip) = tip {
+                                resp.on_hover_text(tip);
+                            }
+                        }
+                    });
                 },
                 |ui| {
-                    let mut idx = usize::from(!self.draft.cs2_auto_clip.enabled);
-                    if segmented_group_toned(
-                        ui,
-                        &mut idx,
-                        &[("ON", SegmentTone::Emerald), ("OFF", SegmentTone::Crimson)],
-                        46.0,
-                        24.0,
-                    ) {
-                        self.draft.cs2_auto_clip.enabled = idx == 0;
-                        cs2_changed = true;
-                    }
+                    ui.allocate_ui_with_layout(
+                        vec2(44.0, 24.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            if ui_toggle_switch(ui, &mut self.draft.cs2_auto_clip.enabled)
+                                .on_hover_text(if self.draft.cs2_auto_clip.enabled {
+                                    "Turn off Counter-Strike 2 auto-clips"
+                                } else {
+                                    "Turn on Counter-Strike 2 auto-clips"
+                                })
+                                .clicked()
+                            {
+                                cs2_changed = true;
+                            }
+                        },
+                    );
                 },
             );
 
             obs_divider(ui);
 
-            ui.horizontal(|ui| {
-                field_label(ui, "EVENT TRIGGERS");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if sharp_button(ui, "CLEAR", false, vec2(52.0, 22.0)).clicked() {
-                        let c = &mut self.draft.cs2_auto_clip;
-                        c.kill = false;
-                        c.double_kill = false;
-                        c.triple_kill = false;
-                        c.quadra_kill = false;
-                        c.ace = false;
-                        c.headshot = false;
-                        c.knife_kill = false;
-                        c.zeus_kill = false;
-                        c.utility_kill = false;
-                        c.mvp = false;
-                        c.death = false;
-                        cs2_changed = true;
-                    }
-                    if sharp_button(ui, "EVERYTHING", false, vec2(84.0, 22.0)).clicked() {
-                        let c = &mut self.draft.cs2_auto_clip;
-                        c.kill = true;
-                        c.double_kill = true;
-                        c.triple_kill = true;
-                        c.quadra_kill = true;
-                        c.ace = true;
-                        c.headshot = true;
-                        c.knife_kill = true;
-                        c.zeus_kill = true;
-                        c.utility_kill = true;
-                        c.mvp = true;
-                        c.death = true;
-                        cs2_changed = true;
-                    }
-                    if sharp_button(ui, "3K+ HIGHLIGHTS", false, vec2(104.0, 22.0)).clicked() {
-                        let c = &mut self.draft.cs2_auto_clip;
-                        c.kill = false;
-                        c.double_kill = false;
-                        c.triple_kill = true;
-                        c.quadra_kill = true;
-                        c.ace = true;
-                        c.headshot = false;
-                        c.knife_kill = true;
-                        c.zeus_kill = true;
-                        c.utility_kill = true;
-                        c.mvp = false;
-                        c.death = false;
-                        cs2_changed = true;
-                    }
-                    if sharp_button(ui, "2K+ & SPECIALS", false, vec2(106.0, 22.0)).clicked() {
-                        let c = &mut self.draft.cs2_auto_clip;
-                        c.kill = false;
-                        c.double_kill = true;
-                        c.triple_kill = true;
-                        c.quadra_kill = true;
-                        c.ace = true;
-                        c.headshot = false;
-                        c.knife_kill = true;
-                        c.zeus_kill = true;
-                        c.utility_kill = true;
-                        c.mvp = false;
-                        c.death = false;
-                        cs2_changed = true;
-                    }
-                });
-            });
-            ui.add_space(6.0);
+            split_setting_row(
+                ui,
+                220.0,
+                |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Triggers")
+                                    .font(FontId::proportional(12.5))
+                                    .strong()
+                                    .color(TEXT_WHITE),
+                            );
+                        },
+                    );
+                },
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui_compact_button(ui, "2K+", 46.0)
+                            .on_hover_text("Select 2K through Ace plus special weapon kills")
+                            .clicked()
+                        {
+                            let c = &mut self.draft.cs2_auto_clip;
+                            c.kill = false;
+                            c.double_kill = true;
+                            c.triple_kill = true;
+                            c.quadra_kill = true;
+                            c.ace = true;
+                            c.headshot = false;
+                            c.knife_kill = true;
+                            c.zeus_kill = true;
+                            c.utility_kill = true;
+                            c.mvp = false;
+                            c.death = false;
+                            cs2_changed = true;
+                        }
+                        if ui_compact_button(ui, "3K+", 46.0)
+                            .on_hover_text("Select 3K through Ace plus special weapon kills")
+                            .clicked()
+                        {
+                            let c = &mut self.draft.cs2_auto_clip;
+                            c.kill = false;
+                            c.double_kill = false;
+                            c.triple_kill = true;
+                            c.quadra_kill = true;
+                            c.ace = true;
+                            c.headshot = false;
+                            c.knife_kill = true;
+                            c.zeus_kill = true;
+                            c.utility_kill = true;
+                            c.mvp = false;
+                            c.death = false;
+                            cs2_changed = true;
+                        }
+                        if ui_compact_button(ui, "All", 42.0).clicked() {
+                            let c = &mut self.draft.cs2_auto_clip;
+                            c.kill = true;
+                            c.double_kill = true;
+                            c.triple_kill = true;
+                            c.quadra_kill = true;
+                            c.ace = true;
+                            c.headshot = true;
+                            c.knife_kill = true;
+                            c.zeus_kill = true;
+                            c.utility_kill = true;
+                            c.mvp = true;
+                            c.death = true;
+                            cs2_changed = true;
+                        }
+                        if ui_compact_button(ui, "Clear", 52.0).clicked() {
+                            let c = &mut self.draft.cs2_auto_clip;
+                            c.kill = false;
+                            c.double_kill = false;
+                            c.triple_kill = false;
+                            c.quadra_kill = false;
+                            c.ace = false;
+                            c.headshot = false;
+                            c.knife_kill = false;
+                            c.zeus_kill = false;
+                            c.utility_kill = false;
+                            c.mvp = false;
+                            c.death = false;
+                            cs2_changed = true;
+                        }
+                    });
+                },
+            );
+            ui.add_space(8.0);
 
-            // Row 1: Kill Streak Tiers (Kill -> 2K -> 3K -> 4K -> Ace)
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 let c = &mut self.draft.cs2_auto_clip;
-                for (title, sub, flag, bg, bd, fg) in [
-                    (
-                        "KILL",
-                        "Every Kill",
-                        &mut c.kill,
-                        INDIGO_TINT,
-                        INDIGO_BORDER,
-                        TEXT_WHITE,
-                    ),
-                    (
-                        "2K",
-                        "Double Kill",
-                        &mut c.double_kill,
-                        INDIGO_TINT,
-                        INDIGO_BORDER,
-                        TEXT_WHITE,
-                    ),
-                    (
-                        "3K",
-                        "Triple Kill",
-                        &mut c.triple_kill,
-                        INDIGO_TINT,
-                        INDIGO_BORDER,
-                        TEXT_WHITE,
-                    ),
-                    (
-                        "4K",
-                        "Quadra Kill",
-                        &mut c.quadra_kill,
-                        INDIGO_TINT,
-                        INDIGO_BORDER,
-                        TEXT_WHITE,
-                    ),
-                    (
-                        "ACE / 5K+",
-                        "5K Ace Round",
-                        &mut c.ace,
-                        EMERALD_BG,
-                        EMERALD_BORDER,
-                        EMERALD,
-                    ),
+                for (label, flag) in [
+                    ("Kill", &mut c.kill),
+                    ("Double kill", &mut c.double_kill),
+                    ("Triple kill", &mut c.triple_kill),
+                    ("Quadra kill", &mut c.quadra_kill),
+                    ("Ace", &mut c.ace),
                 ] {
-                    if autoclip_event_chip(ui, title, sub, *flag, bg, bd, fg) {
+                    if trigger_toggle_chip(ui, label, *flag) {
                         *flag = !*flag;
                         cs2_changed = true;
                     }
@@ -1751,61 +1886,18 @@ impl ControlApp {
             });
             ui.add_space(8.0);
 
-            // Row 2: Special Kills, MVP & Death
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 let c = &mut self.draft.cs2_auto_clip;
-                for (title, sub, flag, bg, bd, fg) in [
-                    (
-                        "HEADSHOT",
-                        "HS Kill",
-                        &mut c.headshot,
-                        CYAN_BG,
-                        CYAN_BORDER,
-                        CYAN,
-                    ),
-                    (
-                        "KNIFE KILL",
-                        "Melee Elim",
-                        &mut c.knife_kill,
-                        CYAN_BG,
-                        CYAN_BORDER,
-                        CYAN,
-                    ),
-                    (
-                        "ZEUS KILL",
-                        "Zeus x27",
-                        &mut c.zeus_kill,
-                        CYAN_BG,
-                        CYAN_BORDER,
-                        CYAN,
-                    ),
-                    (
-                        "UTILITY",
-                        "HE / Molly",
-                        &mut c.utility_kill,
-                        CYAN_BG,
-                        CYAN_BORDER,
-                        CYAN,
-                    ),
-                    (
-                        "ROUND MVP",
-                        "MVP Star",
-                        &mut c.mvp,
-                        AMBER_BG,
-                        AMBER_BORDER,
-                        AMBER,
-                    ),
-                    (
-                        "DEATH",
-                        "Own Death VOD",
-                        &mut c.death,
-                        CRIMSON_BG,
-                        CRIMSON_BORDER,
-                        CRIMSON,
-                    ),
+                for (label, flag) in [
+                    ("Headshot", &mut c.headshot),
+                    ("Knife kill", &mut c.knife_kill),
+                    ("Zeus kill", &mut c.zeus_kill),
+                    ("Utility kill", &mut c.utility_kill),
+                    ("Round MVP", &mut c.mvp),
+                    ("Death", &mut c.death),
                 ] {
-                    if autoclip_event_chip(ui, title, sub, *flag, bg, bd, fg) {
+                    if trigger_toggle_chip(ui, label, *flag) {
                         *flag = !*flag;
                         cs2_changed = true;
                     }
@@ -1813,148 +1905,130 @@ impl ControlApp {
             });
 
             if self.draft.cs2_auto_clip.enabled && !self.draft.cs2_auto_clip.any_event_enabled() {
-                empty_triggers_warning(
-                    ui,
-                    "CS2 auto-clipping is ON, but no event triggers are selected above.",
-                );
+                autoclip_empty_triggers_notice(ui);
             }
 
             obs_divider(ui);
 
-            field_label(ui, "CLIP WINDOW, DEATHMATCH & GSI CONNECTION");
-            ui.add_space(6.0);
-
-            split_setting_row(
-                ui,
-                104.0,
-                |ui| {
-                    ui.label(
-                        RichText::new("CLIP DEATHMATCH STREAKS")
-                            .font(FontId::monospace(10.0))
-                            .strong()
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.label(
-                        RichText::new("Track life-streaks in Deathmatch (resets on death; off by default to avoid spam)")
-                            .font(FontId::monospace(9.5))
-                            .color(TEXT_LABEL),
-                    );
-                },
-                |ui| {
-                    if on_off_toggle(
-                        ui,
-                        &mut self.draft.cs2_auto_clip.clip_deathmatch,
-                        46.0,
-                        22.0,
-                    ) {
-                        cs2_changed = true;
-                    }
-                },
+            ui.label(
+                RichText::new("Clip timing")
+                    .font(FontId::proportional(12.5))
+                    .strong()
+                    .color(TEXT_WHITE),
             );
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
-            cs2_changed |= clip_window_slider_row(
+            cs2_changed |= timing_slider_row(
                 ui,
-                "PRE-EVENT LOOKBACK",
-                "Seconds captured before Kill #1 (multi-kills auto-backdate to Kill #1)",
+                "Before event",
+                "Seconds captured before the first kill in a clip.",
                 &mut self.draft.cs2_auto_clip.pre_sec,
                 4..=60,
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
-            cs2_changed |= clip_window_slider_row(
+            cs2_changed |= timing_slider_row(
                 ui,
-                "POST-EVENT TAIL",
-                "Seconds kept after the last kill (shortened to 3s when round ends)",
+                "After event",
+                "Seconds kept after the last kill. Shortened to 3 seconds when a round ends.",
                 &mut self.draft.cs2_auto_clip.post_sec,
                 2..=20,
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
-            cs2_changed |= clip_window_slider_row(
+            cs2_changed |= timing_slider_row(
                 ui,
-                "MULTI-KILL MERGE CAP",
-                "Max extra span when merging chained kills across a full round",
+                "Merge window",
+                "Maximum extra duration when combining chained kills across a round.",
                 &mut self.draft.cs2_auto_clip.merge_window_sec,
                 10..=90,
             );
-            ui.add_space(6.0);
 
+            obs_divider(ui);
+
+            ui.label(
+                RichText::new("Game State Integration")
+                    .font(FontId::proportional(12.5))
+                    .strong()
+                    .color(TEXT_WHITE),
+            );
+            ui.add_space(8.0);
+
+            split_setting_row(
+                ui,
+                60.0,
+                |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Deathmatch streaks")
+                                    .font(FontId::proportional(12.5))
+                                    .color(TEXT_WHITE),
+                            )
+                            .on_hover_text(
+                                "Track life streaks in Deathmatch. Resets on death; off by default to avoid frequent clips.",
+                            );
+                        },
+                    );
+                },
+                |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(44.0, 22.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            if ui_toggle_switch(ui, &mut self.draft.cs2_auto_clip.clip_deathmatch)
+                                .clicked()
+                            {
+                                cs2_changed = true;
+                            }
+                        },
+                    );
+                },
+            );
+            ui.add_space(10.0);
+
+            let path_lbl = match (&self.draft.cs2_auto_clip.custom_cs2_dir, &detected_cs2) {
+                (Some(custom), _) => custom.display().to_string(),
+                (None, Some(auto)) => auto.display().to_string(),
+                (None, None) => "Not detected automatically".into(),
+            };
             split_setting_row(
                 ui,
                 168.0,
                 |ui| {
                     ui.label(
-                        RichText::new("LOCALHOST GSI PORT (127.0.0.1)")
-                            .font(FontId::monospace(10.0))
-                            .strong()
-                            .color(TEXT_SECONDARY),
+                        RichText::new("CS2 folder")
+                            .font(FontId::proportional(12.5))
+                            .color(TEXT_WHITE),
+                    )
+                    .on_hover_text(
+                        "Wisp writes gamestate_integration_wisp.cfg into Counter-Strike 2's cfg directory. Restart CS2 once if it is already running.",
                     );
                     ui.label(
-                        RichText::new(
-                            "Default 47392 · change only if another local tool binds the same port",
-                        )
-                        .font(FontId::monospace(9.5))
-                        .color(TEXT_LABEL),
+                        RichText::new(&path_lbl)
+                            .font(FontId::monospace(10.0))
+                            .color(if detected_cs2.is_some() {
+                                TEXT_LABEL
+                            } else {
+                                AMBER
+                            }),
                     );
                 },
                 |ui| {
                     ui.horizontal(|ui| {
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.cs2_port_text)
-                                .font(FontId::monospace(10.5))
-                                .desired_width(82.0),
-                        );
-                        let parsed = self
-                            .cs2_port_text
-                            .trim()
-                            .parse::<u16>()
-                            .ok()
-                            .filter(|&p| p >= MIN_CS2_GSI_PORT);
-                        let dirty = parsed.is_some_and(|p| p != self.draft.cs2_auto_clip.port);
-                        let apply_clicked =
-                            dirty && primary_mini_button(ui, "APPLY", vec2(66.0, 22.0)).clicked();
-                        let enter_pressed =
-                            dirty && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if (apply_clicked || enter_pressed)
-                            && let Some(p) = parsed
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if self.draft.cs2_auto_clip.custom_cs2_dir.is_some()
+                            && ui_secondary_button(ui, "Auto", 56.0)
+                                .on_hover_text("Revert to automatic Steam detection")
+                                .clicked()
                         {
-                            self.draft.cs2_auto_clip.port = p;
+                            self.draft.cs2_auto_clip.custom_cs2_dir = None;
+                            self.cs2_detected_dir = None;
                             cs2_changed = true;
                         }
-                    });
-                },
-            );
-            ui.add_space(6.0);
-
-            let path_lbl = match (&self.draft.cs2_auto_clip.custom_cs2_dir, &detected_cs2) {
-                (Some(custom), _) => format!("Custom: {}", custom.display()),
-                (None, Some(auto)) => format!("Auto-detected: {}", auto.display()),
-                (None, None) => {
-                    "Not auto-detected via Steam — click BROWSE to select CS2 folder".into()
-                }
-            };
-            split_setting_row(
-                ui,
-                182.0,
-                |ui| {
-                    ui.label(
-                        RichText::new("CS2 INSTALL FOLDER")
-                            .font(FontId::monospace(10.0))
-                            .strong()
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.label(RichText::new(&path_lbl).font(FontId::monospace(9.5)).color(
-                        if detected_cs2.is_some() {
-                            TEXT_LABEL
-                        } else {
-                            AMBER
-                        },
-                    ));
-                },
-                |ui| {
-                    ui.horizontal(|ui| {
-                        if sharp_button(ui, "BROWSE...", false, vec2(84.0, 22.0)).clicked()
+                        if ui_secondary_button(ui, "Browse...", 84.0).clicked()
                             && let Some(folder) = rfd::FileDialog::new()
                                 .set_title("Select Counter-Strike Global Offensive folder")
                                 .pick_folder()
@@ -1963,48 +2037,1012 @@ impl ControlApp {
                             self.cs2_detected_dir = None;
                             cs2_changed = true;
                         }
-                        if self.draft.cs2_auto_clip.custom_cs2_dir.is_some()
-                            && sharp_button(ui, "AUTO", false, vec2(52.0, 22.0)).clicked()
+                    });
+                },
+            );
+            ui.add_space(10.0);
+
+            let port_parsed = self
+                .cs2_port_text
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p >= MIN_CS2_GSI_PORT);
+            split_setting_row(
+                ui,
+                168.0,
+                |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Local port")
+                                    .font(FontId::proportional(12.5))
+                                    .color(TEXT_WHITE),
+                            )
+                            .on_hover_text(
+                                "Localhost 127.0.0.1 port for Valve Game State Integration (default 47392). Change only if another tool uses this port.",
+                            );
+                        },
+                    );
+                    if port_parsed.is_none() {
+                        ui.label(
+                            RichText::new("Enter a port from 1024 to 65535")
+                                .font(FontId::proportional(10.5))
+                                .color(AMBER),
+                        );
+                    }
+                },
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.cs2_port_text)
+                                .font(FontId::monospace(11.0))
+                                .desired_width(82.0),
+                        );
+                        let dirty = port_parsed.is_some_and(|p| p != self.draft.cs2_auto_clip.port);
+                        let apply_clicked =
+                            dirty && ui_primary_compact_button(ui, "Apply", 64.0).clicked();
+                        let enter_pressed =
+                            dirty && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if (apply_clicked || enter_pressed)
+                            && let Some(p) = port_parsed
                         {
-                            self.draft.cs2_auto_clip.custom_cs2_dir = None;
-                            self.cs2_detected_dir = None;
+                            self.draft.cs2_auto_clip.port = p;
                             cs2_changed = true;
                         }
                     });
                 },
             );
-
-            ui.add_space(8.0);
-            Frame::NONE
-                .fill(BG_OBSIDIAN)
-                .stroke(Stroke::new(1.0_f32, BORDER_GRID))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "HOW IT WORKS: Wisp writes Valve's official gamestate_integration_wisp.cfg into Counter-Strike 2's cfg folder (restart CS2 once if already open). Spectated teammates and warmup are always ignored, chained kills merge into one clip with weapon + [HS] bookmarks, and CS2 .dem replays work directly in Library → Replays & MALD (34% velocity model in native u/s).",
-                        )
-                        .font(FontId::monospace(9.5))
-                        .color(TEXT_SECONDARY),
-                    );
-                });
         });
 
         if cs2_changed {
-            self.commit_config_now(Some("CS2 GSI auto-clip settings saved."));
+            self.commit_config_now(Some("Counter-Strike 2 auto-clip settings saved."));
+        }
+    }
+}
+
+/// Every configurable global keybind row in Settings -> Keybinds.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum KeybindSlot {
+    Overlay,
+    CompanionOverlay,
+    ShortClip,
+    LongClip,
+    Recording,
+    Screenshot,
+    Bookmark,
+    MicMute,
+    AudioProfile,
+}
+
+impl KeybindSlot {
+    pub(crate) const ALL: &'static [Self] = &[
+        Self::Overlay,
+        Self::CompanionOverlay,
+        Self::ShortClip,
+        Self::LongClip,
+        Self::Recording,
+        Self::Screenshot,
+        Self::Bookmark,
+        Self::MicMute,
+        Self::AudioProfile,
+    ];
+
+    fn label(self, cfg: &AppConfig) -> String {
+        match self {
+            Self::Overlay => "Overlay".to_string(),
+            Self::CompanionOverlay => "Companion overlay".to_string(),
+            Self::ShortClip => format!("Short clip ({}s)", cfg.short_clip_secs),
+            Self::LongClip => {
+                let secs = cfg.effective_long_clip_secs();
+                if secs >= 60 && secs.is_multiple_of(60) {
+                    format!("Long clip ({}m)", secs / 60)
+                } else {
+                    format!("Long clip ({secs}s)")
+                }
+            }
+            Self::Recording => "Recording".to_string(),
+            Self::Screenshot => "Screenshot".to_string(),
+            Self::Bookmark => "Bookmark".to_string(),
+            Self::MicMute => "Mute microphone".to_string(),
+            Self::AudioProfile => "Switch audio profile".to_string(),
+        }
+    }
+
+    const fn tooltip(self) -> &'static str {
+        match self {
+            Self::Overlay => "Show or hide the floating Wisp HUD.",
+            Self::CompanionOverlay => "Show or hide the companion analytics overlay.",
+            Self::ShortClip => "Save a short clip from the replay buffer.",
+            Self::LongClip => "Save a long clip from the replay buffer.",
+            Self::Recording => "Start or stop continuous recording to disk.",
+            Self::Screenshot => "Capture a PNG screenshot.",
+            Self::Bookmark => "Drop a timestamp marker on the active replay timeline.",
+            Self::MicMute => "Mute or restore your microphone globally.",
+            Self::AudioProfile => "Cycle Gaming, Streaming, Clean VOD, and Meeting audio mixes.",
+        }
+    }
+
+    const fn enable_fallback(self) -> &'static str {
+        match self {
+            Self::Overlay => "Alt+X",
+            Self::CompanionOverlay => "Alt+C",
+            Self::ShortClip => "Ctrl+Shift+F9",
+            Self::LongClip => "Ctrl+Shift+F10",
+            Self::Recording => "Ctrl+Shift+F8",
+            Self::Screenshot => "Ctrl+Shift+F11",
+            Self::Bookmark => "Ctrl+Shift+B",
+            Self::MicMute => "Ctrl+Shift+M",
+            Self::AudioProfile => "Ctrl+Shift+P",
+        }
+    }
+
+    const fn presets(self) -> &'static [&'static str] {
+        match self {
+            Self::Overlay => &["Alt+X", "Alt+Z", "Ctrl+Shift+O", "F8"],
+            Self::CompanionOverlay => &["Alt+C", "Alt+V", "Ctrl+Shift+C", "F6"],
+            Self::ShortClip => &["Ctrl+Shift+F9", "Alt+F8", "F7"],
+            Self::LongClip => &["Ctrl+Shift+F10", "Alt+F9", "F9"],
+            Self::Recording => &["Ctrl+Shift+F8", "Alt+F10", "F10"],
+            Self::Screenshot => &["Ctrl+Shift+F11", "Alt+F11", "PrintScreen"],
+            Self::Bookmark => &["Ctrl+Shift+B", "Alt+B", "F12"],
+            Self::MicMute => &["Ctrl+Shift+M", "Alt+M", "Ctrl+Alt+M"],
+            Self::AudioProfile => &["Ctrl+Shift+P", "Alt+P", "Ctrl+Alt+P"],
+        }
+    }
+
+    fn value(self, cfg: &AppConfig) -> &str {
+        match self {
+            Self::Overlay => &cfg.overlay_hotkey,
+            Self::CompanionOverlay => &cfg.cope_overlay_hotkey,
+            Self::ShortClip => &cfg.short_clip_hotkey,
+            Self::LongClip => &cfg.save_hotkey,
+            Self::Recording => &cfg.record_hotkey,
+            Self::Screenshot => &cfg.screenshot_hotkey,
+            Self::Bookmark => &cfg.bookmark_hotkey,
+            Self::MicMute => &cfg.mic_mute_hotkey,
+            Self::AudioProfile => &cfg.audio_profile_hotkey,
+        }
+    }
+
+    fn value_mut(self, cfg: &mut AppConfig) -> &mut String {
+        match self {
+            Self::Overlay => &mut cfg.overlay_hotkey,
+            Self::CompanionOverlay => &mut cfg.cope_overlay_hotkey,
+            Self::ShortClip => &mut cfg.short_clip_hotkey,
+            Self::LongClip => &mut cfg.save_hotkey,
+            Self::Recording => &mut cfg.record_hotkey,
+            Self::Screenshot => &mut cfg.screenshot_hotkey,
+            Self::Bookmark => &mut cfg.bookmark_hotkey,
+            Self::MicMute => &mut cfg.mic_mute_hotkey,
+            Self::AudioProfile => &mut cfg.audio_profile_hotkey,
+        }
+    }
+
+    const fn is_registered(self, status: &EngineStatus) -> bool {
+        match self {
+            Self::Overlay => status.overlay_hotkey_registered,
+            Self::CompanionOverlay => status.cope_overlay_hotkey_registered,
+            Self::ShortClip => status.short_clip_hotkey_registered,
+            Self::LongClip => status.hotkey_registered,
+            Self::Recording => status.record_hotkey_registered,
+            Self::Screenshot => status.screenshot_hotkey_registered,
+            Self::Bookmark => status.bookmark_hotkey_registered,
+            Self::MicMute => status.mic_mute_hotkey_registered,
+            Self::AudioProfile => status.audio_profile_hotkey_registered,
+        }
+    }
+}
+
+/// Games that currently support live auto-clipping triggers in Wisp.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) enum AutoClipGame {
+    #[default]
+    Valorant,
+    Cs2,
+}
+
+impl AutoClipGame {
+    pub(crate) const ALL: &'static [Self] = &[Self::Valorant, Self::Cs2];
+
+    pub(crate) fn default_for_config(cfg: &AppConfig) -> Self {
+        if cfg.cs2_auto_clip.enabled && !cfg.valorant_auto_clip.enabled {
+            Self::Cs2
+        } else {
+            Self::Valorant
+        }
+    }
+
+    pub(crate) const fn icon_key(self) -> &'static str {
+        match self {
+            Self::Valorant => "Valorant",
+            Self::Cs2 => "CS2",
+        }
+    }
+
+    pub(crate) const fn display_name(self) -> &'static str {
+        match self {
+            Self::Valorant => "Valorant",
+            Self::Cs2 => "Counter-Strike 2",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CapturedKeybind {
+    Cancel,
+    Disable,
+    Shortcut(String),
+}
+
+fn format_captured_keybind(modifiers: egui::Modifiers, key: Key) -> Option<CapturedKeybind> {
+    if key == Key::Escape {
+        return Some(CapturedKeybind::Cancel);
+    }
+    if matches!(key, Key::Backspace | Key::Delete)
+        && !modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.shift
+    {
+        return Some(CapturedKeybind::Disable);
+    }
+    let key_name = egui_key_to_hotkey_name(key)?;
+    let mut parts = Vec::with_capacity(4);
+    if modifiers.ctrl {
+        parts.push("Ctrl");
+    }
+    if modifiers.alt {
+        parts.push("Alt");
+    }
+    if modifiers.shift {
+        parts.push("Shift");
+    }
+    parts.push(key_name);
+    let combo = parts.join("+");
+    parse_hotkey_spec(&combo)
+        .ok()
+        .map(|_| CapturedKeybind::Shortcut(combo))
+}
+
+fn capture_egui_keybind(ctx: &egui::Context) -> Option<CapturedKeybind> {
+    ctx.input(|i| {
+        for event in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = event
+                && let Some(captured) = format_captured_keybind(*modifiers, *key)
+            {
+                return Some(captured);
+            }
+        }
+        None
+    })
+}
+
+const fn egui_key_to_hotkey_name(key: Key) -> Option<&'static str> {
+    match key {
+        Key::A => Some("A"),
+        Key::B => Some("B"),
+        Key::C => Some("C"),
+        Key::D => Some("D"),
+        Key::E => Some("E"),
+        Key::F => Some("F"),
+        Key::G => Some("G"),
+        Key::H => Some("H"),
+        Key::I => Some("I"),
+        Key::J => Some("J"),
+        Key::K => Some("K"),
+        Key::L => Some("L"),
+        Key::M => Some("M"),
+        Key::N => Some("N"),
+        Key::O => Some("O"),
+        Key::P => Some("P"),
+        Key::Q => Some("Q"),
+        Key::R => Some("R"),
+        Key::S => Some("S"),
+        Key::T => Some("T"),
+        Key::U => Some("U"),
+        Key::V => Some("V"),
+        Key::W => Some("W"),
+        Key::X => Some("X"),
+        Key::Y => Some("Y"),
+        Key::Z => Some("Z"),
+        Key::Num0 => Some("0"),
+        Key::Num1 => Some("1"),
+        Key::Num2 => Some("2"),
+        Key::Num3 => Some("3"),
+        Key::Num4 => Some("4"),
+        Key::Num5 => Some("5"),
+        Key::Num6 => Some("6"),
+        Key::Num7 => Some("7"),
+        Key::Num8 => Some("8"),
+        Key::Num9 => Some("9"),
+        Key::F1 => Some("F1"),
+        Key::F2 => Some("F2"),
+        Key::F3 => Some("F3"),
+        Key::F4 => Some("F4"),
+        Key::F5 => Some("F5"),
+        Key::F6 => Some("F6"),
+        Key::F7 => Some("F7"),
+        Key::F8 => Some("F8"),
+        Key::F9 => Some("F9"),
+        Key::F10 => Some("F10"),
+        Key::F11 => Some("F11"),
+        Key::F12 => Some("F12"),
+        Key::F13 => Some("F13"),
+        Key::F14 => Some("F14"),
+        Key::F15 => Some("F15"),
+        Key::F16 => Some("F16"),
+        Key::F17 => Some("F17"),
+        Key::F18 => Some("F18"),
+        Key::F19 => Some("F19"),
+        Key::F20 => Some("F20"),
+        Key::F21 => Some("F21"),
+        Key::F22 => Some("F22"),
+        Key::F23 => Some("F23"),
+        Key::F24 => Some("F24"),
+        Key::Tab => Some("Tab"),
+        Key::Backtick => Some("`"),
+        Key::Insert => Some("Insert"),
+        Key::Home => Some("Home"),
+        Key::End => Some("End"),
+        Key::PageUp => Some("PageUp"),
+        Key::PageDown => Some("PageDown"),
+        _ => None,
+    }
+}
+
+fn cs2_status_summary(status: &Cs2GsiStatus) -> (String, Color32) {
+    match status {
+        Cs2GsiStatus::Connected { map, .. } => {
+            if map.is_empty() {
+                ("Connected".to_string(), EMERALD)
+            } else {
+                (format!("Live ({map})"), EMERALD)
+            }
+        }
+        Cs2GsiStatus::Ready {
+            needs_restart: false,
+            ..
+        } => ("Enabled".to_string(), EMERALD),
+        Cs2GsiStatus::Ready {
+            needs_restart: true,
+            ..
+        } => ("Restart CS2".to_string(), AMBER),
+        Cs2GsiStatus::GameNotFound => ("CS2 not found".to_string(), AMBER),
+        Cs2GsiStatus::PortInUse { .. } => ("Port busy".to_string(), CRIMSON),
+        Cs2GsiStatus::ConfigWriteFailed { .. } => ("Config error".to_string(), CRIMSON),
+        Cs2GsiStatus::Disabled => ("Off".to_string(), TEXT_LABEL),
+    }
+}
+
+fn cs2_status_badge(
+    status: &Cs2GsiStatus,
+) -> Option<(String, Color32, Color32, Color32, Option<String>)> {
+    match status {
+        Cs2GsiStatus::Connected { map, round, .. } => {
+            let label = if map.is_empty() {
+                "Connected".to_string()
+            } else if *round > 0 {
+                format!("Live on {map} (R{round})")
+            } else {
+                format!("Live on {map}")
+            };
+            Some((label, EMERALD_BG, EMERALD_BORDER, EMERALD, None))
+        }
+        Cs2GsiStatus::Ready {
+            port,
+            needs_restart: true,
+            ..
+        } => Some((
+            "Restart CS2".to_string(),
+            AMBER_BG,
+            AMBER_BORDER,
+            AMBER,
+            Some(format!(
+                "Config installed for port {port}. Restart Counter-Strike 2 to connect."
+            )),
+        )),
+        Cs2GsiStatus::Ready {
+            needs_restart: false,
+            ..
+        }
+        | Cs2GsiStatus::Disabled => None,
+        Cs2GsiStatus::GameNotFound => Some((
+            "CS2 not found".to_string(),
+            AMBER_BG,
+            AMBER_BORDER,
+            AMBER,
+            Some("Select your Counter-Strike 2 folder below.".to_string()),
+        )),
+        Cs2GsiStatus::PortInUse { port } => Some((
+            format!("Port {port} busy"),
+            CRIMSON_BG,
+            CRIMSON_BORDER,
+            CRIMSON,
+            Some("Change the local port below to an unused port.".to_string()),
+        )),
+        Cs2GsiStatus::ConfigWriteFailed { detail } => Some((
+            "Config error".to_string(),
+            CRIMSON_BG,
+            CRIMSON_BORDER,
+            CRIMSON,
+            Some(sanitize_ui_diagnostic_text(detail)),
+        )),
+    }
+}
+
+fn ui_toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *value = !*value;
+    }
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let (track_fill, track_stroke, thumb_fill) = if *value {
+            (
+                if hovered {
+                    INDIGO_SOLID_HOVER
+                } else {
+                    INDIGO_SOLID
+                },
+                INDIGO_BORDER,
+                TEXT_WHITE,
+            )
+        } else {
+            (
+                if hovered { BG_CELL_HOVER } else { BG_CELL },
+                if hovered { INDIGO_BORDER } else { BORDER_GRID },
+                if hovered { TEXT_SECONDARY } else { TEXT_LABEL },
+            )
+        };
+        let p = ui.painter();
+        let radius = rect.height() * 0.5;
+        p.rect_filled(rect, CornerRadius::same(radius as u8), track_fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(radius as u8),
+            Stroke::new(1.0_f32, track_stroke),
+            egui::StrokeKind::Inside,
+        );
+        let thumb_r = radius - 3.0;
+        let thumb_x = if *value {
+            rect.right() - radius
+        } else {
+            rect.left() + radius
+        };
+        p.circle_filled(pos2(thumb_x, rect.center().y), thumb_r, thumb_fill);
+    }
+    resp
+}
+
+fn ui_secondary_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let resp = ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(FontId::proportional(12.0))
+                .color(if enabled { TEXT_SECONDARY } else { TEXT_LABEL }),
+        )
+        .fill(BG_CELL)
+        .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(vec2(min_w, 28.0)),
+    );
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn ui_compact_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(FontId::proportional(11.5))
+                .color(TEXT_SECONDARY),
+        )
+        .fill(BG_CELL)
+        .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(vec2(min_w, 24.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn ui_primary_compact_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(FontId::proportional(11.5))
+                .strong()
+                .color(TEXT_WHITE),
+        )
+        .fill(INDIGO_SOLID)
+        .stroke(Stroke::new(1.0_f32, INDIGO_BORDER))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(vec2(min_w, 24.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn ui_badge(
+    ui: &mut egui::Ui,
+    text: &str,
+    bg: Color32,
+    border: Color32,
+    fg: Color32,
+) -> egui::Response {
+    Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .font(FontId::proportional(10.5))
+                    .strong()
+                    .color(fg),
+            )
+        })
+        .response
+}
+
+fn keybind_capture_button(
+    ui: &mut egui::Ui,
+    current: &str,
+    recording: bool,
+    has_conflict: bool,
+    width: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    let is_empty = current.is_empty();
+
+    let (fill, stroke, text_col) = if recording {
+        (INDIGO_TINT, INDIGO_BORDER, TEXT_WHITE)
+    } else if has_conflict {
+        (AMBER_BG, AMBER_BORDER, AMBER)
+    } else if hovered {
+        (BG_CELL_HOVER, INDIGO_BORDER, TEXT_WHITE)
+    } else if is_empty {
+        (BG_OBSIDIAN, BORDER_GRID, TEXT_LABEL)
+    } else {
+        (BG_CELL, BORDER_GRID, TEXT_WHITE)
+    };
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(4), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, stroke),
+            egui::StrokeKind::Inside,
+        );
+        let (display, font) = if recording {
+            ("Press keys...", FontId::proportional(11.5))
+        } else if is_empty {
+            ("Disabled", FontId::proportional(11.5))
+        } else {
+            (current, FontId::monospace(11.0))
+        };
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            display,
+            font,
+            text_col,
+        );
+    }
+
+    resp.on_hover_text(if recording {
+        "Press a key combination, Backspace to disable, or Esc to cancel"
+    } else {
+        "Click and press a key combination to rebind"
+    })
+}
+
+fn keybind_menu_option(ui: &mut egui::Ui, label: &str, active: bool, monospace: bool) -> bool {
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let fill = if active {
+            INDIGO_TINT
+        } else if resp.hovered() {
+            BG_CELL_HOVER
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            p.rect_filled(rect, CornerRadius::same(4), fill);
+        }
+        let font = if monospace {
+            FontId::monospace(11.0)
+        } else {
+            FontId::proportional(12.0)
+        };
+        let fg = if active || resp.hovered() {
+            TEXT_WHITE
+        } else {
+            TEXT_SECONDARY
+        };
+        p.text(
+            pos2(rect.left() + 8.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            fg,
+        );
+        if active {
+            paint_icon_centered(
+                p,
+                ui.ctx(),
+                pos2(rect.right() - 12.0, rect.center().y),
+                12.0,
+                WispIcon::Check,
+                active_theme(ui.ctx()).icon_accent,
+            );
+        }
+    }
+    resp.clicked()
+}
+
+fn autoclip_game_icon_tile(
+    ui: &mut egui::Ui,
+    icon_key: &str,
+    name: &str,
+    status_text: &str,
+    status_color: Color32,
+    selected: bool,
+) -> egui::Response {
+    let tile_size = vec2(204.0, 56.0);
+    let (rect, resp) = ui.allocate_exact_size(tile_size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if selected {
+            INDIGO_TINT
+        } else if hovered {
+            BG_CELL_HOVER
+        } else {
+            BG_SURFACE
+        };
+        let border = if selected {
+            INDIGO_BORDER
+        } else if hovered {
+            Color32::from_rgb(56, 56, 76)
+        } else {
+            BORDER_GRID
+        };
+        let stroke_w = if selected { 1.5_f32 } else { 1.0_f32 };
+
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(6), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(stroke_w, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let icon_rect = Rect::from_min_size(
+            pos2(rect.left() + 10.0, rect.center().y - 18.0),
+            vec2(36.0, 36.0),
+        );
+        paint_game_icon(p, ui.ctx(), icon_rect, icon_key);
+
+        let text_x = icon_rect.right() + 10.0;
+        p.text(
+            pos2(text_x, rect.center().y - 8.0),
+            egui::Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(13.0),
+            if selected || hovered {
+                TEXT_WHITE
+            } else {
+                TEXT_SECONDARY
+            },
+        );
+        p.text(
+            pos2(text_x, rect.center().y + 10.0),
+            egui::Align2::LEFT_CENTER,
+            status_text,
+            FontId::proportional(11.0),
+            status_color,
+        );
+    }
+
+    resp
+}
+
+fn trigger_toggle_chip(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    let font = FontId::proportional(12.0);
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(label.to_string(), font.clone(), TEXT_WHITE)
+            .size()
+            .x
+    });
+    // Reserve consistent width for the checkmark slot so toggling never causes layout shift.
+    let chip_w = (text_w + 38.0).ceil().max(84.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(chip_w, 32.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if enabled {
+            INDIGO_TINT
+        } else if hovered {
+            BG_CELL_HOVER
+        } else {
+            BG_CELL
+        };
+        let border = if enabled {
+            INDIGO_BORDER
+        } else if hovered {
+            Color32::from_rgb(56, 56, 76)
+        } else {
+            BORDER_GRID
+        };
+        let fg = if enabled || hovered {
+            TEXT_WHITE
+        } else {
+            TEXT_SECONDARY
+        };
+
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(4), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let icon_center = pos2(rect.left() + 14.0, rect.center().y);
+        if enabled {
+            paint_icon_centered(
+                p,
+                ui.ctx(),
+                icon_center,
+                12.0,
+                WispIcon::Check,
+                active_theme(ui.ctx()).icon_accent,
+            );
+        } else {
+            p.circle_stroke(icon_center, 4.5, Stroke::new(1.0_f32, BORDER_GRID));
         }
 
-        ui.add_space(12.0);
-        render_roadmap_card(
-            ui,
-            "UPCOMING GAMES",
-            "PLANNED",
-            "Additional zero-injection game auto-clipping adapters currently planned.",
-            &[
-                "Apex Legends: Passive killfeed, knockdown & squad-wipe auto-clipping (zero game injection, EAC-safe)",
-            ],
-            None,
+        p.text(
+            pos2(rect.left() + 26.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            fg,
         );
+    }
+
+    resp.clicked()
+}
+
+fn autoclip_empty_triggers_notice(ui: &mut egui::Ui) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        icon_widget(
+            ui,
+            WispIcon::AlertTriangle,
+            13.0,
+            active_theme(ui.ctx()).icon_warning,
+        );
+        ui.label(
+            RichText::new("Select at least one trigger to record auto-clips.")
+                .font(FontId::proportional(11.5))
+                .color(AMBER),
+        );
+    });
+}
+
+fn timing_slider_row<T: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    title: &str,
+    tooltip: &str,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+) -> bool {
+    let mut commit = false;
+    split_setting_row(
+        ui,
+        220.0,
+        |ui| {
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 22.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .font(FontId::proportional(12.5))
+                            .color(TEXT_WHITE),
+                    )
+                    .on_hover_text(tooltip);
+                },
+            );
+        },
+        |ui| {
+            let mut val = *value;
+            let resp = ui.add(egui::Slider::new(&mut val, range).suffix(" s"));
+            if resp.changed() {
+                *value = val;
+            }
+            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                commit = true;
+            }
+        },
+    );
+    commit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captured_keybinds_format_shortcuts_cancel_and_disable() {
+        assert_eq!(
+            format_captured_keybind(egui::Modifiers::NONE, Key::Escape),
+            Some(CapturedKeybind::Cancel)
+        );
+        assert_eq!(
+            format_captured_keybind(egui::Modifiers::NONE, Key::Backspace),
+            Some(CapturedKeybind::Disable)
+        );
+        assert_eq!(
+            format_captured_keybind(egui::Modifiers::NONE, Key::Delete),
+            Some(CapturedKeybind::Disable)
+        );
+        assert_eq!(
+            format_captured_keybind(
+                egui::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..egui::Modifiers::NONE
+                },
+                Key::F10,
+            ),
+            Some(CapturedKeybind::Shortcut("Ctrl+Shift+F10".to_string()))
+        );
+        assert_eq!(
+            format_captured_keybind(
+                egui::Modifiers {
+                    alt: true,
+                    ..egui::Modifiers::NONE
+                },
+                Key::X,
+            ),
+            Some(CapturedKeybind::Shortcut("Alt+X".to_string()))
+        );
+        assert_eq!(
+            format_captured_keybind(egui::Modifiers::NONE, Key::Space),
+            None
+        );
+    }
+
+    #[test]
+    fn keybind_slot_fallbacks_and_presets_are_all_valid() {
+        let mut cfg = AppConfig::default();
+        for &slot in KeybindSlot::ALL {
+            assert!(
+                parse_hotkey_spec(slot.enable_fallback()).is_ok(),
+                "fallback for {slot:?} must parse cleanly"
+            );
+            for &preset in slot.presets() {
+                assert!(
+                    parse_hotkey_spec(preset).is_ok(),
+                    "preset {preset} for {slot:?} must parse cleanly"
+                );
+            }
+            slot.value_mut(&mut cfg).clear();
+            assert!(slot.value(&cfg).is_empty());
+        }
+        assert_eq!(cfg.validate(), Ok(()));
+    }
+
+    #[test]
+    fn autoclip_game_defaults_to_enabled_game() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            AutoClipGame::default_for_config(&cfg),
+            AutoClipGame::Valorant
+        );
+        cfg.cs2_auto_clip.enabled = true;
+        assert_eq!(AutoClipGame::default_for_config(&cfg), AutoClipGame::Cs2);
+        cfg.valorant_auto_clip.enabled = true;
+        assert_eq!(
+            AutoClipGame::default_for_config(&cfg),
+            AutoClipGame::Valorant
+        );
+    }
+
+    #[test]
+    fn initial_tab_and_unbound_keybind_labels_format_cleanly() {
+        assert_eq!(InitialTab::parse("keybinds"), InitialTab::Hotkeys);
+        assert_eq!(InitialTab::parse("hotkeys"), InitialTab::Hotkeys);
+        assert_eq!(InitialTab::parse("capture-hotkeys"), InitialTab::Hotkeys);
+        assert_eq!(
+            format_label_with_keybind("Take Screenshot", ""),
+            "Take Screenshot"
+        );
+        assert_eq!(
+            format_label_with_keybind("Take Screenshot", "   "),
+            "Take Screenshot"
+        );
+        assert_eq!(
+            format_label_with_keybind("Take Screenshot", "PrintScreen"),
+            "Take Screenshot (PrintScreen)"
+        );
+    }
+
+    #[test]
+    fn keybind_and_autoclip_widgets_render_headlessly_without_panic() {
+        let ctx = egui::Context::default();
+        let mut enabled = true;
+        let mut pre_sec: u16 = 15;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui_toggle_switch(ui, &mut enabled);
+                let _ = keybind_capture_button(ui, "Ctrl+Shift+F10", false, false, 144.0);
+                let _ = keybind_capture_button(ui, "", false, false, 144.0);
+                let _ = keybind_capture_button(ui, "Alt+X", true, true, 144.0);
+                let _ =
+                    autoclip_game_icon_tile(ui, "Valorant", "Valorant", "Enabled", EMERALD, true);
+                let _ = autoclip_game_icon_tile(
+                    ui,
+                    "CS2",
+                    "Counter-Strike 2",
+                    "Off",
+                    TEXT_LABEL,
+                    false,
+                );
+                let _ = trigger_toggle_chip(ui, "Double kill", true);
+                let _ = trigger_toggle_chip(ui, "Headshot", false);
+                let _ = timing_slider_row(ui, "Before event", "Tip", &mut pre_sec, 4..=60);
+            });
+        });
+
+        assert_eq!(
+            cs2_status_badge(&Cs2GsiStatus::Disabled),
+            None,
+            "disabled CS2 must not show a status badge"
+        );
+        assert_eq!(
+            cs2_status_badge(&Cs2GsiStatus::Ready {
+                port: 47392,
+                cfg_installed: true,
+                needs_restart: false,
+            }),
+            None,
+            "ready CS2 without restart needed must not show a noisy badge"
+        );
+        let restart_badge = cs2_status_badge(&Cs2GsiStatus::Ready {
+            port: 47392,
+            cfg_installed: true,
+            needs_restart: true,
+        })
+        .expect("restart-needed status should surface an exception badge");
+        assert_eq!(restart_badge.0, "Restart CS2");
     }
 }

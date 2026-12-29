@@ -337,7 +337,12 @@ fn register_all_hotkeys(hwnd: HWND) {
         "cope-overlay",
         &hk.cope_overlay,
     );
-    let _ = register_hotkey_for_hwnd(hwnd, COPE_LOCK_HOTKEY_ID, "cope-lock", "Alt+Shift+C");
+    let cope_lock_binding = if hk.cope_overlay.trim().is_empty() {
+        ""
+    } else {
+        "Alt+Shift+C"
+    };
+    let _ = register_hotkey_for_hwnd(hwnd, COPE_LOCK_HOTKEY_ID, "cope-lock", cope_lock_binding);
     let mic_mute_ok = register_hotkey_for_hwnd(hwnd, MIC_MUTE_HOTKEY_ID, "mic-mute", &hk.mic_mute);
     let audio_profile_ok = register_hotkey_for_hwnd(
         hwnd,
@@ -357,17 +362,19 @@ fn register_all_hotkeys(hwnd: HWND) {
         audio_profile_ok,
     );
     let conflicts: Vec<(&'static str, String)> = [
-        (overlay_ok, "Overlay Toggle", &hk.overlay),
-        (cope_ok, "Companion Overlay", &hk.cope_overlay),
-        (short_ok, "Short Clip", &hk.short_clip),
-        (save_ok, "Long Clip", &hk.save),
-        (rec_ok, "Record Toggle", &hk.record),
+        (overlay_ok, "Overlay", &hk.overlay),
+        (cope_ok, "Companion overlay", &hk.cope_overlay),
+        (short_ok, "Short clip", &hk.short_clip),
+        (save_ok, "Long clip", &hk.save),
+        (rec_ok, "Recording", &hk.record),
         (shot_ok, "Screenshot", &hk.screenshot),
         (mark_ok, "Bookmark", &hk.bookmark),
+        (mic_mute_ok, "Mute microphone", &hk.mic_mute),
+        (audio_profile_ok, "Switch audio profile", &hk.audio_profile),
     ]
     .into_iter()
-    .filter(|(ok, _, _)| !*ok)
-    .map(|(_, label, key)| (label, key.clone()))
+    .filter(|(ok, _, key)| !key.trim().is_empty() && !*ok)
+    .map(|(_, label, key)| (label, key.trim().to_string()))
     .collect();
     if !conflicts.is_empty() {
         (state.callbacks.on_hotkey_conflicts)(conflicts);
@@ -519,33 +526,37 @@ fn show_context_menu(hwnd: HWND) {
     } else {
         "Start Instant Replay"
     };
+    let fmt_menu_key = |label: &str, detail: Option<&str>, key: &str| -> String {
+        let key = key.trim();
+        match (detail, key.is_empty()) {
+            (Some(d), false) => format!("{label} ({d} · {key})"),
+            (Some(d), true) => format!("{label} ({d})"),
+            (None, false) => format!("{label} ({key})"),
+            (None, true) => label.to_string(),
+        }
+    };
     let rec_label = if status.is_recording {
         if status.recording_starting {
-            format!("■ Stop Recording (Starting… · {})", cfg.record_hotkey)
+            fmt_menu_key("■ Stop Recording", Some("Starting…"), &cfg.record_hotkey)
         } else {
-            format!(
-                "■ Stop Recording (REC {} · {})",
-                format_rec_duration(status.recording_elapsed_secs),
-                cfg.record_hotkey
-            )
+            let rec_dur = format!("REC {}", format_rec_duration(status.recording_elapsed_secs));
+            fmt_menu_key("■ Stop Recording", Some(&rec_dur), &cfg.record_hotkey)
         }
     } else {
-        format!("● Start Recording ({})", cfg.record_hotkey)
+        fmt_menu_key("● Start Recording", None, &cfg.record_hotkey)
     };
-    let toggle_overlay_label = format!("Toggle Overlay ({})", cfg.overlay_hotkey);
-    let short_label = format!(
-        "Save Short Clip ({}s · {})",
-        cfg.short_clip_secs, cfg.short_clip_hotkey
-    );
+    let toggle_overlay_label = fmt_menu_key("Toggle Overlay", None, &cfg.overlay_hotkey);
+    let short_dur = format!("{}s", cfg.short_clip_secs);
+    let short_label = fmt_menu_key("Save Short Clip", Some(&short_dur), &cfg.short_clip_hotkey);
     let long_secs = cfg.effective_long_clip_secs();
     let long_dur = if long_secs >= 60 && long_secs % 60 == 0 {
         format!("{}m", long_secs / 60)
     } else {
         format!("{long_secs}s")
     };
-    let save_label = format!("Save Long Clip ({long_dur} · {})", cfg.save_hotkey);
-    let shot_label = format!("Take Screenshot ({})", cfg.screenshot_hotkey);
-    let mark_label = format!("Add Bookmark ({})", cfg.bookmark_hotkey);
+    let save_label = fmt_menu_key("Save Long Clip", Some(&long_dur), &cfg.save_hotkey);
+    let shot_label = fmt_menu_key("Take Screenshot", None, &cfg.screenshot_hotkey);
+    let mark_label = fmt_menu_key("Add Bookmark", None, &cfg.bookmark_hotkey);
 
     // SAFETY: Standard Win32 popup menu anchored at current cursor position.
     unsafe {
@@ -553,9 +564,15 @@ fn show_context_menu(hwnd: HWND) {
             return;
         };
         let overlay_w = to_wide_z(&toggle_overlay_label);
-        let cope_overlay_label = format!("Toggle Companion Overlay ({})", cfg.cope_overlay_hotkey);
+        let cope_overlay_label =
+            fmt_menu_key("Toggle Companion Overlay", None, &cfg.cope_overlay_hotkey);
         let cope_overlay_w = to_wide_z(&cope_overlay_label);
-        let cope_lock_w = to_wide_z("Lock / Unlock Companion Overlay Click-Through (Alt+Shift+C)");
+        let cope_lock_label = if cfg.cope_overlay_hotkey.trim().is_empty() {
+            "Lock / Unlock Companion Overlay Click-Through"
+        } else {
+            "Lock / Unlock Companion Overlay Click-Through (Alt+Shift+C)"
+        };
+        let cope_lock_w = to_wide_z(cope_lock_label);
         let settings_w = to_wide_z("Open Settings Window");
         let clips_w = to_wide_z("Open Clips & Screenshots");
         let replays_w = to_wide_z("Open Match Analytics [Experimental]");

@@ -665,10 +665,18 @@ impl ControlApp {
             let (headline, detail) = match &self.library_filter {
                     LibraryFilter::All => (
                         "No clips saved yet.",
-                        format!(
-                            "Press {} or click LONG/SHORT in the top bar to flush the replay buffer.",
-                            self.handle.config().save_hotkey
-                        ),
+                        {
+                            let cfg_now = self.handle.config();
+                            let key = cfg_now.save_hotkey.trim();
+                            if key.is_empty() {
+                                "Click LONG or SHORT in the top bar to flush the replay buffer."
+                                    .to_string()
+                            } else {
+                                format!(
+                                    "Press {key} or click LONG/SHORT in the top bar to flush the replay buffer."
+                                )
+                            }
+                        },
                     ),
                     LibraryFilter::Today => (
                         "No clips recorded today.",
@@ -1292,10 +1300,18 @@ impl ControlApp {
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!(
-                    "Press {} or click SHOT on the minimal overlay to capture an instant PNG.",
-                    self.handle.config().screenshot_hotkey
-                ))
+                RichText::new({
+                    let cfg_now = self.handle.config();
+                    let key = cfg_now.screenshot_hotkey.trim();
+                    if key.is_empty() {
+                        "Click SHOT in the top bar or overlay to capture an instant PNG."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Press {key} or click SHOT on the minimal overlay to capture an instant PNG."
+                        )
+                    }
+                })
                 .font(FontId::monospace(11.0))
                 .color(TEXT_LABEL),
             );

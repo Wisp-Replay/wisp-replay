@@ -3369,7 +3369,11 @@ fn run_engine_supervisor(
                                 ToastTone::Info,
                                 "● REC",
                                 "Recording started",
-                                format!("Press {} to stop & save MP4", cfg.record_hotkey),
+                                if cfg.record_hotkey.trim().is_empty() {
+                                    "Use tray or Wisp window to stop & save MP4".to_string()
+                                } else {
+                                    format!("Press {} to stop & save MP4", cfg.record_hotkey)
+                                },
                             ),
                         );
                     } else if should_stop {

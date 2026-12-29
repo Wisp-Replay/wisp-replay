@@ -128,7 +128,7 @@ pub fn resolve_diag_scenario_id(explicit: Option<&str>) -> Option<String> {
 
 /// Sanitized, bounded operational telemetry counters mirrored into [`EngineStatus`] and
 /// exported into `runtime-telemetry.json` inside diagnostics bundles.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RuntimeBackendCapabilities {
     /// Platform identifier selected by the build/runtime adapter.
@@ -151,28 +151,6 @@ pub struct RuntimeBackendCapabilities {
     pub nv12_video_processor_ready: bool,
     pub p010_video_processor_ready: bool,
     pub fp16_capture_supported: bool,
-}
-
-impl Default for RuntimeBackendCapabilities {
-    fn default() -> Self {
-        Self {
-            platform: String::new(),
-            capture_backend: String::new(),
-            graphics_api: String::new(),
-            encoder_backend: String::new(),
-            fallback_reason_code: None,
-            selected_gpu_vendor_id: 0,
-            selected_gpu_device_id: 0,
-            selected_gpu_driver_version: None,
-            target_output_match: false,
-            capture_format: String::new(),
-            encode_format: String::new(),
-            direct_texture_input: false,
-            nv12_video_processor_ready: false,
-            p010_video_processor_ready: false,
-            fp16_capture_supported: false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]

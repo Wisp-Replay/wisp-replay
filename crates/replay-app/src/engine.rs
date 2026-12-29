@@ -425,6 +425,14 @@ enum ActiveContinuousRec {
     Writing(ContinuousRecorderSession),
 }
 
+fn pipeline_prefers_direct_bgra(
+    capture_format: CapturePixelFormat,
+    capture_size: (u32, u32),
+    encode_size: (u32, u32),
+) -> bool {
+    capture_format == CapturePixelFormat::Bgra8 && capture_size == encode_size
+}
+
 struct ActivePipeline {
     _high_res_timer: HighResTimerGuard,
     d3d11: D3d11Context,
@@ -536,29 +544,41 @@ impl ActivePipeline {
                 .resolve_dimensions_for_codec(cap_w, cap_h, cfg.replay.codec);
         let enc_w = (target_w & !1).max(2);
         let enc_h = (target_h & !1).max(2);
+        let prefer_direct_bgra =
+            pipeline_prefers_direct_bgra(capture_fmt, (cap_w, cap_h), (enc_w, enc_h));
 
         // Try 10-bit HDR encoder when requested; seamlessly fall back to 8-bit SDR if GPU lacks 10-bit.
         let mut effective_replay = cfg.replay.clone();
         if !want_hdr {
             effective_replay.hdr_10bit = false;
         }
-        let (encoder, hdr_active) =
-            match HardwareVideoEncoder::new(&d3d11, enc_w, enc_h, false, &effective_replay) {
-                Ok(enc) => (enc, effective_replay.effective_hdr_10bit()),
-                Err(hdr_err) if effective_replay.effective_hdr_10bit() => {
-                    warn!(
-                        error = %hdr_err,
-                        codec = effective_replay.codec.label(),
-                        "10-bit HDR encoder unavailable; falling back to 8-bit SDR NV12"
-                    );
-                    effective_replay.hdr_10bit = false;
-                    let sdr_enc =
-                        HardwareVideoEncoder::new(&d3d11, enc_w, enc_h, false, &effective_replay)
-                            .map_err(|e| e.to_string())?;
-                    (sdr_enc, false)
-                }
-                Err(err) => return Err(err.to_string()),
-            };
+        let (encoder, hdr_active) = match HardwareVideoEncoder::new(
+            &d3d11,
+            enc_w,
+            enc_h,
+            prefer_direct_bgra,
+            &effective_replay,
+        ) {
+            Ok(enc) => (enc, effective_replay.effective_hdr_10bit()),
+            Err(hdr_err) if effective_replay.effective_hdr_10bit() => {
+                warn!(
+                    error = %hdr_err,
+                    codec = effective_replay.codec.label(),
+                    "10-bit HDR encoder unavailable; falling back to 8-bit SDR NV12"
+                );
+                effective_replay.hdr_10bit = false;
+                let sdr_enc = HardwareVideoEncoder::new(
+                    &d3d11,
+                    enc_w,
+                    enc_h,
+                    prefer_direct_bgra,
+                    &effective_replay,
+                )
+                .map_err(|e| e.to_string())?;
+                (sdr_enc, false)
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         let available_codecs = encoder
             .available_codecs()
             .unwrap_or_else(|| probe_hardware_video_codecs(d3d11.adapter_info().luid));
@@ -602,6 +622,7 @@ impl ActivePipeline {
             hw_av1_10bit = available_codecs.av1_10bit,
             fps = cfg.replay.fps,
             cursor = cfg.replay.capture_cursor,
+            direct_bgra = encoder.accepts_bgra_directly(),
             storage = cfg.replay.buffer_storage.label(),
             high_res_timer = high_res_timer.active,
             "configured capture, GPU scaling, and multi-codec encoder pipeline"
@@ -1107,12 +1128,20 @@ impl ActivePipeline {
                 return Ok(now_qpc);
             }
 
-            let nv12 = self
-                .converter
-                .convert_bgra_to_nv12_for_frame(&bgra_tex, meta.frame_index)
-                .map_err(|e| e.to_string())?;
+            // Direct NVENC can consume native-size BGRA textures without an additional GPU
+            // color-conversion pass. Keep the converter for scaled output, HDR, MF fallback,
+            // and a source resize that no longer matches the encoder dimensions.
+            let input_texture = if self.encoder.accepts_bgra_directly()
+                && (meta.width, meta.height) == self.enc_size
+            {
+                bgra_tex
+            } else {
+                self.converter
+                    .convert_bgra_to_nv12_for_frame(&bgra_tex, meta.frame_index)
+                    .map_err(|e| e.to_string())?
+            };
             self.encoder
-                .submit_texture(&nv12, now_qpc, self.frame_duration_hns)
+                .submit_texture(&input_texture, now_qpc, self.frame_duration_hns)
                 .map_err(|e| e.to_string())?;
             self.last_encoded_at = now;
             scratch.clear();
@@ -4791,6 +4820,25 @@ pub fn dispatch_toggle_recording(handle: &EngineHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_sdr_capture_prefers_direct_bgra_input() {
+        assert!(pipeline_prefers_direct_bgra(
+            CapturePixelFormat::Bgra8,
+            (1920, 1080),
+            (1920, 1080),
+        ));
+        assert!(!pipeline_prefers_direct_bgra(
+            CapturePixelFormat::Bgra8,
+            (2560, 1440),
+            (1920, 1080),
+        ));
+        assert!(!pipeline_prefers_direct_bgra(
+            CapturePixelFormat::Rgba16Float,
+            (1920, 1080),
+            (1920, 1080),
+        ));
+    }
 
     #[test]
     fn aligns_leading_offset_and_midstream_hot_reload_gap_with_silent_aac_frames() {

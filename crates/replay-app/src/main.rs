@@ -97,7 +97,7 @@ struct Cli {
     #[arg(long, hide = true)]
     app_window: bool,
 
-    /// Initial tab for `--app-window` (`home`, `library`, `quality`, `audio`, `hotkeys`, `storage`, `app`, `diagnostics`).
+    /// Initial tab for `--app-window` (`home`, `library`, `quality`, `audio`, `keybinds`, `hotkeys`, `storage`, `app`, `diagnostics`).
     #[arg(long, hide = true, default_value = "home")]
     tab: String,
 
@@ -365,6 +365,7 @@ fn attach_parent_console_if_cli() {
                     | "quality"
                     | "video"
                     | "audio"
+                    | "keybinds"
                     | "hotkeys"
                     | "storage"
                     | "general"
@@ -1359,7 +1360,7 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
                     ToastTone::Warning,
                     "HOTKEY CONFLICT",
                     headline,
-                    "Rebind in Settings -> Hotkeys",
+                    "Rebind or disable in Settings -> Keybinds",
                 ));
             }),
             on_quit: Arc::clone(&request_daemon_quit),

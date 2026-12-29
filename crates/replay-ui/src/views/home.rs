@@ -204,7 +204,7 @@ impl ControlApp {
                         format_rec_elapsed(status.recording_elapsed_secs)
                     )
                 } else {
-                    format!("● START RECORDING ({})", cfg.record_hotkey)
+                    format_label_with_keybind("● START RECORDING", &cfg.record_hotkey)
                 };
                 if ui
                     .add(
@@ -354,13 +354,31 @@ impl ControlApp {
             });
             ui.add_space(8.0);
             if self.clips.is_empty() {
+                let empty_hint = match (cfg.short_clip_hotkey.trim(), cfg.save_hotkey.trim()) {
+                    ("", "") => {
+                        "No clips saved yet. Click SHORT or LONG in the top bar to save a replay."
+                            .to_string()
+                    }
+                    (short, "") => {
+                        format!(
+                            "No clips saved yet. Press {short} (Short) or click LONG to save a replay."
+                        )
+                    }
+                    ("", long) => {
+                        format!(
+                            "No clips saved yet. Press {long} (Long) or click SHORT to save a replay."
+                        )
+                    }
+                    (short, long) => {
+                        format!(
+                            "No clips saved yet. Press {short} (Short) or {long} (Long) to save a replay."
+                        )
+                    }
+                };
                 ui.label(
-                    RichText::new(format!(
-                        "No clips saved yet. Press {} (Short) or {} (Long) to save a replay.",
-                        cfg.short_clip_hotkey, cfg.save_hotkey
-                    ))
-                    .font(FontId::monospace(10.5))
-                    .color(TEXT_LABEL),
+                    RichText::new(empty_hint)
+                        .font(FontId::monospace(10.5))
+                        .color(TEXT_LABEL),
                 );
             } else {
                 let recent: Vec<ClipEntry> = self.clips.iter().take(4).cloned().collect();
@@ -765,10 +783,13 @@ impl ControlApp {
         };
         let cfg_live = self.handle.config();
         let format_hotkey = |key: &str, registered: bool| -> (String, Color32) {
-            if status.hotkeys_checked && !registered {
-                (format!("{key} (CONFLICT)"), AMBER)
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                ("Disabled".to_string(), TEXT_LABEL)
+            } else if status.hotkeys_checked && !registered {
+                (format!("{trimmed} (In use)"), AMBER)
             } else {
-                (key.to_string(), EMERALD)
+                (trimmed.to_string(), EMERALD)
             }
         };
         let (hk_str, hk_color) = format_hotkey(&cfg_live.save_hotkey, status.hotkey_registered);

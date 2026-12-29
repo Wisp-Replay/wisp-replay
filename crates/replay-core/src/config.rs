@@ -420,6 +420,39 @@ pub enum NoiseSuppressionMode {
     Krisp,
 }
 
+/// How captured microphone channels map into Wisp's 48 kHz stereo audio pipeline.
+///
+/// Defaults to [`Self::Mono`] so 1-channel mics, 2-channel XLR audio interfaces with a single
+/// active input (e.g. Focusrite Scarlett Solo/2i2 where Input 1 is Left-only and Input 2 is
+/// silent), and multi-channel interfaces always play centered in both ears at full volume.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MicChannelMode {
+    /// Center microphone audio in both ears (default). Automatically preserves full unity gain
+    /// when only one channel of a stereo/multi-channel interface is active, and sums cleanly
+    /// without clipping when both channels carry signal.
+    #[default]
+    Mono,
+    /// Isolate Left (`ch 0`) and duplicate to both ears (ignores an unrelated source on Input 2).
+    Left,
+    /// Isolate Right (`ch 1`) and duplicate to both ears (ignores an unrelated source on Input 1).
+    Right,
+    /// Preserve raw stereo `[L, R]` microphone channels untouched (for stereo/binaural mics).
+    Stereo,
+}
+
+impl MicChannelMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mono => "Mono",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Stereo => "Stereo",
+        }
+    }
+}
+
 /// Screen anchor corner (or custom dragged position) for floating pop-up notifications.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -923,6 +956,8 @@ pub struct AudioMixParams {
     pub mic_ptt_vk: u32,
     pub mic_volume_pct: u8,
     pub mic_boost_pct: u8,
+    /// Microphone channel mapping (`Mono` default centers 1-sided interface inputs in both ears).
+    pub mic_channel_mode: MicChannelMode,
     pub mic_noise_suppression: NoiseSuppressionMode,
     /// Built-in pure-Rust microphone DSP rack (HPF, Gate, 5-Band EQ, De-Esser, Compressor, Limiter).
     pub mic_dsp: MicDspConfig,
@@ -943,6 +978,7 @@ impl Default for AudioMixParams {
             mic_ptt_vk: u32::from(b'V'),
             mic_volume_pct: 100,
             mic_boost_pct: 0,
+            mic_channel_mode: MicChannelMode::Mono,
             mic_noise_suppression: NoiseSuppressionMode::Off,
             mic_dsp: MicDspConfig::default(),
             auto_duck: AutoDuckConfig::default(),
@@ -1306,6 +1342,8 @@ pub struct AppConfig {
     pub mic_volume_pct: u8,
     /// Microphone boost (`0..=100`, up to +18 dB, default `0`).
     pub mic_boost_pct: u8,
+    /// Microphone channel mapping (`Mono` default centers 1-sided audio interface inputs in both ears).
+    pub mic_channel_mode: MicChannelMode,
     /// Microphone noise suppression mode (`Off`, `NoiseGate`, or future `Krisp` SDK).
     pub mic_noise_suppression: NoiseSuppressionMode,
     /// Built-in pure-Rust microphone DSP effects rack (`P3-04`: HPF, Gate, 5-Band EQ, De-Esser,
@@ -1612,6 +1650,7 @@ impl Default for AppConfig {
             mic_ptt_key: "V".to_string(),
             mic_volume_pct: 100,
             mic_boost_pct: 0,
+            mic_channel_mode: MicChannelMode::Mono,
             mic_noise_suppression: NoiseSuppressionMode::Off,
             mic_dsp: MicDspConfig::default(),
             auto_duck: AutoDuckConfig::default(),
@@ -1701,18 +1740,20 @@ impl AppConfig {
             MIN_DISCORD_SHARE_MAX_MB,
             MAX_DISCORD_SHARE_MAX_MB,
         )?;
-        parse_hotkey_spec(&self.save_hotkey)?;
-        parse_hotkey_spec(&self.short_clip_hotkey)?;
-        parse_hotkey_spec(&self.record_hotkey)?;
-        parse_hotkey_spec(&self.overlay_hotkey)?;
-        parse_hotkey_spec(&self.screenshot_hotkey)?;
-        parse_hotkey_spec(&self.bookmark_hotkey)?;
-        parse_hotkey_spec(&self.cope_overlay_hotkey)?;
-        if !self.mic_mute_hotkey.trim().is_empty() {
-            parse_hotkey_spec(&self.mic_mute_hotkey)?;
-        }
-        if !self.audio_profile_hotkey.trim().is_empty() {
-            parse_hotkey_spec(&self.audio_profile_hotkey)?;
+        for hotkey in [
+            &self.save_hotkey,
+            &self.short_clip_hotkey,
+            &self.record_hotkey,
+            &self.overlay_hotkey,
+            &self.screenshot_hotkey,
+            &self.bookmark_hotkey,
+            &self.cope_overlay_hotkey,
+            &self.mic_mute_hotkey,
+            &self.audio_profile_hotkey,
+        ] {
+            if !hotkey.trim().is_empty() {
+                parse_hotkey_spec(hotkey)?;
+            }
         }
         if self.mic_mode == MicInputMode::PushToTalk
             && parse_ptt_key_vk(&self.mic_ptt_key).is_none()
@@ -1748,6 +1789,7 @@ impl AppConfig {
             mic_ptt_vk: parse_ptt_key_vk(&self.mic_ptt_key).unwrap_or(u32::from(b'V')),
             mic_volume_pct: self.mic_volume_pct.min(100),
             mic_boost_pct: self.mic_boost_pct.min(100),
+            mic_channel_mode: self.mic_channel_mode,
             mic_noise_suppression: self.mic_noise_suppression,
             mic_dsp: self.mic_dsp,
             auto_duck: self.auto_duck,
@@ -2086,17 +2128,69 @@ mod tests {
         assert!(hk_cfg.validate().is_ok());
         hk_cfg.mic_mute_hotkey = "Alt+F99".into();
         assert!(hk_cfg.validate().is_err());
+
+        // Every keybind can be disabled (empty string) and still validate cleanly.
+        let mut disabled_cfg = AppConfig::default();
+        disabled_cfg.save_hotkey.clear();
+        disabled_cfg.short_clip_hotkey.clear();
+        disabled_cfg.record_hotkey.clear();
+        disabled_cfg.overlay_hotkey.clear();
+        disabled_cfg.screenshot_hotkey.clear();
+        disabled_cfg.bookmark_hotkey.clear();
+        disabled_cfg.cope_overlay_hotkey.clear();
+        disabled_cfg.mic_mute_hotkey.clear();
+        disabled_cfg.audio_profile_hotkey.clear();
+        assert_eq!(disabled_cfg.validate(), Ok(()));
+
+        let encoded = toml::to_string_pretty(&disabled_cfg).expect("serialize disabled keybinds");
+        let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize disabled keybinds");
+        assert!(decoded.save_hotkey.is_empty());
+        assert!(decoded.overlay_hotkey.is_empty());
+        assert_eq!(decoded.validate(), Ok(()));
+
+        // Whitespace-only is also treated as disabled, while malformed non-empty strings fail.
+        disabled_cfg.overlay_hotkey = "   ".into();
+        assert_eq!(disabled_cfg.validate(), Ok(()));
+        disabled_cfg.overlay_hotkey = "Ctrl+".into();
+        assert!(disabled_cfg.validate().is_err());
     }
 
     #[test]
     fn mic_boost_and_volume_gain_scaling() {
         let mut p = AppConfig::default().audio_mix_params();
+        assert_eq!(p.mic_channel_mode, MicChannelMode::Mono);
         assert!((p.system_gain() - 1.0).abs() < 0.001);
         assert!((p.mic_gain() - 1.0).abs() < 0.001);
         p.mic_boost_pct = 100;
         assert!(p.mic_gain() > 7.5 && p.mic_gain() < 8.5); // +18 dB ≈ 7.94x
         p.mic_volume_pct = 0;
         assert_eq!(p.mic_gain(), 0.0);
+    }
+
+    #[test]
+    fn mic_channel_mode_defaults_to_mono_and_roundtrips_json() {
+        let parsed: AppConfig = serde_json::from_str("{}").expect("empty config uses defaults");
+        assert_eq!(parsed.mic_channel_mode, MicChannelMode::Mono);
+        assert_eq!(
+            parsed.audio_mix_params().mic_channel_mode,
+            MicChannelMode::Mono
+        );
+
+        for mode in [
+            MicChannelMode::Mono,
+            MicChannelMode::Left,
+            MicChannelMode::Right,
+            MicChannelMode::Stereo,
+        ] {
+            let cfg = AppConfig {
+                mic_channel_mode: mode,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_string(&cfg).expect("serialize");
+            let back: AppConfig = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back.mic_channel_mode, mode);
+            assert_eq!(back.audio_mix_params().mic_channel_mode, mode);
+        }
     }
 
     #[test]

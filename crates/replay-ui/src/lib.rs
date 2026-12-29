@@ -10,6 +10,7 @@ pub mod icons;
 pub mod theme;
 mod views;
 
+use views::capture_settings::{AutoClipGame, KeybindSlot};
 use views::clip_player::*;
 use views::clips_library::*;
 
@@ -43,15 +44,15 @@ use replay_core::{
     DISCORD_SHARE_PRESETS_MB, EngineCommand, EngineHandle, EngineState, EngineStatus,
     LibraryMetadata, MAX_LOOKBACK_SECS, MAX_SHORT_CLIP_SECS, MAX_TARGET_FPS, MAX_VST3_SLOTS,
     MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT, MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS,
-    MIN_SHORT_CLIP_SECS, MicDspPreset, MicInputMode, MixerChannelId, NoiseSuppressionMode,
-    NotificationPosition, OutputResolution, PreviewImage, QualityPreset, ReleaseSummaryEntry,
-    RemixTrackGain, RemoteControlStatus, RunningAudioApp, SmartBitrateQuality, SourceConfidence,
-    SubmixBus, TelemetryLevel, ToastAction, ToastMessage, ToastTone, UiThemePreset, UiWakeFn,
-    UpdateTrack, UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig,
-    Vst3SlotState, audio_manifest_sidecar_path, compute_clips_folder_usage, default_flat_eq_bands,
-    detect_game_from_executable, detect_game_from_text, discord_hard_cap_bytes, format_mm_ss,
-    parse_hotkey_spec, parse_ptt_key_vk, preview_storage_retention, run_storage_retention,
-    unique_derived_clip_path,
+    MIN_SHORT_CLIP_SECS, MicChannelMode, MicDspPreset, MicInputMode, MixerChannelId,
+    NoiseSuppressionMode, NotificationPosition, OutputResolution, PreviewImage, QualityPreset,
+    ReleaseSummaryEntry, RemixTrackGain, RemoteControlStatus, RunningAudioApp, SmartBitrateQuality,
+    SourceConfidence, SubmixBus, TelemetryLevel, ToastAction, ToastMessage, ToastTone,
+    UiThemePreset, UiWakeFn, UpdateTrack, UpdaterPhase, UpdaterStatusSnapshot, VideoCodec,
+    Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState, audio_manifest_sidecar_path,
+    compute_clips_folder_usage, default_flat_eq_bands, detect_game_from_executable,
+    detect_game_from_text, discord_hard_cap_bytes, format_mm_ss, parse_hotkey_spec,
+    parse_ptt_key_vk, preview_storage_retention, run_storage_retention, unique_derived_clip_path,
 };
 use serde::Deserialize;
 
@@ -255,7 +256,7 @@ impl InitialTab {
             "extensions" | "companions" => Self::Extensions,
             "quality" | "video" => Self::Quality,
             "audio" => Self::Audio,
-            "hotkeys" | "capture-hotkeys" => Self::Hotkeys,
+            "hotkeys" | "capture-hotkeys" | "keybinds" => Self::Hotkeys,
             "games" => Self::Games,
             "auto-clips" | "autoclips" => Self::AutoClips,
             "storage" => Self::Storage,
@@ -309,7 +310,7 @@ enum SettingsTab {
     // Recording
     Quality,
     Audio,
-    CaptureHotkeys,
+    Keybinds,
     Games,
     AutoClips,
     // Storage
@@ -780,6 +781,14 @@ struct ControlApp {
     cs2_detected_dir: Option<Option<PathBuf>>,
     /// Editable localhost port buffer for CS2 GSI settings.
     cs2_port_text: String,
+    /// Active keybind currently listening for a key combination in Settings -> Keybinds.
+    recording_keybind: Option<KeybindSlot>,
+    /// Manual shortcut text buffer for the keybind preset/custom popover.
+    custom_keybind_edit: Option<(KeybindSlot, String)>,
+    /// Most recent non-empty binding per keybind slot so toggling a keybind off/on restores it.
+    last_bound_keybinds: HashMap<KeybindSlot, String>,
+    /// Currently selected game in Settings -> Auto-clips.
+    selected_autoclip_game: AutoClipGame,
     /// In-flight background hardware-accelerated MP4 MALD / Aim Trail burn-in export job.
     /// Most recent completed MALD export `(output_path, summary_text)` for quick reveal/share banner.
     /// In-flight background 1-click "Copy for Discord" fast-path / HW shrink job.
@@ -851,6 +860,7 @@ impl ControlApp {
     ) -> Self {
         let draft = handle.config();
         let cs2_port_text = draft.cs2_auto_clip.port.to_string();
+        let selected_autoclip_game = AutoClipGame::default_for_config(&draft);
         let control_api_port_text = draft.remote_control.port.to_string();
         let advanced_audio_expanded =
             draft.routing_matrix.enabled || draft.vst3_rack.enabled || draft.remote_control.enabled;
@@ -956,6 +966,10 @@ impl ControlApp {
             player_theater_mode: false,
             cs2_detected_dir: None,
             cs2_port_text,
+            recording_keybind: None,
+            custom_keybind_edit: None,
+            last_bound_keybinds: HashMap::new(),
+            selected_autoclip_game,
             discord_share_job: None,
             last_discord_share: None,
             discord_share_modal: None,
@@ -1681,9 +1695,16 @@ impl D3d11EguiApp for ControlApp {
             }
         }
 
+        if self.main_tab != MainTab::Settings || self.settings_tab != SettingsTab::Keybinds {
+            self.recording_keybind = None;
+            self.custom_keybind_edit = None;
+        }
+
         // Pressing Escape cleanly dismisses open modals/pickers/trimmers/previews/delete confirmations.
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.changelog_modal_open {
+            if self.recording_keybind.is_some() {
+                self.recording_keybind = None;
+            } else if self.changelog_modal_open {
                 self.changelog_modal_open = false;
             } else if self.discord_share_modal.is_some() {
                 self.discord_share_modal = None;
@@ -2022,8 +2043,8 @@ impl ControlApp {
                                         SettingsTab::Audio => {
                                             ("SETTINGS / AUDIO".to_string(), None)
                                         }
-                                        SettingsTab::CaptureHotkeys => {
-                                            ("SETTINGS / CAPTURE HOTKEYS".to_string(), None)
+                                        SettingsTab::Keybinds => {
+                                            ("SETTINGS / KEYBINDS".to_string(), None)
                                         }
                                         SettingsTab::Games => {
                                             ("SETTINGS / GAMES".to_string(), Some("PLANNED"))
@@ -2129,9 +2150,9 @@ impl ControlApp {
                                             )
                                         })
                                         .inner
-                                        .on_hover_text(format!(
-                                            "Add Bookmark ({})",
-                                            cfg_now.bookmark_hotkey
+                                        .on_hover_text(format_label_with_keybind(
+                                            "Add Bookmark",
+                                            &cfg_now.bookmark_hotkey,
                                         ))
                                         .clicked()
                                     {
@@ -2145,9 +2166,9 @@ impl ControlApp {
                                         false,
                                         vec2(62.0, 26.0),
                                     )
-                                    .on_hover_text(format!(
-                                        "Take Screenshot ({})",
-                                        cfg_now.screenshot_hotkey
+                                    .on_hover_text(format_label_with_keybind(
+                                        "Take Screenshot",
+                                        &cfg_now.screenshot_hotkey,
                                     ))
                                     .clicked()
                                     {
@@ -2201,29 +2222,40 @@ impl ControlApp {
                                         };
 
                                     let long_secs = cfg_now.effective_long_clip_secs();
+                                    let long_tip = if cfg_now.save_hotkey.trim().is_empty() {
+                                        format!("Save Long Clip ({})", format_mm_ss(long_secs))
+                                    } else {
+                                        format!(
+                                            "Save Long Clip ({} · {})",
+                                            format_mm_ss(long_secs),
+                                            cfg_now.save_hotkey.trim()
+                                        )
+                                    };
                                     if quick_save_btn(
                                         ui,
                                         format!("LONG {}", format_compact_dur(long_secs)),
                                         INDIGO_TINT,
                                         70.0,
-                                        format!(
-                                            "Save Long Clip ({} · {})",
-                                            format_mm_ss(long_secs),
-                                            cfg_now.save_hotkey
-                                        ),
+                                        long_tip,
                                     ) {
                                         (self.callbacks.on_manual_save)(&self.handle);
                                     }
 
+                                    let short_tip = if cfg_now.short_clip_hotkey.trim().is_empty() {
+                                        format!("Save Short Clip ({}s)", cfg_now.short_clip_secs)
+                                    } else {
+                                        format!(
+                                            "Save Short Clip ({}s · {})",
+                                            cfg_now.short_clip_secs,
+                                            cfg_now.short_clip_hotkey.trim()
+                                        )
+                                    };
                                     if quick_save_btn(
                                         ui,
                                         format!("SHORT {}S", cfg_now.short_clip_secs),
                                         INDIGO_SOLID,
                                         78.0,
-                                        format!(
-                                            "Save Short Clip & reset buffer ({}s · {})",
-                                            cfg_now.short_clip_secs, cfg_now.short_clip_hotkey
-                                        ),
+                                        short_tip,
                                     ) {
                                         (self.callbacks.on_short_save)(&self.handle);
                                     }
@@ -2242,16 +2274,21 @@ impl ControlApp {
                                     } else {
                                         "● REC".to_string()
                                     };
+                                    let rec_key = cfg_now.record_hotkey.trim();
                                     let rec_tip = if is_rec {
-                                        format!(
-                                            "Stop Continuous Recording ({:.1} MB written · {})",
-                                            status.recording_bytes as f64 / (1024.0 * 1024.0),
-                                            cfg_now.record_hotkey
-                                        )
+                                        let mb = status.recording_bytes as f64 / (1024.0 * 1024.0);
+                                        if rec_key.is_empty() {
+                                            format!("Stop Continuous Recording ({mb:.1} MB written)")
+                                        } else {
+                                            format!(
+                                                "Stop Continuous Recording ({mb:.1} MB written · {rec_key})"
+                                            )
+                                        }
+                                    } else if rec_key.is_empty() {
+                                        "Start Continuous Recording to MP4 (shares single HW encoder)".to_string()
                                     } else {
                                         format!(
-                                            "Start Continuous Recording to MP4 ({} · shares single HW encoder)",
-                                            cfg_now.record_hotkey
+                                            "Start Continuous Recording to MP4 ({rec_key} · shares single HW encoder)"
                                         )
                                     };
                                     if ui
@@ -2440,11 +2477,7 @@ impl ControlApp {
                             for (tab, icon, label) in [
                                 (SettingsTab::Quality, WispIcon::Sliders, "Quality & Codec"),
                                 (SettingsTab::Audio, WispIcon::Mic, "Audio & Mic"),
-                                (
-                                    SettingsTab::CaptureHotkeys,
-                                    WispIcon::Terminal,
-                                    "Capture Hotkeys",
-                                ),
+                                (SettingsTab::Keybinds, WispIcon::Terminal, "Keybinds"),
                                 (SettingsTab::Storage, WispIcon::Archive, "Storage & Buffer"),
                                 (
                                     SettingsTab::Diagnostics,
@@ -2785,19 +2818,9 @@ impl ControlApp {
                             for (tab, icon, label, is_tbd) in [
                                 (SettingsTab::Quality, WispIcon::Sliders, "Quality", false),
                                 (SettingsTab::Audio, WispIcon::Mic, "Audio", false),
-                                (
-                                    SettingsTab::CaptureHotkeys,
-                                    WispIcon::Terminal,
-                                    "Capture Hotkeys",
-                                    false,
-                                ),
+                                (SettingsTab::Keybinds, WispIcon::Terminal, "Keybinds", false),
                                 (SettingsTab::Games, WispIcon::Video, "Games", true),
-                                (
-                                    SettingsTab::AutoClips,
-                                    WispIcon::Sparkles,
-                                    "Auto-clips",
-                                    false,
-                                ),
+                                (SettingsTab::AutoClips, WispIcon::Zap, "Auto-clips", false),
                             ] {
                                 let active = self.settings_tab == tab;
                                 if sidebar_sub_item(ui, icon, label, active, None, is_tbd) {
@@ -2866,9 +2889,9 @@ impl ControlApp {
                         false,
                         vec2(w, 30.0),
                     )
-                    .on_hover_text(format!(
-                        "Show lightweight floating HUD ({})",
-                        self.handle.config().overlay_hotkey
+                    .on_hover_text(format_label_with_keybind(
+                        "Show lightweight floating HUD",
+                        &self.handle.config().overlay_hotkey,
                     ))
                     .clicked()
                     {
@@ -3136,7 +3159,7 @@ impl ControlApp {
                                                 self.render_quality_tab(ui, status)
                                             }
                                             SettingsTab::Audio => self.render_audio_tab(ui, status),
-                                            SettingsTab::CaptureHotkeys => {
+                                            SettingsTab::Keybinds => {
                                                 self.render_hotkeys_tab(ui, status)
                                             }
                                             SettingsTab::Games => self.render_tbd_games_tab(ui),
@@ -3839,103 +3862,13 @@ fn format_compact_dur(secs: u16) -> String {
     }
 }
 
-fn render_hotkey_row_inner(
-    ui: &mut egui::Ui,
-    title: &str,
-    tip: Option<&str>,
-    registered: bool,
-    optional: bool,
-    value: &mut String,
-    presets: &[&str],
-) -> bool {
-    let mut committed = false;
-    let is_empty = value.trim().is_empty();
-    ui.horizontal(|ui| {
-        if let Some(tip) = tip {
-            field_label_tip(ui, title, tip);
-        } else {
-            field_label(ui, title);
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (txt, col) = if optional && is_empty {
-                ("○ UNBOUND", TEXT_LABEL)
-            } else if registered {
-                ("● REGISTERED", EMERALD)
-            } else if optional {
-                ("● CONFLICT", AMBER)
-            } else {
-                ("● CONFLICT (IN USE)", AMBER)
-            };
-            ui.label(
-                RichText::new(txt)
-                    .font(FontId::monospace(10.0))
-                    .strong()
-                    .color(col),
-            );
-        });
-    });
-    if !optional && !registered {
-        ui.label(
-            RichText::new(
-                "Already claimed by another app — pick a preset or enter a free shortcut.",
-            )
-            .font(FontId::monospace(9.5))
-            .color(AMBER),
-        );
+pub(crate) fn format_label_with_keybind(label: &str, keybind: &str) -> String {
+    let trimmed = keybind.trim();
+    if trimmed.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} ({trimmed})")
     }
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        let mut te = egui::TextEdit::singleline(value)
-            .font(FontId::monospace(11.5))
-            .desired_width(136.0);
-        if optional {
-            te = te.hint_text("Unbound (optional)");
-        }
-        let edit = ui.add(te);
-        if edit.lost_focus() {
-            if optional {
-                if value.trim().is_empty() || parse_hotkey_spec(value).is_ok() {
-                    *value = value.trim().to_string();
-                    committed = true;
-                }
-            } else if parse_hotkey_spec(value).is_ok() {
-                committed = true;
-            }
-        }
-        for &preset in presets {
-            let sel = value.eq_ignore_ascii_case(preset);
-            if sharp_button(ui, &preset.to_ascii_uppercase(), sel, vec2(0.0, 24.0)).clicked() {
-                *value = preset.to_string();
-                committed = true;
-            }
-        }
-        if optional && !is_empty && sharp_button(ui, "CLEAR", false, vec2(0.0, 24.0)).clicked() {
-            value.clear();
-            committed = true;
-        }
-    });
-    committed
-}
-
-fn render_hotkey_row(
-    ui: &mut egui::Ui,
-    title: &str,
-    registered: bool,
-    value: &mut String,
-    presets: &[&str],
-) -> bool {
-    render_hotkey_row_inner(ui, title, None, registered, false, value, presets)
-}
-
-fn render_optional_hotkey_row(
-    ui: &mut egui::Ui,
-    title: &str,
-    tip: &str,
-    registered: bool,
-    value: &mut String,
-    presets: &[&str],
-) -> bool {
-    render_hotkey_row_inner(ui, title, Some(tip), registered, true, value, presets)
 }
 
 fn paint_card_thumbnail(
@@ -4206,7 +4139,7 @@ fn map_initial_tab(tab: InitialTab) -> (MainTab, SettingsTab) {
         InitialTab::Extensions => (MainTab::Settings, SettingsTab::Extensions),
         InitialTab::Quality => (MainTab::Settings, SettingsTab::Quality),
         InitialTab::Audio => (MainTab::Settings, SettingsTab::Audio),
-        InitialTab::Hotkeys => (MainTab::Settings, SettingsTab::CaptureHotkeys),
+        InitialTab::Hotkeys => (MainTab::Settings, SettingsTab::Keybinds),
         InitialTab::Games => (MainTab::Settings, SettingsTab::Games),
         InitialTab::AutoClips => (MainTab::Settings, SettingsTab::AutoClips),
         InitialTab::Storage => (MainTab::Settings, SettingsTab::Storage),

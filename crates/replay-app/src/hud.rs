@@ -1282,6 +1282,8 @@ fn paint_hud(hwnd: HWND) {
                         first.to_ascii_uppercase()
                     ),
                 )
+            } else if cfg.overlay_hotkey.trim().is_empty() {
+                (rgb(126, 126, 146), "SETTINGS OPENS APP".to_string())
             } else {
                 (
                     rgb(126, 126, 146),

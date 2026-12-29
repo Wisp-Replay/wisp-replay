@@ -1756,6 +1756,7 @@ impl ActivePipeline {
                         bookmark_count,
                         created_label,
                     });
+                    st.clips_saved_session = st.clips_saved_session.saturating_add(1);
                     st.last_error = None;
                 }
                 Err(MuxError::EmptyStream | MuxError::NoVideoSamples) => {
@@ -3149,6 +3150,7 @@ fn run_engine_supervisor(
             bookmark_count: 0,
             created_label,
         });
+        st.clips_saved_session = st.clips_saved_session.saturating_add(1);
     }
 
     let mut want_replay = auto_start;

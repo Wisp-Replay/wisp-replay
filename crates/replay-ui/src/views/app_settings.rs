@@ -622,6 +622,177 @@ impl ControlApp {
                 }));
             }
         });
+
+        ui.add_space(14.0);
+        self.render_privacy_telemetry_card(ui);
+    }
+
+    pub(crate) fn render_privacy_telemetry_card(&mut self, ui: &mut egui::Ui) {
+        let tel = self.handle.telemetry();
+        let locked = tel.lock_reason.is_some();
+
+        grid_panel(ui, |ui| {
+            ui.label(
+                RichText::new("Privacy and telemetry")
+                    .font(FontId::proportional(14.0))
+                    .strong()
+                    .color(TEXT_WHITE),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "First-party product usage and hardware diagnostics sent directly to api.wispreplay.com. Clips, audio, file paths, window titles, and game account IDs are never collected.",
+                )
+                .font(FontId::proportional(11.5))
+                .color(TEXT_LABEL),
+            );
+            ui.add_space(10.0);
+
+            split_setting_row(
+                ui,
+                220.0,
+                |ui| {
+                    ui.label(
+                        RichText::new("Telemetry level")
+                            .font(FontId::proportional(13.0))
+                            .strong()
+                            .color(TEXT_WHITE),
+                    );
+                    ui.add_space(2.0);
+                    let desc = match tel.effective_level {
+                        TelemetryLevel::Off => {
+                            "Zero telemetry sent. Queued events are discarded and telemetry.id is deleted."
+                        }
+                        TelemetryLevel::Minimal => {
+                            "Sends hashed install ID, version, track, OS bucket, GPU vendor, encoder, codec, updater result, and session feature counts."
+                        }
+                        TelemetryLevel::Full => {
+                            "Adds coarse GPU model, display resolution/Hz bucket, scrubbed encode and audio perf summaries, and stripped error codes with source line."
+                        }
+                    };
+                    ui.label(
+                        RichText::new(desc)
+                            .font(FontId::proportional(11.5))
+                            .color(TEXT_LABEL),
+                    );
+                },
+                |ui| {
+                    let mut idx = TelemetryLevel::ALL
+                        .iter()
+                        .position(|&lvl| lvl == self.draft.telemetry_level)
+                        .unwrap_or(1);
+                    ui.add_enabled_ui(!locked, |ui| {
+                        if segmented_group_toned(
+                            ui,
+                            &mut idx,
+                            &[
+                                ("Off", SegmentTone::Crimson),
+                                ("Minimal", SegmentTone::Indigo),
+                                ("Full", SegmentTone::Emerald),
+                            ],
+                            68.0,
+                            26.0,
+                        ) {
+                            let chosen = TelemetryLevel::ALL[idx];
+                            self.draft.telemetry_level = chosen;
+                            self.commit_config_now(Some(&format!(
+                                "Telemetry level set to {}.",
+                                chosen.label()
+                            )));
+                        }
+                    });
+                },
+            );
+
+            if let Some(ref reason) = tel.lock_reason {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Environment override active: {reason}"))
+                        .font(FontId::proportional(11.5))
+                        .color(AMBER),
+                );
+            }
+
+            if tel.effective_level != TelemetryLevel::Off {
+                ui.add_space(8.0);
+                obs_divider(ui);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let toggle_lbl = if self.telemetry_payload_expanded {
+                        "Hide payload preview"
+                    } else {
+                        "Inspect payload"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(toggle_lbl)
+                                    .font(FontId::proportional(11.5))
+                                    .color(TEXT_WHITE),
+                            )
+                            .fill(BG_CELL)
+                            .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(vec2(124.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        self.telemetry_payload_expanded = !self.telemetry_payload_expanded;
+                    }
+
+                    if let Some(ref json) = tel.last_payload_json
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Copy JSON")
+                                        .font(FontId::proportional(11.5))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .fill(BG_CELL)
+                                .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(vec2(84.0, 24.0)),
+                            )
+                            .clicked()
+                    {
+                        ui.ctx().copy_text(json.clone());
+                        self.show_info_toast(
+                            "Telemetry Payload Copied",
+                            "Copied JSON preview to clipboard.",
+                        );
+                    }
+
+                    if let Some(ref prefix) = tel.install_hash_prefix {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("Hash {prefix}…"))
+                                    .font(FontId::monospace(11.0))
+                                    .color(TEXT_LABEL),
+                            );
+                        });
+                    }
+                });
+
+                if self.telemetry_payload_expanded {
+                    ui.add_space(6.0);
+                    let preview_text = tel.last_payload_json.as_deref().unwrap_or(
+                        "No payload buffered yet. Payloads appear here before and after sending.",
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("telemetry_payload_preview_scroll")
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            let mut text = preview_text.to_string();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .font(FontId::monospace(10.5))
+                                    .desired_width(ui.available_width())
+                                    .interactive(false),
+                            );
+                        });
+                }
+            }
+        });
     }
 
     pub(crate) fn render_app_update_card(&mut self, ui: &mut egui::Ui, status: &EngineStatus) {
@@ -896,6 +1067,24 @@ impl ControlApp {
                                 }
                             },
                         );
+
+                        ui.add_space(8.0);
+                        obs_divider(ui);
+                        ui.add_space(8.0);
+
+                        if on_off_setting_row(
+                            ui,
+                            "Automatic update checks",
+                            Some("Turn off to check GitHub Releases only when you click Check for Updates."),
+                            "Check GitHub Releases automatically on startup and every 6 hours",
+                            &mut self.draft.auto_check_updates,
+                        ) {
+                            self.commit_config_now(Some(if self.draft.auto_check_updates {
+                                "Enabled automatic update checks."
+                            } else {
+                                "Disabled automatic update checks."
+                            }));
+                        }
                     });
             });
     }
@@ -2217,7 +2406,7 @@ impl ControlApp {
                                     }
                                 } else if ext_secondary_button(ui, "Sign in", 74.0)
                                     .on_hover_text(
-                                        "Wisp makes zero network requests until you sign in.",
+                                        "Account sign-in is optional and stays disabled until you click Sign in.",
                                     )
                                     .clicked()
                                 {

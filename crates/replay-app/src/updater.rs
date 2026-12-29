@@ -1176,26 +1176,40 @@ fn spawn_and_preflight_native_update_helper(
     Ok(session)
 }
 
-fn consume_last_update_failure() -> Option<String> {
+struct ConsumedUpdateResult {
+    failure_message: Option<String>,
+    telemetry_outcome: Option<(replay_core::TelemetryUpdateOutcome, String, String)>,
+}
+
+fn consume_last_update_result() -> ConsumedUpdateResult {
     let path = maintenance_root_dir().join(LAST_UPDATE_RESULT_FILENAME);
     if !path.is_file() {
-        return None;
+        return ConsumedUpdateResult {
+            failure_message: None,
+            telemetry_outcome: None,
+        };
     }
     let bytes = match read_private_file_verified(&path, 64 * 1024) {
         Ok(b) => b,
         Err(err) => {
             warn!(error = %err, "unable to verify/read persisted last-update-result.json; preserving file");
-            return None;
+            return ConsumedUpdateResult {
+                failure_message: None,
+                telemetry_outcome: None,
+            };
         }
     };
     let res: MaintenanceResult = match serde_json::from_slice(&bytes) {
         Ok(r) => r,
         Err(err) => {
             warn!(error = %err, "persisted last-update-result.json failed JSON decode; preserving file");
-            return None;
+            return ConsumedUpdateResult {
+                failure_message: None,
+                telemetry_outcome: None,
+            };
         }
     };
-    let delivered = if res.exit_code != 0 {
+    let failure_message = if res.exit_code != 0 {
         Some(format!(
             "Previous update did not complete ({}): {}",
             res.reason, res.message
@@ -1203,8 +1217,23 @@ fn consume_last_update_failure() -> Option<String> {
     } else {
         None
     };
+    let outcome = if res.exit_code == 0 {
+        replay_core::TelemetryUpdateOutcome::Succeeded
+    } else if matches!(
+        res.rollback,
+        wisp_install_common::identity::RollbackDisposition::RolledBack
+            | wisp_install_common::identity::RollbackDisposition::IncompleteRollback
+    ) {
+        replay_core::TelemetryUpdateOutcome::RolledBack
+    } else {
+        replay_core::TelemetryUpdateOutcome::Failed
+    };
+    let version = APP_VERSION.to_string();
     let _ = remove_file_if_exists_with_retry(&path);
-    delivered
+    ConsumedUpdateResult {
+        failure_message,
+        telemetry_outcome: Some((outcome, version.clone(), version)),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1376,6 +1405,7 @@ struct SchedulerState {
     stop: bool,
     immediate_check_requested: bool,
     defer_initial_auto_check: bool,
+    auto_check_updates: bool,
     track: UpdateTrack,
 }
 
@@ -1394,6 +1424,7 @@ pub struct UpdateManager {
     on_status_changed: UpdaterStatusCallback,
     state_lock: Mutex<()>,
     staged_update: Mutex<Option<StagedUpdate>>,
+    last_update_telemetry: Mutex<Option<(replay_core::TelemetryUpdateOutcome, String, String)>>,
     accepting_jobs: AtomicBool,
     stop_flag: Arc<AtomicBool>,
     cancel_download: Arc<AtomicBool>,
@@ -1415,7 +1446,8 @@ impl UpdateManager {
         on_status_changed: UpdaterStatusCallback,
     ) -> Arc<Self> {
         let install_kind = detect_install_kind();
-        let prior_failure = consume_last_update_failure();
+        let consumed = consume_last_update_result();
+        let prior_failure = consumed.failure_message;
         let defer_initial_auto_check = prior_failure.is_some();
         if let Some(ref msg) = prior_failure {
             warn!(error = %msg, "loaded persisted failure from previous update attempt");
@@ -1447,6 +1479,7 @@ impl UpdateManager {
             on_status_changed,
             state_lock: Mutex::new(()),
             staged_update: Mutex::new(None),
+            last_update_telemetry: Mutex::new(consumed.telemetry_outcome),
             accepting_jobs: AtomicBool::new(true),
             stop_flag: Arc::new(AtomicBool::new(false)),
             cancel_download: Arc::new(AtomicBool::new(false)),
@@ -1456,6 +1489,7 @@ impl UpdateManager {
                     stop: false,
                     immediate_check_requested: false,
                     defer_initial_auto_check,
+                    auto_check_updates: initial_cfg.auto_check_updates,
                     track: initial_cfg.update_track,
                 }),
                 Condvar::new(),
@@ -1490,19 +1524,31 @@ impl UpdateManager {
         mgr
     }
 
-    /// Synchronize track config changes; immediately triggers a check when `update_track` changes.
+    /// Consume the startup in-place update outcome (if any) once for telemetry reporting.
+    pub fn take_last_update_telemetry_outcome(
+        &self,
+    ) -> Option<(replay_core::TelemetryUpdateOutcome, String, String)> {
+        self.last_update_telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Synchronize track and auto-check config changes; immediately triggers a check when `update_track` changes.
     pub fn sync_config(&self, cfg: &AppConfig) {
         let (lock, cvar) = &*self.scheduler;
-        let track_changed = {
+        let (track_changed, auto_changed) = {
             let mut st = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let changed = st.track != cfg.update_track;
+            let auto_delta = st.auto_check_updates != cfg.auto_check_updates;
             st.track = cfg.update_track;
+            st.auto_check_updates = cfg.auto_check_updates;
             if changed {
                 st.immediate_check_requested = true;
             }
-            changed
+            (changed, auto_delta)
         };
         if track_changed && !self.download_active.load(Ordering::SeqCst) {
             self.clear_staged_update();
@@ -1510,6 +1556,8 @@ impl UpdateManager {
             snap.track = cfg.update_track;
             snap.phase = UpdaterPhase::Checking;
             self.publish_snapshot(snap);
+            cvar.notify_all();
+        } else if auto_changed {
             cvar.notify_all();
         }
     }
@@ -1723,12 +1771,29 @@ impl UpdateManager {
                     return;
                 }
                 if !st.immediate_check_requested {
-                    let (guard, _) = cvar
-                        .wait_timeout(st, wait_duration)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    st = guard;
-                    if st.stop {
-                        return;
+                    if !st.auto_check_updates {
+                        while !st.stop && !st.immediate_check_requested && !st.auto_check_updates {
+                            st = cvar
+                                .wait(st)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        if st.stop {
+                            return;
+                        }
+                        if !st.immediate_check_requested {
+                            continue;
+                        }
+                    } else {
+                        let (guard, _) = cvar
+                            .wait_timeout(st, wait_duration)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        st = guard;
+                        if st.stop {
+                            return;
+                        }
+                        if !st.auto_check_updates && !st.immediate_check_requested {
+                            continue;
+                        }
                     }
                 }
                 st.immediate_check_requested = false;

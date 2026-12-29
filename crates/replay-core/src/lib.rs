@@ -17,6 +17,7 @@ pub mod player;
 pub mod ringbuf;
 pub mod routing_matrix;
 pub mod stats;
+pub mod telemetry;
 pub mod time;
 pub mod trigger;
 pub mod updater;
@@ -87,6 +88,19 @@ pub use routing_matrix::{
     SubmixBusConfig, mix_submix_bus_block, soft_limit_sample,
 };
 pub use stats::{CaptureStats, CaptureSummary, FrameMeta};
+pub use telemetry::{
+    ResolvedTelemetryLevel, TELEMETRY_MAX_EVENTS_PER_BATCH, TELEMETRY_SCHEMA_VERSION,
+    TelemetryAppContextV1, TelemetryBatchV1, TelemetryCodec, TelemetryCpuArch,
+    TelemetryDisplayResBucket, TelemetryEncoderBackend, TelemetryEventKind, TelemetryEventV1,
+    TelemetryFullDiagnosticsV1, TelemetryGpuVendor, TelemetryInstallKind, TelemetryLevel,
+    TelemetryOsBucket, TelemetryRecordingBucket, TelemetrySessionPayloadV1,
+    TelemetryStatusSnapshot, TelemetryTrack, TelemetryUpdateOutcome, TelemetryUpdatePayloadV1,
+    TelemetryUptimeBucket, bucket_recording_secs, bucket_uptime_secs, classify_display_res_bucket,
+    classify_encoder_backend, classify_gpu_vendor, classify_os_bucket, current_cpu_arch,
+    is_valid_error_code, is_valid_event_id, is_valid_gpu_model_bucket, is_valid_install_hash,
+    is_valid_semver, is_valid_source_site, is_valid_unix_ms, resolve_effective_telemetry_level,
+    sanitize_gpu_model_bucket,
+};
 pub use time::{HNS_PER_MILLISECOND, HNS_PER_SECOND, QpcTimestamp, format_mm_ss, qpc_ticks_to_hns};
 pub use trigger::{AutoClipDirective, PendingTriggerQueue, ReplayTrigger};
 pub use updater::{

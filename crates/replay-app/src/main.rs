@@ -17,6 +17,7 @@ mod logging;
 mod player;
 mod safe_mode;
 mod startup;
+mod telemetry;
 mod toast;
 mod tray;
 mod uninstall;
@@ -827,11 +828,14 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
     let hud_slot: Arc<Mutex<Option<HudGuard>>> = Arc::new(Mutex::new(None));
     let ipc_slot: Arc<Mutex<Option<IpcServerGuard>>> = Arc::new(Mutex::new(None));
     let updater_slot: Arc<Mutex<Option<Arc<updater::UpdateManager>>>> = Arc::new(Mutex::new(None));
+    let telemetry_slot: Arc<Mutex<Option<Arc<telemetry::TelemetryManager>>>> =
+        Arc::new(Mutex::new(None));
 
     let tray_for_cb = Arc::clone(&tray_slot);
     let toast_for_cfg = Arc::clone(&toast_slot);
     let hud_for_cfg = Arc::clone(&hud_slot);
     let updater_for_cfg = Arc::clone(&updater_slot);
+    let telemetry_for_cfg = Arc::clone(&telemetry_slot);
     let tray_cfg_cb = Arc::new(move |new_cfg: &AppConfig| {
         if let Some(ref tray) = *tray_for_cb
             .lock()
@@ -856,6 +860,12 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             updater_mgr.sync_config(new_cfg);
+        }
+        if let Some(ref telemetry_mgr) = *telemetry_for_cfg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            telemetry_mgr.sync_config(new_cfg);
         }
     });
 
@@ -937,6 +947,14 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&updater_mgr));
 
+    let telemetry_mgr = telemetry::TelemetryManager::spawn(handle.clone(), &config);
+    if let Some((outcome, from_ver, to_ver)) = updater_mgr.take_last_update_telemetry_outcome() {
+        telemetry_mgr.record_update_result(outcome, from_ver, to_ver);
+    }
+    *telemetry_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&telemetry_mgr));
+
     let handle_for_drag = handle.clone();
     let toast = ToastGuard::spawn(
         &config,
@@ -953,6 +971,10 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(toast);
 
     if safe_mode_active {
+        telemetry_mgr.record_error_report(
+            "SAFE_MODE_CRASH_RECOVERY",
+            Some("replay-app/src/main.rs:954"),
+        );
         toast_emit_cb(ToastMessage::simple(
             ToastTone::Warning,
             "SAFE MODE ACTIVE",
@@ -1075,6 +1097,15 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
             on_cancel_update_download: {
                 let u = Arc::clone(&updater_mgr);
                 Arc::new(move || u.cancel_download())
+            },
+            on_telemetry_action: {
+                let t = Arc::clone(&telemetry_mgr);
+                Arc::new(move |kind| match kind {
+                    "clip_trimmed" => t.record_clip_trimmed(),
+                    "discord_copy" => t.record_discord_copy(),
+                    "clip_saved" => t.record_clip_saved(),
+                    _ => {}
+                })
             },
             on_prepare_maintenance_shutdown: {
                 let h = handle.clone();
@@ -1380,6 +1411,13 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
     {
         upd.stop();
     }
+    if let Some(tel) = telemetry_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        tel.stop();
+    }
     if let Some(ipc) = ipc_slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1436,6 +1474,8 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
     let ipc_upd_check = client.clone();
     let ipc_upd_dl = client.clone();
     let ipc_upd_cancel = client.clone();
+    let ipc_tel_trim = client.clone();
+    let ipc_tel_discord = client.clone();
     let ipc_excl = client;
     let handle_for_diag = handle.clone();
     let handle_for_sum = handle.clone();
@@ -1476,17 +1516,20 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
             on_probe_duration: Arc::new(|path| {
                 probe_mp4_duration_secs(path).map_err(|e| e.to_string())
             }),
-            on_trim_clip: Arc::new(|src, dst, start_s, end_s| {
+            on_trim_clip: Arc::new(move |src, dst, start_s, end_s| {
                 trim_mp4_lossless(src, dst, start_s, end_s)
                     .map(|s| {
                         copy_audio_manifest_sidecar(src, dst);
+                        let _ = ipc_tel_trim.call(IpcRequest::RecordTelemetryAction {
+                            kind: "clip_trimmed".into(),
+                        });
                         (s.actual_start_secs, s.duration_secs, s.bytes_written)
                     })
                     .map_err(|e| e.to_string())
             }),
             on_probe_clip_audio: Arc::new(probe_clip_audio),
             on_export_clip_remix: Arc::new(|req| export_remixed_clip(&req)),
-            on_copy_for_discord: Arc::new(|req, progress_pct, cancel_flag| {
+            on_copy_for_discord: Arc::new(move |req, progress_pct, cancel_flag| {
                 let outcome = replay_export::copy_clip_for_discord(
                     replay_export::DiscordShareOptions {
                         clip_path: req.clip_path,
@@ -1502,6 +1545,9 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
                     &progress_pct,
                     &cancel_flag,
                 )?;
+                let _ = ipc_tel_discord.call(IpcRequest::RecordTelemetryAction {
+                    kind: "discord_copy".into(),
+                });
                 let fast_path = !matches!(
                     outcome.path_kind,
                     replay_export::DiscordSharePathKind::HardwareShrink

@@ -51,6 +51,7 @@ const REC_CHANNEL_CAPACITY: usize = 1024;
 #[derive(Clone, Default)]
 pub struct ContinuousRecMeta {
     pub game: Option<String>,
+    pub game_exe: Option<String>,
     pub game_mode: Option<String>,
     pub map_name: Option<String>,
     pub match_id: Option<String>,
@@ -63,6 +64,7 @@ impl std::fmt::Debug for ContinuousRecMeta {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContinuousRecMeta")
             .field("game", &self.game)
+            .field("game_exe", &self.game_exe)
             .field("game_mode", &self.game_mode)
             .field("map_name", &self.map_name)
             .field("match_id", &self.match_id)
@@ -76,6 +78,7 @@ impl std::fmt::Debug for ContinuousRecMeta {
 impl ContinuousRecMeta {
     pub(crate) fn is_present(&self) -> bool {
         self.game.is_some()
+            || self.game_exe.is_some()
             || self.game_mode.is_some()
             || self.map_name.is_some()
             || self.match_id.is_some()
@@ -729,7 +732,7 @@ fn run_recorder_thread(
             let sidecar = ClipSidecar {
                 clip_id,
                 filename: filename.clone(),
-                game_exe: None,
+                game_exe: meta.game_exe.clone(),
                 game: meta.game.clone(),
                 game_mode: meta.game_mode.clone(),
                 map_name: meta.map_name.clone(),
@@ -771,6 +774,7 @@ fn run_recorder_thread(
 
             let clip_meta = meta.is_present().then(|| ClipEventMeta {
                 game: meta.game,
+                game_exe: meta.game_exe,
                 game_mode: meta.game_mode,
                 map_name: meta.map_name,
                 tags: Vec::new(),
@@ -911,6 +915,7 @@ mod tests {
             Some(silent),
             ContinuousRecMeta {
                 game: Some("Valorant".into()),
+                game_exe: None,
                 map_name: Some("Ascent".into()),
                 clip_start_unix_ms: Some(1_765_714_500_000),
                 ..ContinuousRecMeta::default()

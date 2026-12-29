@@ -34,6 +34,9 @@ pub struct ReplayTrigger {
     /// Optional game name persisted into `.wisp-library.toml` (e.g. `"Valorant"`).
     #[serde(default)]
     pub game: Option<String>,
+    /// Optional captured foreground process executable used for automatic game identification.
+    #[serde(default)]
+    pub game_exe: Option<String>,
     /// Optional mode label persisted into `.wisp-library.toml` (e.g. `"Deathmatch"`, `"Swiftplay"`).
     #[serde(default)]
     pub game_mode: Option<String>,
@@ -66,6 +69,7 @@ impl ReplayTrigger {
             pre_sec,
             post_sec: 0,
             game: None,
+            game_exe: None,
             game_mode: None,
             map_name: None,
             event_tags: Vec::new(),
@@ -109,6 +113,7 @@ impl ReplayTrigger {
             pre_sec,
             post_sec,
             game: Some(game.into()),
+            game_exe: None,
             game_mode: None,
             map_name: None,
             event_tags,

@@ -29,6 +29,9 @@ const CELL_PAD: u32 = 2;
 const CELL_STRIDE: u32 = CELL_INNER + 2 * CELL_PAD; // 52 px
 const ATLAS_W: u32 = ATLAS_COLS * CELL_STRIDE; // 416 px
 const ATLAS_H: u32 = ATLAS_ROWS * CELL_STRIDE; // 364 px
+const GAME_ATLAS_PNG_BYTES: &[u8] = include_bytes!("../assets/game_logo_atlas.png");
+const GAME_ATLAS_COLS: u32 = 8;
+const GAME_ATLAS_CELL: u32 = 64;
 
 /// Every icon baked into `assets/runeicons_atlas.png`.
 ///
@@ -272,6 +275,112 @@ pub fn paint_icon_centered(
         Rect::from_center_size(center, vec2(size, size)),
         icon,
         fill,
+    );
+}
+
+fn decode_game_atlas_image() -> ColorImage {
+    let decoder = png::Decoder::new(std::io::Cursor::new(GAME_ATLAS_PNG_BYTES));
+    let mut reader = decoder
+        .read_info()
+        .expect("embedded game_logo_atlas.png must have a valid PNG header");
+    let mut buf = vec![
+        0_u8;
+        reader
+            .output_buffer_size()
+            .expect("game logo atlas output buffer must fit in usize")
+    ];
+    let info = reader
+        .next_frame(&mut buf)
+        .expect("embedded game_logo_atlas.png must decode cleanly");
+    assert_eq!(info.width, GAME_ATLAS_COLS * GAME_ATLAS_CELL);
+    assert_eq!(info.height, 5 * GAME_ATLAS_CELL);
+    ColorImage::from_rgba_unmultiplied(
+        [info.width as usize, info.height as usize],
+        &buf[..info.buffer_size()],
+    )
+}
+
+fn game_atlas_texture(ctx: &Context) -> TextureHandle {
+    let id = Id::new("wisp_game_logo_atlas_tex");
+    if let Some(handle) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+        return handle;
+    }
+    let handle = ctx.load_texture(
+        "wisp_game_logo_atlas",
+        decode_game_atlas_image(),
+        TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+    handle
+}
+
+fn game_icon_slot(game: &str) -> Option<u32> {
+    match game.to_ascii_lowercase().as_str() {
+        "valorant" => Some(0),
+        "cs2" => Some(1),
+        "cs:go" => Some(2),
+        "apex legends" => Some(3),
+        "minecraft" => Some(4),
+        "fortnite" => Some(5),
+        "overwatch 2" => Some(6),
+        "league of legends" => Some(7),
+        "dota 2" => Some(8),
+        "call of duty" => Some(9),
+        "rainbow six siege" => Some(10),
+        "pubg: battlegrounds" => Some(11),
+        "rocket league" => Some(12),
+        "destiny 2" => Some(13),
+        "deadlock" => Some(14),
+        "elden ring" => Some(15),
+        "grand theft auto v" => Some(16),
+        "roblox" => Some(17),
+        "rust" => Some(18),
+        "terraria" => Some(19),
+        "among us" => Some(20),
+        "helldivers 2" => Some(21),
+        "the finals" => Some(22),
+        "warframe" => Some(23),
+        "escape from tarkov" => Some(24),
+        "dayz" => Some(25),
+        "arma 3" => Some(26),
+        "genshin impact" => Some(27),
+        "honkai: star rail" => Some(28),
+        "zenless zone zero" => Some(29),
+        "baldur's gate 3" => Some(30),
+        "path of exile" => Some(31),
+        "diablo iv" => Some(32),
+        _ => None,
+    }
+}
+
+/// Paint an embedded game logo. Unknown or newly added games use the existing semantic game
+/// glyph, so the library never falls back to a text abbreviation.
+pub fn paint_game_icon(painter: &Painter, ctx: &Context, rect: Rect, game: &str) {
+    if let Some(slot) = game_icon_slot(game) {
+        let texture = game_atlas_texture(ctx);
+        let col = slot % GAME_ATLAS_COLS;
+        let row = slot / GAME_ATLAS_COLS;
+        let atlas_w = (GAME_ATLAS_COLS * GAME_ATLAS_CELL) as f32;
+        let atlas_h = (5 * GAME_ATLAS_CELL) as f32;
+        let uv = Rect::from_min_max(
+            pos2(
+                col as f32 * GAME_ATLAS_CELL as f32 / atlas_w,
+                row as f32 * GAME_ATLAS_CELL as f32 / atlas_h,
+            ),
+            pos2(
+                (col + 1) as f32 * GAME_ATLAS_CELL as f32 / atlas_w,
+                (row + 1) as f32 * GAME_ATLAS_CELL as f32 / atlas_h,
+            ),
+        );
+        painter.image(texture.id(), rect, uv, Color32::WHITE);
+        return;
+    }
+    paint_icon(
+        painter,
+        ctx,
+        rect,
+        WispIcon::Video,
+        Color32::from_rgb(148, 163, 184),
     );
 }
 
@@ -545,6 +654,25 @@ mod tests {
                     "right gutter non-zero for {icon:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn embedded_game_logo_atlas_decodes_with_all_slots() {
+        let img = decode_game_atlas_image();
+        assert_eq!(
+            img.size,
+            [GAME_ATLAS_COLS as usize * GAME_ATLAS_CELL as usize, 320]
+        );
+        for slot in 0..33_u32 {
+            let x0 = (slot % GAME_ATLAS_COLS) * GAME_ATLAS_CELL;
+            let y0 = (slot / GAME_ATLAS_COLS) * GAME_ATLAS_CELL;
+            let lit = (y0..y0 + GAME_ATLAS_CELL).any(|y| {
+                (x0..x0 + GAME_ATLAS_CELL).any(|x| {
+                    img.pixels[(y * GAME_ATLAS_COLS * GAME_ATLAS_CELL + x) as usize].a() > 0
+                })
+            });
+            assert!(lit, "game logo slot {slot} is empty");
         }
     }
 }

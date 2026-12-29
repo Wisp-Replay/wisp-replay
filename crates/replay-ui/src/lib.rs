@@ -15,7 +15,7 @@ use views::clips_library::*;
 
 use icons::{
     WispIcon, icon_button_styled, icon_only_button, icon_primary_button, icon_sharp_button,
-    icon_tinted_button, icon_widget, paint_icon_centered,
+    icon_tinted_button, icon_widget, paint_game_icon, paint_icon_centered,
 };
 use theme::palette::*;
 use theme::{IconFill, UiTheme, active_theme, set_active_theme};
@@ -49,8 +49,9 @@ use replay_core::{
     SubmixBus, ToastAction, ToastMessage, ToastTone, UiThemePreset, UiWakeFn, UpdateTrack,
     UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
     audio_manifest_sidecar_path, compute_clips_folder_usage, default_flat_eq_bands,
-    discord_hard_cap_bytes, format_mm_ss, parse_hotkey_spec, parse_ptt_key_vk,
-    preview_storage_retention, run_storage_retention, unique_derived_clip_path,
+    detect_game_from_executable, detect_game_from_text, discord_hard_cap_bytes, format_mm_ss,
+    parse_hotkey_spec, parse_ptt_key_vk, preview_storage_retention, run_storage_retention,
+    unique_derived_clip_path,
 };
 use serde::Deserialize;
 
@@ -340,6 +341,7 @@ enum LibraryFilter {
     ThisWeek,
     Favourites,
     Edited,
+    Game(String),
     Folder(String),
 }
 
@@ -351,6 +353,7 @@ impl LibraryFilter {
             Self::ThisWeek => "THIS WEEK".to_string(),
             Self::Favourites => "FAVOURITES".to_string(),
             Self::Edited => "EDITED".to_string(),
+            Self::Game(name) => name.clone(),
             Self::Folder(id) => meta
                 .folders
                 .iter()
@@ -372,6 +375,10 @@ impl LibraryFilter {
             }
             Self::Favourites => meta.is_favourite(&clip.name),
             Self::Edited => is_edited_clip_name(&clip.name),
+            Self::Game(name) => meta
+                .clip_meta(&clip.name)
+                .and_then(|m| m.game.as_deref())
+                .is_some_and(|game| game.eq_ignore_ascii_case(name)),
             Self::Folder(id) => meta.clip_in_folder(id, &clip.name),
         }
     }
@@ -1444,7 +1451,11 @@ impl ControlApp {
         self.clips = scan_clips_dir(&dir);
         self.screenshots = scan_screenshots_dir(&dir);
         match LibraryMetadata::try_load(&dir) {
-            Ok(meta) => {
+            Ok(mut meta) => {
+                let changed = hydrate_detected_game_metadata(&self.clips, &mut meta);
+                if changed {
+                    let _ = meta.save(&dir);
+                }
                 self.library_meta = meta;
                 self.library_meta_load_error = None;
             }
@@ -2533,6 +2544,54 @@ impl ControlApp {
                                     self.renaming_folder = None;
                                 }
                                 ui.add_space(2.0);
+                            }
+
+                            let mut detected_games: Vec<(String, usize)> = Vec::new();
+                            for clip in &self.clips {
+                                let Some(game) = self
+                                    .library_meta
+                                    .clip_meta(&clip.name)
+                                    .and_then(|m| m.game.as_deref())
+                                else {
+                                    continue;
+                                };
+                                if let Some((_, count)) = detected_games
+                                    .iter_mut()
+                                    .find(|(name, _)| name.eq_ignore_ascii_case(game))
+                                {
+                                    *count += 1;
+                                } else {
+                                    detected_games.push((game.to_string(), 1));
+                                }
+                            }
+                            detected_games.sort_by(|a, b| {
+                                a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())
+                            });
+                            if !detected_games.is_empty() {
+                                ui.add_space(8.0);
+                                sidebar_section_header(ui, "Games");
+                                for (game, count) in detected_games {
+                                    let filter = LibraryFilter::Game(game.clone());
+                                    let cnt_str = count.to_string();
+                                    let active = self.media_sub_tab == MediaSubTab::Clips
+                                        && self.library_filter == filter;
+                                    if paint_sidebar_row(
+                                        ui,
+                                        SidebarRowStyle::Sub,
+                                        Some(WispIcon::Video),
+                                        None,
+                                        &game,
+                                        active,
+                                        Some(cnt_str.as_str()),
+                                        SidebarPill::None,
+                                    ) {
+                                        self.media_sub_tab = MediaSubTab::Clips;
+                                        self.library_filter = filter;
+                                        self.confirm_delete_clip = None;
+                                        self.renaming_folder = None;
+                                    }
+                                    ui.add_space(2.0);
+                                }
                             }
 
                             if sidebar_sub_item(
@@ -4492,6 +4551,48 @@ fn scan_clips_dir(dir: &Path) -> Vec<ClipEntry> {
     )
 }
 
+/// Backfill game metadata for older clips. New clips already write this information while saving,
+/// while older libraries can recover it from the open sidecar, executable name, or clip filename.
+fn hydrate_detected_game_metadata(clips: &[ClipEntry], meta: &mut LibraryMetadata) -> bool {
+    let mut changed = false;
+    for clip in clips {
+        let existing = meta.clip_meta(&clip.name).cloned().unwrap_or_default();
+        let sidecar = wisp_ipc::read_sidecar(&wisp_ipc::clip_sidecar_path(&clip.path)).ok();
+        let sidecar_exe = sidecar.as_ref().and_then(|s| s.game_exe.as_deref());
+        let detected_exe = existing
+            .game_exe
+            .as_deref()
+            .or(sidecar_exe)
+            .map(str::to_string);
+        let detected_game = existing
+            .game
+            .clone()
+            .or_else(|| sidecar.as_ref().and_then(|s| s.game.clone()))
+            .or_else(|| {
+                detected_exe
+                    .as_deref()
+                    .and_then(detect_game_from_executable)
+                    .map(str::to_string)
+            })
+            .or_else(|| detect_game_from_text(&clip.name).map(str::to_string));
+        if detected_game.is_none() && detected_exe.is_none() {
+            continue;
+        }
+        let mut next = existing;
+        if next.game.is_none() {
+            next.game = detected_game;
+        }
+        if next.game_exe.is_none() {
+            next.game_exe = detected_exe;
+        }
+        if meta.clip_meta(&clip.name) != Some(&next) {
+            meta.set_clip_meta(&clip.name, next);
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn scan_screenshots_dir(clips_dir: &Path) -> Vec<ScreenshotEntry> {
     let dir = clips_dir.join("Screenshots");
     scan_media_dir(
@@ -4690,6 +4791,18 @@ mod tests {
 
         assert_eq!(groups[2].game_badge, "MANUAL");
         assert_eq!(groups[2].clips.len(), 1);
+    }
+
+    #[test]
+    fn backfills_game_metadata_from_clip_filename() {
+        let clips = vec![mk_clip("wisp_20261229_minecraft.mp4", vec![])];
+        let mut meta = LibraryMetadata::default();
+        assert!(hydrate_detected_game_metadata(&clips, &mut meta));
+        assert_eq!(
+            meta.clip_meta("wisp_20261229_minecraft.mp4")
+                .and_then(|m| m.game.as_deref()),
+            Some("Minecraft")
+        );
     }
 
     #[test]

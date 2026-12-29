@@ -130,6 +130,53 @@ pub fn resolve_diag_scenario_id(explicit: Option<&str>) -> Option<String> {
 /// exported into `runtime-telemetry.json` inside diagnostics bundles.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
+pub struct RuntimeBackendCapabilities {
+    /// Platform identifier selected by the build/runtime adapter.
+    pub platform: String,
+    /// Capture backend identifier, such as `windows_graphics_capture`.
+    pub capture_backend: String,
+    /// Graphics API identifier, such as `d3d11` or `metal`.
+    pub graphics_api: String,
+    /// Encoder backend identifier, such as `direct_nvenc` or `media_foundation_mft`.
+    pub encoder_backend: String,
+    /// Stable reason code when the preferred backend was unavailable and a fallback was selected.
+    pub fallback_reason_code: Option<String>,
+    pub selected_gpu_vendor_id: u32,
+    pub selected_gpu_device_id: u32,
+    pub selected_gpu_driver_version: Option<String>,
+    pub target_output_match: bool,
+    pub capture_format: String,
+    pub encode_format: String,
+    pub direct_texture_input: bool,
+    pub nv12_video_processor_ready: bool,
+    pub p010_video_processor_ready: bool,
+    pub fp16_capture_supported: bool,
+}
+
+impl Default for RuntimeBackendCapabilities {
+    fn default() -> Self {
+        Self {
+            platform: String::new(),
+            capture_backend: String::new(),
+            graphics_api: String::new(),
+            encoder_backend: String::new(),
+            fallback_reason_code: None,
+            selected_gpu_vendor_id: 0,
+            selected_gpu_device_id: 0,
+            selected_gpu_driver_version: None,
+            target_output_match: false,
+            capture_format: String::new(),
+            encode_format: String::new(),
+            direct_texture_input: false,
+            nv12_video_processor_ready: false,
+            p010_video_processor_ready: false,
+            fp16_capture_supported: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
 pub struct RuntimePerformanceCounters {
     /// True when native-size SDR frames bypass BGRA -> NV12 conversion on Direct NVENC.
     pub direct_bgra_active: bool,
@@ -208,6 +255,7 @@ impl Default for RuntimePerformanceCounters {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RuntimeTelemetryCounters {
+    pub backend: RuntimeBackendCapabilities,
     pub engine_queue_capacity: usize,
     pub engine_queue_saturated: u64,
     pub remote_action_backpressure: u64,
@@ -230,6 +278,7 @@ pub struct RuntimeTelemetryCounters {
 impl Default for RuntimeTelemetryCounters {
     fn default() -> Self {
         Self {
+            backend: RuntimeBackendCapabilities::default(),
             engine_queue_capacity: ENGINE_COMMAND_QUEUE_CAP,
             engine_queue_saturated: 0,
             remote_action_backpressure: 0,

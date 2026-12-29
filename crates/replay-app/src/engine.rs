@@ -28,10 +28,11 @@ use replay_core::{
     EncodedAudioPacket, EncodedVideoPacket, EngineCommand, EngineHandle, EngineState, EngineStatus,
     GopRingBuffer, HNS_PER_SECOND, LibraryMetadata, MIXER_CHANNEL_COUNT,
     MaintenanceShutdownResponse, MicInputMode, PendingTriggerQueue, ProcessKey, QpcTimestamp,
-    RemoteControlEffect, RemoteControlStatus, ReplayTrigger, RuntimePerformanceCounters,
-    SUBMIX_BUS_COUNT, SavedClipInfo, SavedScreenshotInfo, SourceConfidence, ToastAction,
-    ToastMessage, ToastTone, VideoCodec, apply_remote_control_action_with_runtime,
-    audio_manifest_sidecar_path, cleanup_stale_ring_cache, run_storage_retention,
+    RemoteControlEffect, RemoteControlStatus, ReplayTrigger, RuntimeBackendCapabilities,
+    RuntimePerformanceCounters, SUBMIX_BUS_COUNT, SavedClipInfo, SavedScreenshotInfo,
+    SourceConfidence, ToastAction, ToastMessage, ToastTone, VideoCodec,
+    apply_remote_control_action_with_runtime, audio_manifest_sidecar_path,
+    cleanup_stale_ring_cache, run_storage_retention,
 };
 use replay_encode::{
     HardwareVideoEncoder, NativeAacEncoder, VideoEncoder, probe_hardware_video_codecs,
@@ -571,6 +572,7 @@ struct ActivePipeline {
     audio_guard: Option<WasapiCaptureGuard>,
     seven_track_guard: Option<SevenTrackPerAppGuard>,
     telemetry: ProcessTelemetry,
+    backend_capabilities: RuntimeBackendCapabilities,
     performance: PipelinePerformance,
     capture_size: (u32, u32),
     enc_size: (u32, u32),
@@ -772,6 +774,27 @@ impl ActivePipeline {
         let direct_bgra_active = encoder.accepts_bgra_directly()
             && capture_fmt == CapturePixelFormat::Bgra8
             && (cap_w, cap_h) == (enc_w, enc_h);
+        let adapter_info = d3d11.adapter_info();
+        let backend_capabilities = RuntimeBackendCapabilities {
+            platform: "windows".into(),
+            capture_backend: "windows_graphics_capture".into(),
+            graphics_api: "d3d11".into(),
+            encoder_backend: encoder.backend_label().into(),
+            fallback_reason_code: encoder.fallback_reason_code().map(str::to_string),
+            selected_gpu_vendor_id: adapter_info.vendor_id,
+            selected_gpu_device_id: adapter_info.device_id,
+            selected_gpu_driver_version: adapter_info.driver_version.clone(),
+            target_output_match: adapter_info.owns_target_output,
+            capture_format: match capture_fmt {
+                CapturePixelFormat::Bgra8 => "bgra8".into(),
+                CapturePixelFormat::Rgba16Float => "rgba16_float".into(),
+            },
+            encode_format: if hdr_active { "p010" } else { "nv12" }.into(),
+            direct_texture_input: direct_bgra_active,
+            nv12_video_processor_ready: d3d11.nv12_support().is_ready(),
+            p010_video_processor_ready: d3d11.nv12_support().is_hdr_p010_ready(),
+            fp16_capture_supported: d3d11.nv12_support().fp16_input_supported,
+        };
 
         let mut active = Self {
             _high_res_timer: high_res_timer,
@@ -809,6 +832,7 @@ impl ActivePipeline {
             audio_guard: None,
             seven_track_guard: None,
             telemetry,
+            backend_capabilities,
             performance: PipelinePerformance::new(direct_bgra_active),
             capture_size: (cap_w, cap_h),
             enc_size: (enc_w, enc_h),
@@ -3926,6 +3950,7 @@ fn run_engine_supervisor(
                             st.audio_active = active.audio_ring.is_some();
                             st.audio_device_name = active.audio_device_name.clone();
                             st.mic_device_name = active.mic_device_name.clone();
+                            st.runtime_telemetry.backend = active.backend_capabilities.clone();
                             st.system_audio_db = -96.0;
                             st.mic_audio_db = -96.0;
                             st.mic_ptt_active = false;

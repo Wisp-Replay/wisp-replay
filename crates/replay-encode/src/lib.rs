@@ -162,6 +162,24 @@ impl HardwareVideoEncoder {
         matches!(self, Self::DirectNvenc(_))
     }
 
+    /// Stable backend identifier suitable for structured diagnostics.
+    #[must_use]
+    pub const fn backend_label(&self) -> &'static str {
+        match self {
+            Self::DirectNvenc(_) => "direct_nvenc",
+            Self::MediaFoundation(_) => "media_foundation_mft",
+        }
+    }
+
+    /// Stable reason code when Direct NVENC failed and Media Foundation was selected.
+    #[must_use]
+    pub const fn fallback_reason_code(&self) -> Option<&'static str> {
+        match self {
+            Self::DirectNvenc(_) => None,
+            Self::MediaFoundation(_) => Some("direct_nvenc_unavailable"),
+        }
+    }
+
     /// True when the encoder finishes each frame synchronously before returning from
     /// [`VideoEncoder::submit_texture`], allowing a single-slot NV12 surface instead of a 4-6 slot ring.
     #[must_use]

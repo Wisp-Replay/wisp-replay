@@ -5,6 +5,7 @@ use crate::time::{HNS_PER_SECOND, QpcTimestamp};
 /// Action emitted by live auto-clipping trackers (Valorant killfeed / CS2 GSI) to Wisp's
 /// Instant Replay engine supervisor.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum AutoClipDirective {
     /// Stamp an in-memory bookmark on the shared QPC clock (exported into the saved clip).
     AddBookmark {

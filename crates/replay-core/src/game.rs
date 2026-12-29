@@ -242,7 +242,6 @@ pub fn detect_game_from_text(text: &str) -> Option<&'static str> {
 }
 
 /// Return all friendly names in the built-in catalog in display order.
-#[must_use]
 pub fn well_known_game_names() -> impl Iterator<Item = &'static str> {
     GAMES.iter().map(|game| game.title)
 }

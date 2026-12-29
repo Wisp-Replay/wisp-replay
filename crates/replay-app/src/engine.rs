@@ -1390,6 +1390,7 @@ impl ActivePipeline {
         let is_short = trigger.label.eq_ignore_ascii_case("short");
         let trigger_label = trigger.label.clone();
         let trigger_game = trigger.game.clone();
+        let trigger_game_exe = trigger.game_exe.clone();
         let trigger_game_mode = trigger.game_mode.clone();
         let trigger_map_name = trigger.map_name.clone();
         let trigger_tags = trigger.event_tags.clone();
@@ -1614,7 +1615,7 @@ impl ActivePipeline {
                     let sidecar = ClipSidecar {
                         clip_id: sidecar_clip_id,
                         filename: filename.clone(),
-                        game_exe: None,
+                        game_exe: trigger_game_exe.clone(),
                         game: trigger_game.clone(),
                         game_mode: trigger_game_mode.clone(),
                         map_name: trigger_map_name.clone(),
@@ -1720,6 +1721,7 @@ impl ActivePipeline {
                         );
                     }
                     let has_clip_meta = trigger_game.is_some()
+                        || trigger_game_exe.is_some()
                         || trigger_game_mode.is_some()
                         || trigger_map_name.is_some()
                         || !trigger_tags.is_empty()
@@ -1729,6 +1731,7 @@ impl ActivePipeline {
                         || trigger_local_agent.is_some();
                     let clip_meta = has_clip_meta.then_some(ClipEventMeta {
                         game: trigger_game,
+                        game_exe: trigger_game_exe,
                         game_mode: trigger_game_mode,
                         map_name: trigger_map_name,
                         tags: trigger_tags,
@@ -3027,8 +3030,16 @@ fn emit_recording_state(cb: &Option<RecordingStateUpdateFn>, is_recording: bool)
 fn capture_live_rec_meta(
     valorant_log: &mut ValorantLogTailer,
     cs2_gsi_server: &Option<Cs2GsiServer>,
+    capture_target: &CaptureTarget,
 ) -> ContinuousRecMeta {
     let mut meta = ContinuousRecMeta::default();
+    let candidate = detect_active_game_candidate(capture_target);
+    if let Some(ref cand) = candidate
+        && let Some(game) = replay_core::detect_game_from_executable(&cand.exe_name)
+    {
+        meta.game_exe = Some(cand.exe_name.clone());
+        meta.game = Some(game.to_string());
+    }
     if is_valorant_foreground() {
         let _ = valorant_log.poll();
         let st = valorant_log.state();
@@ -3325,8 +3336,11 @@ fn run_engine_supervisor(
                             .retention_enabled
                             .then_some((cfg.retention_max_gb, cfg.retention_max_days));
                         if let Some(ref mut active) = pipeline {
-                            let mut meta =
-                                capture_live_rec_meta(&mut valorant_log, &cs2_gsi_server);
+                            let mut meta = capture_live_rec_meta(
+                                &mut valorant_log,
+                                &cs2_gsi_server,
+                                &cfg.target,
+                            );
                             meta.companion_bus = companion_bus.clone();
                             active.begin_continuous_recording(
                                 cfg.clips_dir.clone(),
@@ -3393,15 +3407,25 @@ fn run_engine_supervisor(
                     if pipeline.is_some() && want_replay {
                         // One-shot read-only ShooterGame.log / CS2 GSI check on manual saves so
                         // manual clips also carry exact `match_id` + `round` for Library COPE sync.
-                        if trigger.match_id.is_none() || trigger.game.is_none() {
-                            let live = capture_live_rec_meta(&mut valorant_log, &cs2_gsi_server);
+                        if trigger.match_id.is_none()
+                            || trigger.game.is_none()
+                            || trigger.game_exe.is_none()
+                        {
+                            let live = capture_live_rec_meta(
+                                &mut valorant_log,
+                                &cs2_gsi_server,
+                                &cfg.target,
+                            );
                             let is_val = live.game.as_deref() == Some("Valorant");
-                            if live.is_present()
-                                && ((is_val && trigger.match_id.is_none())
-                                    || (!is_val && trigger.game.is_none()))
-                            {
+                            let needs_live_meta = trigger.game.is_none()
+                                || trigger.game_exe.is_none()
+                                || (is_val && trigger.match_id.is_none());
+                            if live.is_present() && needs_live_meta {
                                 if trigger.game.is_none() {
                                     trigger.game = live.game;
+                                }
+                                if trigger.game_exe.is_none() {
+                                    trigger.game_exe = live.game_exe;
                                 }
                                 if trigger.game_mode.is_none() {
                                     trigger.game_mode = live.game_mode;
@@ -3917,8 +3941,11 @@ fn run_engine_supervisor(
                             let retention = cfg
                                 .retention_enabled
                                 .then_some((cfg.retention_max_gb, cfg.retention_max_days));
-                            let mut meta =
-                                capture_live_rec_meta(&mut valorant_log, &cs2_gsi_server);
+                            let mut meta = capture_live_rec_meta(
+                                &mut valorant_log,
+                                &cs2_gsi_server,
+                                &cfg.target,
+                            );
                             meta.companion_bus = companion_bus.clone();
                             active.begin_continuous_recording(
                                 cfg.clips_dir.clone(),

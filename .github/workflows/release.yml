@@ -35,10 +35,15 @@ permissions:
   contents: read
   id-token: none
 
+# Optional Blacksmith runner overrides via Repository Variables (falls back to stock GitHub Actions):
+#   CI_LINUX_SMALL_RUNNER          : e.g. blacksmith-2vcpu-ubuntu-2404
+#   RELEASE_WINDOWS_RUNNER         : e.g. blacksmith-8vcpu-windows-2025
+#   RELEASE_NIGHTLY_WINDOWS_RUNNER : optional scheduled-only override (e.g. blacksmith-8vcpu-windows-2025;scheduling=flex)
+
 jobs:
   plan:
     name: Plan release
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_LINUX_SMALL_RUNNER || 'ubuntu-latest' }}
     outputs:
       should_release: ${{ steps.meta.outputs.should_release }}
       skip_reason: ${{ steps.meta.outputs.skip_reason }}
@@ -53,9 +58,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
+          filter: blob:none
+          sparse-checkout: |
+            /.github/scripts/
+            /Cargo.toml
+          sparse-checkout-cone-mode: false
       - name: Resolve 3-channel release plan & preflight
         id: meta
         env:
@@ -69,31 +76,71 @@ jobs:
     name: Build & publish Windows release
     needs: plan
     if: needs.plan.outputs.should_release == 'true'
-    runs-on: windows-latest
+    runs-on: ${{ (github.event_name == 'schedule' && vars.RELEASE_NIGHTLY_WINDOWS_RUNNER) || vars.RELEASE_WINDOWS_RUNNER || vars.CI_WINDOWS_RUNNER || 'windows-latest' }}
     permissions:
       contents: write
       id-token: none
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.plan.outputs.target_sha }}
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - name: Verify preinstalled Rust toolchain (>= 1.92) and configure rust-lld
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (& rustc --version 2>$null)
+          $ok = $false
+          if ($ver -match 'rustc (\d+)\.(\d+)\.') {
+            $maj = [int]$Matches[1]; $min = [int]$Matches[2]
+            if ($maj -gt 1 -or ($maj -eq 1 -and $min -ge 92)) { $ok = $true }
+          }
+          if (-not $ok) {
+            rustup toolchain install stable --profile minimal --no-self-update
+          }
+          rustc --version --verbose
+          $sysroot = (& rustc --print sysroot).Trim()
+          $lld = Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
+          if (Test-Path $lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Using bundled rust-lld: $lld"
+          }
+      - id: rust_cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Cache Cargo sparse registry index
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          node-version: 22
+          path: ~/.cargo/registry/index
+          key: cargo-sparse-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-sparse-index-${{ runner.os }}-
 
       - name: Build core release binaries
         shell: pwsh
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
+          CARGO_INCREMENTAL: 0
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_GHA_VERSION: "v1"
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           $env:WISP_SETUP_VERSION = $env:VERSION
-          cargo build --release --locked -p replay-app --bin wisp
-          cargo build --release --locked -p wisp-maintenance --bin wisp-maintenance
+          $cargoArgs = @("build", "--release", "--locked", "-p", "replay-app", "--bin", "wisp", "-p", "wisp-maintenance", "--bin", "wisp-maintenance")
+          if ($env:CACHE_HIT -eq "true") {
+            $PSNativeCommandUseErrorActionPreference = $false
+            & cargo metadata --filter-platform x86_64-pc-windows-msvc --locked --offline --format-version 1 *> $null
+            $offlineOk = ($LASTEXITCODE -eq 0)
+            $PSNativeCommandUseErrorActionPreference = $true
+            if ($offlineOk) { $cargoArgs += "--offline" }
+          }
+          & cargo @cargoArgs
           $reportedVersion = (& target\release\wisp.exe --version | Out-String).Trim()
           Write-Host "wisp.exe --version: $reportedVersion"
           if ($reportedVersion -ne "wisp $($env:VERSION)") {
@@ -112,6 +159,10 @@ jobs:
           PRE: ${{ needs.plan.outputs.prerelease }}
           RELEASE_CHANNEL: ${{ needs.plan.outputs.release_channel }}
           SOURCE_REV: ${{ needs.plan.outputs.target_sha }}
+          CARGO_INCREMENTAL: 0
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_GHA_VERSION: "v1"
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -177,10 +228,18 @@ jobs:
 
           Compress-Archive -Path dist\portable\* -DestinationPath $zipPath -CompressionLevel Optimal -Force
 
-          # Build native Rust installer AFTER the portable ZIP exists so its verified payload is embedded
+          # Build native Rust installer AFTER the portable ZIP exists so its verified payload is embedded.
+          # Include replay-app + wisp-maintenance in package selection so Cargo keeps the unified feature
+          # graph and avoids recompiling `windows` and `wisp-install-common`.
           $env:WISP_SETUP_VERSION = $version
           $env:WISP_SETUP_PAYLOAD_ZIP = $zipPath
-          cargo build --release --locked -p wisp-setup --bin wisp-setup
+          $setupArgs = @("build", "--release", "--locked", "-p", "replay-app", "-p", "wisp-maintenance", "-p", "wisp-setup", "--bin", "wisp-setup")
+          $PSNativeCommandUseErrorActionPreference = $false
+          & cargo metadata --filter-platform x86_64-pc-windows-msvc --locked --offline --format-version 1 *> $null
+          $offlineOk = ($LASTEXITCODE -eq 0)
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($offlineOk) { $setupArgs += "--offline" }
+          & cargo @setupArgs
           Copy-Item target\release\wisp-setup.exe $setupPath -Force
 
           # Verify embedded ZIP SHA-256, archive structure, CRC-32, and PE32+ binaries before publishing

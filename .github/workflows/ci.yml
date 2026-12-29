@@ -15,25 +15,31 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+# Fork-safe Blacksmith runner overrides via Repository Variables (zero-downtime fallback to stock GitHub Actions):
+#   CI_LINUX_SMALL_RUNNER : e.g. blacksmith-2vcpu-ubuntu-2404 (default: ubuntu-latest)
+#   CI_LINUX_RUNNER       : e.g. blacksmith-4vcpu-ubuntu-2404 or blacksmith-8vcpu-ubuntu-2404 (default: ubuntu-latest)
+#   CI_WINDOWS_RUNNER     : e.g. blacksmith-8vcpu-windows-2025 (default: windows-latest)
+# Untrusted fork PRs always stay hard-pinned to free GitHub-hosted runners.
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.CI_LINUX_SMALL_RUNNER || 'ubuntu-latest' }}
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
       run_scripts: ${{ steps.filter.outputs.run_scripts }}
       run_rust: ${{ steps.filter.outputs.run_rust }}
       run_portable: ${{ steps.filter.outputs.run_portable }}
       run_windows: ${{ steps.filter.outputs.run_windows }}
+      run_everything: ${{ steps.filter.outputs.run_everything }}
       ipc_changed: ${{ steps.filter.outputs.ipc_changed }}
       affected_crates: ${{ steps.filter.outputs.affected_crates }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
+          filter: blob:none
       - name: Compute affected crates
         id: filter
         env:
@@ -44,24 +50,29 @@ jobs:
   scripts-test:
     needs: changes
     if: needs.changes.outputs.run_scripts == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.CI_LINUX_SMALL_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          sparse-checkout: |
+            /.github/
+            /Cargo.toml
+          sparse-checkout-cone-mode: false
       - name: Test CI & release scripts and workflow SHA pins
         run: node --test .github/scripts/*.test.cjs
 
   linux-guard:
     needs: changes
     if: needs.changes.outputs.run_rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: rustfmt
+      - name: Verify preinstalled rustfmt
+        run: |
+          if ! command -v rustfmt >/dev/null 2>&1 || ! rustfmt --version >/dev/null 2>&1; then
+            rustup component add rustfmt
+          fi
+          rustc --version
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Anti-cheat & zero-injection static guard
@@ -70,42 +81,203 @@ jobs:
             echo "::error::Forbidden Win32 injection/memory/hook API detected!"
             exit 1
           fi
-      - name: Supply-chain check (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+      - name: Compute daily advisory-db cache key
+        id: day
+        run: echo "ymd=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      - name: Restore cargo-deny binary & RustSec advisory-db cache
+        id: deny_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          command: check advisories bans sources
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/advisory-dbs
+          key: cargo-deny-0.22.3-${{ runner.os }}-${{ steps.day.outputs.ymd }}
+          restore-keys: |
+            cargo-deny-0.22.3-${{ runner.os }}-
+      - name: Install prebuilt cargo-deny (if not cached)
+        if: steps.deny_cache.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Supply-chain check (cargo-deny)
+        run: cargo-deny check advisories bans sources
 
   portable-tests:
     needs: changes
     if: needs.changes.outputs.run_portable == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Verify preinstalled Rust toolchain (>= 1.92)
+        run: |
+          ver="$(rustc --version 2>/dev/null || true)"
+          if [[ "$ver" =~ rustc\ ([0-9]+)\.([0-9]+)\. ]] && (( BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] >= 92) )); then
+            echo "Using preinstalled $ver"
+          else
+            rustup toolchain install stable --profile minimal --no-self-update
+          fi
+          rustc --version --verbose
+      - name: Cache Cargo sparse registry index
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-sparse-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-sparse-index-${{ runner.os }}-
+      - id: rust_cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Test portable crates (wisp-ipc, replay-core, replay-mux)
-        run: cargo test -p wisp-ipc -p replay-core -p replay-mux
+        env:
+          CARGO_INCREMENTAL: 0
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_GHA_VERSION: "v1"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
+        run: |
+          args=(test --lib --bins --tests --locked -p wisp-ipc -p replay-core -p replay-mux)
+          if [ "$CACHE_HIT" = "true" ] && \
+             cargo metadata --filter-platform x86_64-unknown-linux-gnu --locked --offline --format-version 1 >/dev/null 2>&1; then
+            args+=(--offline)
+          fi
+          cargo "${args[@]}"
 
-  windows-build-and-test:
+  clippy:
     needs: changes
     if: needs.changes.outputs.run_windows == 'true'
-    runs-on: windows-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Verify Rust toolchain (>= 1.100 with clippy and Windows target)
+        run: |
+          set -euo pipefail
+          ver="$(rustc --version 2>/dev/null || true)"
+          if [[ "$ver" =~ rustc\ ([0-9]+)\.([0-9]+)\. ]] && (( BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] >= 100) )); then
+            echo "Using preinstalled $ver"
+          else
+            rustup toolchain install stable --profile minimal --no-self-update
+            rustup default stable
+          fi
+          if ! rustup component list --installed | grep -q '^clippy.*installed'; then
+            rustup component add clippy
+          fi
+          if ! rustup target list --installed | grep -q '^x86_64-pc-windows-msvc$'; then
+            rustup target add x86_64-pc-windows-msvc
+          fi
+          rustc --version --verbose
+      - name: Cache Cargo sparse registry index
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Workspace Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run core & desktop tests
-        run: cargo test -p wisp-ipc -p replay-core -p replay-mux -p replay-triggers -p replay-ui -p replay-app
+          path: ~/.cargo/registry/index
+          key: cargo-sparse-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-sparse-index-${{ runner.os }}-
+      - id: rust_cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: clippy-win64
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Workspace Clippy (-D warnings, x86_64-pc-windows-msvc on Linux)
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_GHA_VERSION: "v1"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          args=(clippy --target x86_64-pc-windows-msvc --workspace --all-targets --locked)
+          if [ "$CACHE_HIT" = "true" ] && \
+             cargo metadata --filter-platform x86_64-pc-windows-msvc --locked --offline --format-version 1 >/dev/null 2>&1; then
+            args+=(--offline)
+          fi
+          cargo "${args[@]}" -- -D warnings
+
+  windows-tests:
+    needs: changes
+    if: needs.changes.outputs.run_windows == 'true'
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'windows-latest' || vars.CI_WINDOWS_RUNNER || 'windows-latest' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Verify preinstalled Rust toolchain (>= 1.92)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (& rustc --version 2>$null)
+          $ok = $false
+          if ($ver -match 'rustc (\d+)\.(\d+)\.') {
+            $maj = [int]$Matches[1]; $min = [int]$Matches[2]
+            if ($maj -gt 1 -or ($maj -eq 1 -and $min -ge 92)) { $ok = $true }
+          }
+          if (-not $ok) {
+            rustup toolchain install stable --profile minimal --no-self-update
+            rustup default stable
+          }
+          rustc --version --verbose
+      - name: Configure bundled rust-lld linker
+        shell: pwsh
+        run: |
+          $sysroot = (& rustc --print sysroot).Trim()
+          $lld = Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
+          if (Test-Path $lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Using bundled rust-lld: $lld"
+          }
+      - name: Cache Cargo sparse registry index
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-sparse-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-sparse-index-${{ runner.os }}-
+      - id: rust_cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows-tests
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Run core & desktop tests (LLD + affected-crate PR scoping)
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_EVERYTHING: ${{ needs.changes.outputs.run_everything }}
+          AFFECTED_CRATES: ${{ needs.changes.outputs.affected_crates }}
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_GHA_VERSION: "v1"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $allTestCrates = @("wisp-ipc", "replay-core", "replay-mux", "replay-triggers", "replay-ui", "replay-app")
+          $selected = $allTestCrates
+          if ($env:EVENT_NAME -eq "pull_request" -and $env:RUN_EVERYTHING -ne "true" -and $env:AFFECTED_CRATES) {
+            $affected = $env:AFFECTED_CRATES.Split(",", [System.StringSplitOptions]::RemoveEmptyEntries)
+            $scoped = @($allTestCrates | Where-Object { $affected -contains $_ })
+            if ($scoped.Count -gt 0) {
+              $selected = $scoped
+            }
+          }
+          Write-Host "Testing crates: $($selected -join ', ')"
+          $args = @("test", "--lib", "--bins", "--tests", "--locked")
+          if ($env:CACHE_HIT -eq "true") {
+            $PSNativeCommandUseErrorActionPreference = $false
+            & cargo metadata --filter-platform x86_64-pc-windows-msvc --locked --offline --format-version 1 *> $null
+            if ($LASTEXITCODE -eq 0) {
+              $args += "--offline"
+            }
+          }
+          foreach ($crate in $selected) {
+            $args += @("-p", $crate)
+          }
+          & cargo @args
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # Single required branch-protection rollup job (modeled on pingdotgg/t3code).
   Check:
-    needs: [changes, scripts-test, linux-guard, portable-tests, windows-build-and-test]
+    needs: [changes, scripts-test, linux-guard, portable-tests, clippy, windows-tests]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.CI_LINUX_SMALL_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Evaluate required CI jobs
         env:
@@ -121,7 +293,7 @@ jobs:
   notify-companions:
     needs: [changes, Check]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.ipc_changed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_LINUX_SMALL_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Dispatch wisp-ipc update to downstream companion repo (if configured)
         env:

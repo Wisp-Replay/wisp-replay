@@ -686,6 +686,10 @@ impl ControlApp {
                         "No edited or trimmed clips yet.",
                         "Click TRIM on any clip card to create a lossless trimmed copy (full multi-cut Clip Editor is planned).".into(),
                     ),
+                    LibraryFilter::Game(game) => (
+                        "No clips detected for this game.",
+                        format!("Save a clip while {game} is the captured foreground game."),
+                    ),
                     LibraryFilter::Folder(_) => (
                         "This folder has no clips yet.",
                         "Click the folder tag on any clip card in All clips to assign it here.".into(),
@@ -886,6 +890,16 @@ impl ControlApp {
                                                     WispIcon::ChevronDown
                                                 },
                                                 grp_theme.icon_accent,
+                                            );
+                                        }
+                                        if !group.game_badge.eq_ignore_ascii_case("MANUAL") {
+                                            let (game_rect, _) =
+                                                ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                                            paint_game_icon(
+                                                ui.painter(),
+                                                ui.ctx(),
+                                                game_rect,
+                                                &group.game_badge,
                                             );
                                         }
                                         let is_val =
@@ -1482,6 +1496,14 @@ pub(crate) fn render_clip_thumbnail_card(
                 // Top-left badges: Now Playing, Favourite star & Bookmark count
                 let card_theme = active_theme(ui.ctx());
                 let mut left_x = rect.left() + 6.0;
+                if let Some(game) = clip_meta.and_then(|meta| meta.game.as_deref()) {
+                    let game_rect = Rect::from_min_size(
+                        pos2(left_x, rect.top() + 6.0),
+                        vec2(20.0, 20.0),
+                    );
+                    paint_game_icon(p, ui.ctx(), game_rect, game);
+                    left_x += 25.0;
+                }
                 if is_playing {
                     let play_rect =
                         Rect::from_min_size(pos2(left_x, rect.top() + 6.0), vec2(66.0, 17.0));

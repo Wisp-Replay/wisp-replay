@@ -380,6 +380,7 @@ fn handle_companion_request(
                     pre_sec,
                     post_sec: 0,
                     game: None,
+                    game_exe: None,
                     game_mode: None,
                     map_name: None,
                     event_tags,

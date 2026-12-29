@@ -35,10 +35,15 @@ permissions:
   contents: read
   id-token: none
 
+# Optional Blacksmith runner overrides via Repository Variables (falls back to stock GitHub Actions):
+#   CI_LINUX_SMALL_RUNNER          : e.g. blacksmith-2vcpu-ubuntu-2404
+#   RELEASE_WINDOWS_RUNNER         : e.g. blacksmith-8vcpu-windows-2025
+#   RELEASE_NIGHTLY_WINDOWS_RUNNER : optional scheduled-only override (e.g. blacksmith-8vcpu-windows-2025;scheduling=flex)
+
 jobs:
   plan:
     name: Plan release
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_LINUX_SMALL_RUNNER || 'ubuntu-latest' }}
     outputs:
       should_release: ${{ steps.meta.outputs.should_release }}
       skip_reason: ${{ steps.meta.outputs.skip_reason }}
@@ -71,7 +76,7 @@ jobs:
     name: Build & publish Windows release
     needs: plan
     if: needs.plan.outputs.should_release == 'true'
-    runs-on: windows-latest
+    runs-on: ${{ (github.event_name == 'schedule' && vars.RELEASE_NIGHTLY_WINDOWS_RUNNER) || vars.RELEASE_WINDOWS_RUNNER || vars.CI_WINDOWS_RUNNER || 'windows-latest' }}
     permissions:
       contents: write
       id-token: none

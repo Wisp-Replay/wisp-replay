@@ -107,6 +107,16 @@ impl<T: GpuFrameTap> CaptureSessionGuard<T> {
         }
     }
 
+    /// Snapshot the full bounded pacing summary without stopping capture.
+    #[must_use]
+    pub fn live_summary(&self) -> CaptureSummary {
+        let elapsed_secs = self.started_at.elapsed().as_secs_f64();
+        match self.state.lock() {
+            Ok(guard) => guard.stats.summarize(elapsed_secs),
+            Err(poisoned) => poisoned.into_inner().stats.summarize(elapsed_secs),
+        }
+    }
+
     /// Stop capture cleanly, close WinRT handles, and return the aggregated summary.
     pub fn stop(mut self) -> CaptureSummary {
         self.close_handles();

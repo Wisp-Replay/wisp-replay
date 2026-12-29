@@ -130,6 +130,83 @@ pub fn resolve_diag_scenario_id(explicit: Option<&str>) -> Option<String> {
 /// exported into `runtime-telemetry.json` inside diagnostics bundles.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
+pub struct RuntimePerformanceCounters {
+    /// True when native-size SDR frames bypass BGRA -> NV12 conversion on Direct NVENC.
+    pub direct_bgra_active: bool,
+    /// WGC frames observed before pacing decisions.
+    pub capture_arrived_frames: u64,
+    /// WGC frames accepted by the target-FPS pacer.
+    pub capture_accepted_frames: u64,
+    /// WGC frames intentionally skipped because the source refresh exceeded target FPS.
+    pub capture_paced_skipped_frames: u64,
+    /// WGC frames dropped because a capture operation failed.
+    pub capture_dropped_frames: u64,
+    /// WGC frames rejected for non-monotonic timestamps.
+    pub capture_non_monotonic_frames: u64,
+    /// Number of frame-pool recreates caused by source size changes.
+    pub capture_recreate_count: u64,
+    /// Effective accepted WGC frame rate over the live session.
+    pub capture_avg_fps: f64,
+    pub capture_interval_avg_ms: f64,
+    pub capture_interval_p95_ms: f64,
+    pub capture_interval_p99_ms: f64,
+    pub capture_interval_max_ms: f64,
+    /// Recent engine `step_one_frame` samples retained in the bounded timing window.
+    pub frame_step_samples: u64,
+    pub frame_step_avg_us: u64,
+    pub frame_step_p95_us: u64,
+    pub frame_step_p99_us: u64,
+    pub frame_step_max_us: u64,
+    /// Recent BGRA -> NV12/P010 conversion samples. Zero is expected on direct-BGRA paths.
+    pub conversion_samples: u64,
+    pub conversion_avg_us: u64,
+    pub conversion_p95_us: u64,
+    pub conversion_p99_us: u64,
+    pub conversion_max_us: u64,
+    /// Recent encoder submit + packet-drain samples.
+    pub encoder_samples: u64,
+    pub encoder_avg_us: u64,
+    pub encoder_p95_us: u64,
+    pub encoder_p99_us: u64,
+    pub encoder_max_us: u64,
+}
+
+impl Default for RuntimePerformanceCounters {
+    fn default() -> Self {
+        Self {
+            direct_bgra_active: false,
+            capture_arrived_frames: 0,
+            capture_accepted_frames: 0,
+            capture_paced_skipped_frames: 0,
+            capture_dropped_frames: 0,
+            capture_non_monotonic_frames: 0,
+            capture_recreate_count: 0,
+            capture_avg_fps: 0.0,
+            capture_interval_avg_ms: 0.0,
+            capture_interval_p95_ms: 0.0,
+            capture_interval_p99_ms: 0.0,
+            capture_interval_max_ms: 0.0,
+            frame_step_samples: 0,
+            frame_step_avg_us: 0,
+            frame_step_p95_us: 0,
+            frame_step_p99_us: 0,
+            frame_step_max_us: 0,
+            conversion_samples: 0,
+            conversion_avg_us: 0,
+            conversion_p95_us: 0,
+            conversion_p99_us: 0,
+            conversion_max_us: 0,
+            encoder_samples: 0,
+            encoder_avg_us: 0,
+            encoder_p95_us: 0,
+            encoder_p99_us: 0,
+            encoder_max_us: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
 pub struct RuntimeTelemetryCounters {
     pub engine_queue_capacity: usize,
     pub engine_queue_saturated: u64,
@@ -147,6 +224,7 @@ pub struct RuntimeTelemetryCounters {
     pub aac_alignment_pad_frames: u64,
     pub aac_alignment_recovery_events: u64,
     pub aac_alignment_max_drift_ms: f64,
+    pub performance: RuntimePerformanceCounters,
 }
 
 impl Default for RuntimeTelemetryCounters {
@@ -168,6 +246,7 @@ impl Default for RuntimeTelemetryCounters {
             aac_alignment_pad_frames: 0,
             aac_alignment_recovery_events: 0,
             aac_alignment_max_drift_ms: 0.0,
+            performance: RuntimePerformanceCounters::default(),
         }
     }
 }

@@ -736,39 +736,60 @@ impl Default for EngineStatus {
 }
 
 impl EngineStatus {
-    /// Return every global hotkey that failed Win32 `RegisterHotKey` (e.g. already bound by
-    /// NVIDIA/AMD/Discord overlay) as `(label, key_combo)`. Empty before initial registration runs.
+    /// Return every enabled global keybind that failed Win32 `RegisterHotKey` (e.g. already bound
+    /// by another app) as `(label, key_combo)`. Disabled (empty) keybinds are never conflicts.
     #[must_use]
     pub fn conflicting_hotkeys(&self, cfg: &AppConfig) -> Vec<(&'static str, String)> {
         if !self.hotkeys_checked {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        if !self.overlay_hotkey_registered {
-            out.push(("Overlay Toggle", cfg.overlay_hotkey.clone()));
-        }
-        if !self.cope_overlay_hotkey_registered {
-            out.push((
-                "MALD Overlay (Experimental)",
-                cfg.cope_overlay_hotkey.clone(),
-            ));
-        }
-        if !self.short_clip_hotkey_registered {
-            out.push(("Short Clip", cfg.short_clip_hotkey.clone()));
-        }
-        if !self.hotkey_registered {
-            out.push(("Long Clip", cfg.save_hotkey.clone()));
-        }
-        if !self.record_hotkey_registered {
-            out.push(("Record Toggle", cfg.record_hotkey.clone()));
-        }
-        if !self.screenshot_hotkey_registered {
-            out.push(("Screenshot", cfg.screenshot_hotkey.clone()));
-        }
-        if !self.bookmark_hotkey_registered {
-            out.push(("Bookmark", cfg.bookmark_hotkey.clone()));
-        }
-        out
+        [
+            (
+                self.overlay_hotkey_registered,
+                "Overlay",
+                &cfg.overlay_hotkey,
+            ),
+            (
+                self.cope_overlay_hotkey_registered,
+                "Companion overlay",
+                &cfg.cope_overlay_hotkey,
+            ),
+            (
+                self.short_clip_hotkey_registered,
+                "Short clip",
+                &cfg.short_clip_hotkey,
+            ),
+            (self.hotkey_registered, "Long clip", &cfg.save_hotkey),
+            (
+                self.record_hotkey_registered,
+                "Recording",
+                &cfg.record_hotkey,
+            ),
+            (
+                self.screenshot_hotkey_registered,
+                "Screenshot",
+                &cfg.screenshot_hotkey,
+            ),
+            (
+                self.bookmark_hotkey_registered,
+                "Bookmark",
+                &cfg.bookmark_hotkey,
+            ),
+            (
+                self.mic_mute_hotkey_registered,
+                "Mute microphone",
+                &cfg.mic_mute_hotkey,
+            ),
+            (
+                self.audio_profile_hotkey_registered,
+                "Switch audio profile",
+                &cfg.audio_profile_hotkey,
+            ),
+        ]
+        .into_iter()
+        .filter(|(registered, _, key)| !key.trim().is_empty() && !*registered)
+        .map(|(_, label, key)| (label, key.trim().to_string()))
+        .collect()
     }
 }
 
@@ -1644,7 +1665,7 @@ mod tests {
 
     #[test]
     fn hotkey_conflicts_stay_empty_before_check_and_report_failed_bindings() {
-        let cfg = AppConfig::default();
+        let mut cfg = AppConfig::default();
         let mut st = EngineStatus::default();
         assert!(st.conflicting_hotkeys(&cfg).is_empty());
 
@@ -1659,8 +1680,18 @@ mod tests {
 
         let conflicts = st.conflicting_hotkeys(&cfg);
         assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].0, "Overlay Toggle");
+        assert_eq!(conflicts[0].0, "Overlay");
         assert_eq!(conflicts[0].1, cfg.overlay_hotkey);
+
+        // Disabling a keybind (empty string) must clear its conflict even when unregistered.
+        cfg.overlay_hotkey.clear();
+        assert!(st.conflicting_hotkeys(&cfg).is_empty());
+
+        // Optional audio keybinds also report conflicts when non-empty and unregistered.
+        cfg.mic_mute_hotkey = "Ctrl+Shift+M".into();
+        st.mic_mute_hotkey_registered = false;
+        let conflicts = st.conflicting_hotkeys(&cfg);
+        assert_eq!(conflicts, vec![("Mute microphone", "Ctrl+Shift+M".into())]);
     }
 
     #[test]

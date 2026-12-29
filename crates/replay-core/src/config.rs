@@ -1687,18 +1687,20 @@ impl AppConfig {
             MIN_DISCORD_SHARE_MAX_MB,
             MAX_DISCORD_SHARE_MAX_MB,
         )?;
-        parse_hotkey_spec(&self.save_hotkey)?;
-        parse_hotkey_spec(&self.short_clip_hotkey)?;
-        parse_hotkey_spec(&self.record_hotkey)?;
-        parse_hotkey_spec(&self.overlay_hotkey)?;
-        parse_hotkey_spec(&self.screenshot_hotkey)?;
-        parse_hotkey_spec(&self.bookmark_hotkey)?;
-        parse_hotkey_spec(&self.cope_overlay_hotkey)?;
-        if !self.mic_mute_hotkey.trim().is_empty() {
-            parse_hotkey_spec(&self.mic_mute_hotkey)?;
-        }
-        if !self.audio_profile_hotkey.trim().is_empty() {
-            parse_hotkey_spec(&self.audio_profile_hotkey)?;
+        for hotkey in [
+            &self.save_hotkey,
+            &self.short_clip_hotkey,
+            &self.record_hotkey,
+            &self.overlay_hotkey,
+            &self.screenshot_hotkey,
+            &self.bookmark_hotkey,
+            &self.cope_overlay_hotkey,
+            &self.mic_mute_hotkey,
+            &self.audio_profile_hotkey,
+        ] {
+            if !hotkey.trim().is_empty() {
+                parse_hotkey_spec(hotkey)?;
+            }
         }
         if self.mic_mode == MicInputMode::PushToTalk
             && parse_ptt_key_vk(&self.mic_ptt_key).is_none()
@@ -2072,6 +2074,31 @@ mod tests {
         assert!(hk_cfg.validate().is_ok());
         hk_cfg.mic_mute_hotkey = "Alt+F99".into();
         assert!(hk_cfg.validate().is_err());
+
+        // Every keybind can be disabled (empty string) and still validate cleanly.
+        let mut disabled_cfg = AppConfig::default();
+        disabled_cfg.save_hotkey.clear();
+        disabled_cfg.short_clip_hotkey.clear();
+        disabled_cfg.record_hotkey.clear();
+        disabled_cfg.overlay_hotkey.clear();
+        disabled_cfg.screenshot_hotkey.clear();
+        disabled_cfg.bookmark_hotkey.clear();
+        disabled_cfg.cope_overlay_hotkey.clear();
+        disabled_cfg.mic_mute_hotkey.clear();
+        disabled_cfg.audio_profile_hotkey.clear();
+        assert_eq!(disabled_cfg.validate(), Ok(()));
+
+        let encoded = toml::to_string_pretty(&disabled_cfg).expect("serialize disabled keybinds");
+        let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize disabled keybinds");
+        assert!(decoded.save_hotkey.is_empty());
+        assert!(decoded.overlay_hotkey.is_empty());
+        assert_eq!(decoded.validate(), Ok(()));
+
+        // Whitespace-only is also treated as disabled, while malformed non-empty strings fail.
+        disabled_cfg.overlay_hotkey = "   ".into();
+        assert_eq!(disabled_cfg.validate(), Ok(()));
+        disabled_cfg.overlay_hotkey = "Ctrl+".into();
+        assert!(disabled_cfg.validate().is_err());
     }
 
     #[test]

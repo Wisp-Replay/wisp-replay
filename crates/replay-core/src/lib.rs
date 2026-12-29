@@ -97,7 +97,8 @@ pub use telemetry::{
     TelemetryStatusSnapshot, TelemetryTrack, TelemetryUpdateOutcome, TelemetryUpdatePayloadV1,
     TelemetryUptimeBucket, bucket_recording_secs, bucket_uptime_secs, classify_display_res_bucket,
     classify_encoder_backend, classify_gpu_vendor, classify_os_bucket, current_cpu_arch,
-    is_valid_error_code, is_valid_source_site, resolve_effective_telemetry_level,
+    is_valid_error_code, is_valid_event_id, is_valid_gpu_model_bucket, is_valid_install_hash,
+    is_valid_semver, is_valid_source_site, is_valid_unix_ms, resolve_effective_telemetry_level,
     sanitize_gpu_model_bucket,
 };
 pub use time::{HNS_PER_MILLISECOND, HNS_PER_SECOND, QpcTimestamp, format_mm_ss, qpc_ticks_to_hns};

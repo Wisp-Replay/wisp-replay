@@ -17,6 +17,14 @@ use crate::{InstallKind, UpdateTrack, VideoCodec};
 
 pub const TELEMETRY_SCHEMA_VERSION: u8 = 1;
 pub const TELEMETRY_MAX_EVENTS_PER_BATCH: usize = 64;
+pub const TELEMETRY_MIN_UNIX_MS: u64 = 1_700_000_000_000;
+pub const TELEMETRY_MAX_UNIX_MS: u64 = 4_102_444_800_000;
+pub const TELEMETRY_MAX_SESSION_COUNT: u32 = 10_000;
+pub const TELEMETRY_MIN_DISPLAY_HZ: u32 = 30;
+pub const TELEMETRY_MAX_DISPLAY_HZ: u32 = 1_000;
+pub const TELEMETRY_MAX_ENCODE_P95_TENTHS: u32 = 100_000;
+pub const TELEMETRY_MAX_DROPPED_BPS: u32 = 10_000;
+pub const TELEMETRY_MAX_AUDIO_UNDERRUNS: u32 = 100_000;
 
 /// User-configurable telemetry level (`Settings -> App -> Privacy & Telemetry`).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -510,6 +518,71 @@ pub fn is_valid_error_code(code: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
+/// Validate a telemetry semver string (`^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]{1,40})?$`).
+#[must_use]
+pub fn is_valid_semver(version: &str) -> bool {
+    let (core, pre) = match version.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (version, None),
+    };
+    let mut parts = core.split('.');
+    let valid_core = matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if !a.is_empty()
+                && !b.is_empty()
+                && !c.is_empty()
+                && a.bytes().all(|x| x.is_ascii_digit())
+                && b.bytes().all(|x| x.is_ascii_digit())
+                && c.bytes().all(|x| x.is_ascii_digit())
+    );
+    if !valid_core {
+        return false;
+    }
+    match pre {
+        None => true,
+        Some(p) => {
+            !p.is_empty()
+                && p.len() <= 40
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        }
+    }
+}
+
+/// Validate a 64-char lowercase SHA-256 hex digest (`^[a-f0-9]{64}$`).
+#[must_use]
+pub fn is_valid_install_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Validate a bounded lowercase hex/UUID event ID (`^[a-f0-9-]{16,64}$`).
+#[must_use]
+pub fn is_valid_event_id(id: &str) -> bool {
+    (16..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
+}
+
+/// Validate a telemetry unix timestamp in milliseconds.
+#[must_use]
+pub const fn is_valid_unix_ms(ts_ms: u64) -> bool {
+    ts_ms >= TELEMETRY_MIN_UNIX_MS && ts_ms <= TELEMETRY_MAX_UNIX_MS
+}
+
+/// Validate a GPU model bucket string (`^[A-Za-z0-9 ._+/-]{2,48}$`).
+#[must_use]
+pub fn is_valid_gpu_model_bucket(model: &str) -> bool {
+    (2..=48).contains(&model.len())
+        && model.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'+' | b'/' | b'-')
+        })
+}
+
 /// Validate a crate-relative source site (`^[a-z0-9_-]+(?:/[a-z0-9_.-]+)*:\d{1,6}$`).
 #[must_use]
 pub fn is_valid_source_site(site: &str) -> bool {
@@ -613,8 +686,9 @@ pub struct TelemetryBatchV1 {
 }
 
 impl TelemetryBatchV1 {
-    /// Build a strictly level-filtered batch. Returns `None` if `level == Off` or no eligible
-    /// events remain after enforcing `Minimal` vs `Full` field rules.
+    /// Build a strictly validated, level-filtered batch matching the server Zod contract
+    /// (`TelemetryBatchV1Schema`). Returns `None` if `level == Off`, batch envelope fields fail
+    /// validation, or no eligible valid events remain.
     #[must_use]
     pub fn build(
         level: TelemetryLevel,
@@ -626,10 +700,20 @@ impl TelemetryBatchV1 {
         if level == TelemetryLevel::Off {
             return None;
         }
+        if !is_valid_install_hash(&install_hash)
+            || !is_valid_unix_ms(sent_at_unix_ms)
+            || !is_valid_semver(&app.version)
+            || app.os_family != "windows"
+        {
+            return None;
+        }
         let mut events = Vec::with_capacity(raw_events.len().min(TELEMETRY_MAX_EVENTS_PER_BATCH));
         for mut ev in raw_events {
             if events.len() >= TELEMETRY_MAX_EVENTS_PER_BATCH {
                 break;
+            }
+            if !is_valid_event_id(&ev.event_id) || !is_valid_unix_ms(ev.occurred_at_unix_ms) {
+                continue;
             }
             if level == TelemetryLevel::Minimal {
                 if matches!(
@@ -639,32 +723,188 @@ impl TelemetryBatchV1 {
                     continue;
                 }
                 ev.full = None;
-            } else if ev.kind == TelemetryEventKind::ErrorReport {
-                let Some(ref full) = ev.full else {
-                    continue;
-                };
-                if !full.error_code.as_deref().is_some_and(is_valid_error_code) {
-                    continue;
-                }
-                if let Some(ref site) = full.source_site
-                    && !is_valid_source_site(site)
-                {
-                    ev.full.as_mut().expect("checked").source_site = None;
-                }
+            } else if let Some(ref mut full) = ev.full {
+                sanitize_full_diagnostics(full);
+            }
+
+            if !validate_event_payload(&ev, level) {
+                continue;
             }
             events.push(ev);
         }
         if events.is_empty() {
             return None;
         }
-        Some(Self {
+        let batch = Self {
             schema_version: TELEMETRY_SCHEMA_VERSION,
             level,
             install_hash,
             sent_at_unix_ms,
             app,
             events,
-        })
+        };
+        batch.validate().ok()?;
+        Some(batch)
+    }
+
+    /// Validate an already-constructed batch against every server Zod contract constraint.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != TELEMETRY_SCHEMA_VERSION {
+            return Err("invalid schema_version");
+        }
+        if self.level == TelemetryLevel::Off {
+            return Err("level cannot be off");
+        }
+        if !is_valid_install_hash(&self.install_hash) {
+            return Err("invalid install_hash");
+        }
+        if !is_valid_unix_ms(self.sent_at_unix_ms) {
+            return Err("invalid sent_at_unix_ms");
+        }
+        if !is_valid_semver(&self.app.version) {
+            return Err("invalid app.version");
+        }
+        if self.app.os_family != "windows" {
+            return Err("invalid app.os_family");
+        }
+        if self.events.is_empty() || self.events.len() > TELEMETRY_MAX_EVENTS_PER_BATCH {
+            return Err("invalid events count");
+        }
+        for ev in &self.events {
+            if !is_valid_event_id(&ev.event_id) {
+                return Err("invalid event_id");
+            }
+            if !is_valid_unix_ms(ev.occurred_at_unix_ms) {
+                return Err("invalid occurred_at_unix_ms");
+            }
+            if !validate_event_payload(ev, self.level) {
+                return Err("invalid event payload for kind/level");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sanitize_full_diagnostics(full: &mut TelemetryFullDiagnosticsV1) {
+    if let Some(ref model) = full.gpu_model_bucket
+        && !is_valid_gpu_model_bucket(model)
+    {
+        full.gpu_model_bucket = sanitize_gpu_model_bucket(model);
+    }
+    if let Some(hz) = full.display_hz_bucket
+        && !(TELEMETRY_MIN_DISPLAY_HZ..=TELEMETRY_MAX_DISPLAY_HZ).contains(&hz)
+    {
+        full.display_hz_bucket = None;
+    }
+    if let Some(enc) = full.encode_p95_ms_tenths {
+        full.encode_p95_ms_tenths = Some(enc.min(TELEMETRY_MAX_ENCODE_P95_TENTHS));
+    }
+    if let Some(bps) = full.dropped_frame_bps {
+        full.dropped_frame_bps = Some(bps.min(TELEMETRY_MAX_DROPPED_BPS));
+    }
+    if let Some(underruns) = full.audio_underruns {
+        full.audio_underruns = Some(underruns.min(TELEMETRY_MAX_AUDIO_UNDERRUNS));
+    }
+    if let Some(ref code) = full.error_code
+        && !is_valid_error_code(code)
+    {
+        full.error_code = None;
+    }
+    if let Some(ref site) = full.source_site
+        && !is_valid_source_site(site)
+    {
+        full.source_site = None;
+    }
+}
+
+fn is_valid_full_diagnostics(full: &TelemetryFullDiagnosticsV1) -> bool {
+    if let Some(ref model) = full.gpu_model_bucket
+        && !is_valid_gpu_model_bucket(model)
+    {
+        return false;
+    }
+    if let Some(hz) = full.display_hz_bucket
+        && !(TELEMETRY_MIN_DISPLAY_HZ..=TELEMETRY_MAX_DISPLAY_HZ).contains(&hz)
+    {
+        return false;
+    }
+    if let Some(enc) = full.encode_p95_ms_tenths
+        && enc > TELEMETRY_MAX_ENCODE_P95_TENTHS
+    {
+        return false;
+    }
+    if let Some(bps) = full.dropped_frame_bps
+        && bps > TELEMETRY_MAX_DROPPED_BPS
+    {
+        return false;
+    }
+    if let Some(underruns) = full.audio_underruns
+        && underruns > TELEMETRY_MAX_AUDIO_UNDERRUNS
+    {
+        return false;
+    }
+    if let Some(ref code) = full.error_code
+        && !is_valid_error_code(code)
+    {
+        return false;
+    }
+    if let Some(ref site) = full.source_site
+        && !is_valid_source_site(site)
+    {
+        return false;
+    }
+    true
+}
+
+fn validate_event_payload(ev: &TelemetryEventV1, level: TelemetryLevel) -> bool {
+    if level == TelemetryLevel::Minimal {
+        if ev.full.is_some()
+            || matches!(
+                ev.kind,
+                TelemetryEventKind::RuntimePerf | TelemetryEventKind::ErrorReport
+            )
+        {
+            return false;
+        }
+    } else if let Some(ref full) = ev.full
+        && !is_valid_full_diagnostics(full)
+    {
+        return false;
+    }
+
+    if let Some(ref s) = ev.session
+        && (s.clips_saved > TELEMETRY_MAX_SESSION_COUNT
+            || s.clips_trimmed > TELEMETRY_MAX_SESSION_COUNT
+            || s.discord_copies > TELEMETRY_MAX_SESSION_COUNT)
+    {
+        return false;
+    }
+    if let Some(ref u) = ev.update
+        && (!is_valid_semver(&u.from_version) || !is_valid_semver(&u.to_version))
+    {
+        return false;
+    }
+
+    match ev.kind {
+        TelemetryEventKind::AppStart => ev.session.is_none() && ev.update.is_none(),
+        TelemetryEventKind::SessionSummary => ev.session.is_some() && ev.update.is_none(),
+        TelemetryEventKind::UpdateResult => ev.update.is_some() && ev.session.is_none(),
+        TelemetryEventKind::RuntimePerf => {
+            level == TelemetryLevel::Full
+                && ev.full.is_some()
+                && ev.session.is_none()
+                && ev.update.is_none()
+        }
+        TelemetryEventKind::ErrorReport => {
+            level == TelemetryLevel::Full
+                && ev.session.is_none()
+                && ev.update.is_none()
+                && ev
+                    .full
+                    .as_ref()
+                    .and_then(|f| f.error_code.as_deref())
+                    .is_some_and(is_valid_error_code)
+        }
     }
 }
 
@@ -796,5 +1036,113 @@ mod tests {
         assert!(is_valid_source_site("replay-encode/src/nvenc.rs:412"));
         assert!(!is_valid_source_site("C:\\Users\\Alice\\nvenc.rs:412"));
         assert!(!is_valid_source_site("../secret.rs:12"));
+    }
+
+    #[test]
+    fn build_enforces_zod_contract_parity_on_envelope_and_events() {
+        let valid_app = TelemetryAppContextV1 {
+            version: "0.1.0-nightly.20261229.13".into(),
+            track: TelemetryTrack::Nightly,
+            install_kind: TelemetryInstallKind::Installed,
+            os_family: "windows".into(),
+            os_bucket: TelemetryOsBucket::Win1124h2,
+            cpu_arch: TelemetryCpuArch::X86_64,
+            gpu_vendor: TelemetryGpuVendor::Nvidia,
+            encoder_backend: TelemetryEncoderBackend::Nvenc,
+            codec: TelemetryCodec::Hevc,
+            signed_in: false,
+        };
+        let valid_ev = TelemetryEventV1 {
+            event_id: "11111111-2222-4333-8444-555555555551".into(),
+            kind: TelemetryEventKind::AppStart,
+            occurred_at_unix_ms: 1_798_560_000_000,
+            session: None,
+            update: None,
+            full: None,
+        };
+
+        // Invalid install hash, timestamp, semver, or os_family rejected
+        assert!(
+            TelemetryBatchV1::build(
+                TelemetryLevel::Minimal,
+                "not-a-sha256".into(),
+                1_798_560_000_000,
+                valid_app.clone(),
+                vec![valid_ev.clone()],
+            )
+            .is_none()
+        );
+        assert!(
+            TelemetryBatchV1::build(
+                TelemetryLevel::Minimal,
+                "a".repeat(64),
+                1234,
+                valid_app.clone(),
+                vec![valid_ev.clone()],
+            )
+            .is_none()
+        );
+        let mut bad_ver_app = valid_app.clone();
+        bad_ver_app.version = "v0.1.0".into();
+        assert!(
+            TelemetryBatchV1::build(
+                TelemetryLevel::Minimal,
+                "a".repeat(64),
+                1_798_560_000_000,
+                bad_ver_app,
+                vec![valid_ev.clone()],
+            )
+            .is_none()
+        );
+
+        // Missing required payloads for session_summary / update_result / runtime_perf dropped
+        let malformed_events = vec![
+            TelemetryEventV1 {
+                event_id: "11111111-2222-4333-8444-555555555552".into(),
+                kind: TelemetryEventKind::SessionSummary,
+                occurred_at_unix_ms: 1_798_560_000_000,
+                session: None,
+                update: None,
+                full: None,
+            },
+            TelemetryEventV1 {
+                event_id: "11111111-2222-4333-8444-555555555553".into(),
+                kind: TelemetryEventKind::UpdateResult,
+                occurred_at_unix_ms: 1_798_560_000_000,
+                session: None,
+                update: Some(TelemetryUpdatePayloadV1 {
+                    outcome: TelemetryUpdateOutcome::Succeeded,
+                    from_version: "bad".into(),
+                    to_version: "0.1.1".into(),
+                }),
+                full: None,
+            },
+            TelemetryEventV1 {
+                event_id: "11111111-2222-4333-8444-555555555554".into(),
+                kind: TelemetryEventKind::RuntimePerf,
+                occurred_at_unix_ms: 1_798_560_000_000,
+                session: None,
+                update: None,
+                full: None,
+            },
+            TelemetryEventV1 {
+                event_id: "short".into(),
+                kind: TelemetryEventKind::AppStart,
+                occurred_at_unix_ms: 1_798_560_000_000,
+                session: None,
+                update: None,
+                full: None,
+            },
+        ];
+        assert!(
+            TelemetryBatchV1::build(
+                TelemetryLevel::Full,
+                "a".repeat(64),
+                1_798_560_000_000,
+                valid_app,
+                malformed_events,
+            )
+            .is_none()
+        );
     }
 }

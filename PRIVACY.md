@@ -7,7 +7,7 @@
 Network connections from `wisp.exe` occur only in three clearly separated, user-controllable cases:
 
 1. **First-Party Product Usage Data & Diagnostics (*Settings → App → Privacy and telemetry*):**
-   - Choose **Off**, **Minimal** *(default)*, or **Full** in *Settings → App → Privacy and telemetry*, or lock telemetry off with `DO_NOT_TRACK=1`, `WISP_TELEMETRY_ENABLED=false`, or `WISP_TELEMETRY=off` (CI environments default to **Off** automatically).
+   - Choose **Off**, **Minimal** *(default)*, or **Full** in *Settings → App → Privacy and telemetry*, or override telemetry with `DO_NOT_TRACK=1`, `WISP_TELEMETRY_ENABLED=false`, `WISP_TELEMETRY=off|minimal|full`, or `WISP_TELEMETRY_TIER=off|minimal|full` (CI environments such as `CI` and `GITHUB_ACTIONS` default to **Off** automatically).
    - Events are sent compressed over HTTPS directly to `https://api.wispreplay.com/v1/telemetry/events` with **zero third-party processors**. You can inspect or copy the exact JSON payload directly inside *Settings → App*.
    - **Minimal (default):**
      - A SHA-256 hash of a random local install ID (`%LOCALAPPDATA%\Wisp\telemetry.id`, separate from account `device.id` and re-hashed with a server-side key on ingest).

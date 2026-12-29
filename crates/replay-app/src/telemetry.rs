@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -42,11 +42,11 @@ use replay_core::{
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows_core::PCWSTR;
@@ -162,6 +162,8 @@ struct TelemetryInner {
     recording_accum_secs: u64,
     last_recording_tick: Option<Instant>,
     prev_dropped_frames: u64,
+    prev_capture_arrived_frames: u64,
+    prev_capture_dropped_frames: u64,
     prev_clips_saved_session: u64,
 }
 
@@ -180,6 +182,8 @@ pub struct TelemetryManager {
     clips_saved: AtomicU32,
     clips_trimmed: AtomicU32,
     discord_copies: AtomicU32,
+    telemetry_enabled: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     stop_flag: AtomicBool,
     state: Arc<(Mutex<TelemetryInner>, Condvar)>,
     worker_done: Arc<(Mutex<bool>, Condvar)>,
@@ -242,9 +246,12 @@ impl TelemetryManager {
             recording_accum_secs: 0,
             last_recording_tick: None,
             prev_dropped_frames: 0,
+            prev_capture_arrived_frames: 0,
+            prev_capture_dropped_frames: 0,
             prev_clips_saved_session: 0,
         };
 
+        let is_enabled = resolved.effective != TelemetryLevel::Off;
         let mgr = Arc::new(Self {
             handle,
             storage_dir,
@@ -257,6 +264,8 @@ impl TelemetryManager {
             clips_saved: AtomicU32::new(0),
             clips_trimmed: AtomicU32::new(0),
             discord_copies: AtomicU32::new(0),
+            telemetry_enabled: Arc::new(AtomicBool::new(is_enabled)),
+            generation: Arc::new(AtomicU64::new(1)),
             stop_flag: AtomicBool::new(false),
             state: Arc::new((Mutex::new(inner), Condvar::new())),
             worker_done: Arc::new((Mutex::new(false), Condvar::new())),
@@ -313,20 +322,30 @@ impl TelemetryManager {
             let mut st = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev_effective = st.effective_level;
             st.saved_level = resolved.saved;
             st.effective_level = resolved.effective;
             st.lock_reason = resolved.lock_reason;
             st.api_base_url = api_base_url;
 
             if resolved.effective == TelemetryLevel::Off {
+                self.telemetry_enabled.store(false, Ordering::SeqCst);
+                self.generation.fetch_add(1, Ordering::SeqCst);
                 st.queue.clear();
                 st.install_hash = None;
                 st.last_payload_json = None;
                 st.last_error = None;
                 st.flush_requested = false;
                 let _ = fs::remove_file(self.storage_dir.join(TELEMETRY_ID_FILENAME));
-            } else if st.install_hash.is_none() {
-                st.install_hash = load_or_create_install_hash(&self.storage_dir);
+            } else {
+                if prev_effective != resolved.effective {
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                    st.last_payload_json = None;
+                }
+                self.telemetry_enabled.store(true, Ordering::SeqCst);
+                if st.install_hash.is_none() {
+                    st.install_hash = load_or_create_install_hash(&self.storage_dir);
+                }
             }
             cvar.notify_all();
         }
@@ -532,11 +551,41 @@ impl TelemetryManager {
         }
     }
 
-    fn build_runtime_perf_event(&self, prev_dropped_frames: &mut u64) -> TelemetryEventV1 {
+    fn build_runtime_perf_event(
+        &self,
+        prev_dropped_frames: &mut u64,
+        prev_capture_arrived: &mut u64,
+        prev_capture_dropped: &mut u64,
+    ) -> TelemetryEventV1 {
         let status = self.handle.status();
+        let perf = &status.runtime_telemetry.performance;
+
+        let arrived_delta = perf
+            .capture_arrived_frames
+            .saturating_sub(*prev_capture_arrived);
+        let cap_dropped_delta = perf
+            .capture_dropped_frames
+            .saturating_sub(*prev_capture_dropped);
+        *prev_capture_arrived = perf.capture_arrived_frames;
+        *prev_capture_dropped = perf.capture_dropped_frames;
+
         let dropped_delta = status.dropped_frames.saturating_sub(*prev_dropped_frames);
         *prev_dropped_frames = status.dropped_frames;
-        let dropped_bps = u32::try_from((dropped_delta.min(1000)) * 10).unwrap_or(10_000);
+
+        let total_dropped = cap_dropped_delta.max(dropped_delta);
+        let dropped_bps = total_dropped
+            .saturating_mul(10_000)
+            .checked_div(arrived_delta)
+            .map_or_else(
+                || u32::try_from((dropped_delta.min(1000)) * 10).unwrap_or(10_000),
+                |bps| u32::try_from(bps.min(10_000)).unwrap_or(10_000),
+            );
+
+        let encode_p95_ms_tenths = (perf.encoder_samples > 0).then(|| {
+            u32::try_from(((perf.encoder_p95_us.saturating_add(50)) / 100).min(100_000))
+                .unwrap_or(100_000)
+        });
+
         let (cap_w, cap_h) = status.capture_resolution;
         let display_res =
             (cap_w > 0 && cap_h > 0).then(|| classify_display_res_bucket(cap_w, cap_h));
@@ -554,7 +603,7 @@ impl TelemetryManager {
                 gpu_model_bucket: sanitize_gpu_model_bucket(&status.gpu_name),
                 display_hz_bucket: display_hz,
                 display_res_bucket: display_res,
-                encode_p95_ms_tenths: None,
+                encode_p95_ms_tenths,
                 dropped_frame_bps: Some(dropped_bps.min(10_000)),
                 audio_underruns: Some(
                     u32::try_from(status.recording_dropped_audio.min(100_000)).unwrap_or(100_000),
@@ -586,7 +635,13 @@ impl TelemetryManager {
                 )];
                 if st.effective_level == TelemetryLevel::Full {
                     let mut dummy_dropped = st.prev_dropped_frames;
-                    preview_events.push(self.build_runtime_perf_event(&mut dummy_dropped));
+                    let mut dummy_arrived = st.prev_capture_arrived_frames;
+                    let mut dummy_cap_dropped = st.prev_capture_dropped_frames;
+                    preview_events.push(self.build_runtime_perf_event(
+                        &mut dummy_dropped,
+                        &mut dummy_arrived,
+                        &mut dummy_cap_dropped,
+                    ));
                 }
                 if let Some(batch) = TelemetryBatchV1::build(
                     st.effective_level,
@@ -633,13 +688,15 @@ impl TelemetryManager {
                 if st.stop {
                     (true, true)
                 } else {
-                    let (guard, _) = cvar
+                    let (guard, wait_res) = cvar
                         .wait_timeout(st, wait_for)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     st = guard;
                     let stopping = st.stop;
-                    let flush_now =
-                        st.flush_requested || stopping || st.last_flush_at.elapsed() >= wait_for;
+                    let flush_now = st.flush_requested
+                        || stopping
+                        || wait_res.timed_out()
+                        || st.last_flush_at.elapsed() >= wait_for;
                     st.flush_requested = false;
                     (stopping, flush_now)
                 }
@@ -681,21 +738,24 @@ impl TelemetryManager {
         let cfg = self.handle.config();
         let status = self.handle.status();
 
-        // Never transmit during active continuous recording unless shutting down.
-        if !is_shutdown && status.is_recording {
+        // Never transmit during active continuous recording, including during shutdown.
+        if status.is_recording {
             return;
         }
 
         let app_ctx = self.build_app_context(&cfg);
-        let prepared: Option<(String, TelemetryBatchV1)> = {
+        let prepared: Option<(String, u64, TelemetryBatchV1)> = {
             let (lock, _) = &*self.state;
             let mut st = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.effective_level == TelemetryLevel::Off {
+            if st.effective_level == TelemetryLevel::Off
+                || !self.telemetry_enabled.load(Ordering::SeqCst)
+            {
                 st.queue.clear();
                 return;
             }
+            let expected_gen = self.generation.load(Ordering::SeqCst);
             let Some(install_hash) = st.install_hash.clone() else {
                 return;
             };
@@ -724,7 +784,12 @@ impl TelemetryManager {
                 st.queue.push_back(ev);
 
                 if st.effective_level == TelemetryLevel::Full {
-                    let perf_ev = self.build_runtime_perf_event(&mut st.prev_dropped_frames);
+                    let st_ref = &mut *st;
+                    let perf_ev = self.build_runtime_perf_event(
+                        &mut st_ref.prev_dropped_frames,
+                        &mut st_ref.prev_capture_arrived_frames,
+                        &mut st_ref.prev_capture_dropped_frames,
+                    );
                     while st.queue.len() >= TELEMETRY_MAX_EVENTS_PER_BATCH {
                         st.queue.pop_front();
                     }
@@ -741,12 +806,21 @@ impl TelemetryManager {
                 app_ctx,
                 drained,
             )
-            .map(|batch| (st.api_base_url.clone(), batch))
+            .map(|batch| (st.api_base_url.clone(), expected_gen, batch))
         };
 
-        let Some((api_base_url, batch)) = prepared else {
+        let Some((api_base_url, expected_gen, batch)) = prepared else {
             return;
         };
+
+        let is_cancelled = || {
+            !self.telemetry_enabled.load(Ordering::SeqCst)
+                || self.generation.load(Ordering::SeqCst) != expected_gen
+                || self.handle.status().is_recording
+        };
+        if is_cancelled() {
+            return;
+        }
 
         let pretty_json = serde_json::to_string_pretty(&batch).ok();
         let compact_json = match serde_json::to_vec(&batch) {
@@ -764,6 +838,7 @@ impl TelemetryManager {
             &compact_json,
             self.allow_loopback_http || is_loopback_http_url(&endpoint),
             timeout_ms,
+            &is_cancelled,
         );
 
         let event_count = u64::try_from(batch.events.len()).unwrap_or(0);
@@ -772,7 +847,10 @@ impl TelemetryManager {
             let mut st = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.effective_level == TelemetryLevel::Off {
+            if st.effective_level == TelemetryLevel::Off
+                || !self.telemetry_enabled.load(Ordering::SeqCst)
+                || self.generation.load(Ordering::SeqCst) != expected_gen
+            {
                 return;
             }
             if let Some(pretty) = pretty_json {
@@ -885,16 +963,31 @@ fn post_telemetry_batch(
     compact_json: &[u8],
     allow_loopback_http: bool,
     timeout_ms: i32,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    if is_cancelled() {
+        return Err("Telemetry batch cancelled".into());
+    }
     let (https, host, port, path) = parse_endpoint_url(url, allow_loopback_http)?;
     let body = gzip_bytes(compact_json)?;
+
+    if is_cancelled() {
+        return Err("Telemetry batch cancelled".into());
+    }
+
+    let is_loopback = host == "127.0.0.1" || host == "localhost";
+    let access_type = if is_loopback {
+        WINHTTP_ACCESS_TYPE_NO_PROXY
+    } else {
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    };
 
     let ua = to_wide_z(&format!("Wisp-Replay/{APP_VERSION}"));
     // SAFETY: Standard WinHTTP session init with null-terminated wide strings.
     let session = WinHttpGuard(unsafe {
         WinHttpOpen(
             PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            access_type,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
@@ -906,6 +999,10 @@ fn post_telemetry_batch(
     // SAFETY: Setting bounded timeouts on a valid session handle.
     unsafe {
         let _ = WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+    }
+
+    if is_cancelled() {
+        return Err("Telemetry batch cancelled".into());
     }
 
     let host_w = to_wide_z(&host);
@@ -946,6 +1043,10 @@ fn post_telemetry_batch(
             WINHTTP_OPTION_REDIRECT_POLICY,
             Some(&no_redirects.to_ne_bytes()),
         );
+    }
+
+    if is_cancelled() {
+        return Err("Telemetry batch cancelled".into());
     }
 
     let headers = to_wide_z(
@@ -1006,82 +1107,138 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    fn make_handle(cfg: AppConfig) -> (EngineHandle, Arc<Mutex<AppConfig>>) {
+    fn make_handle_with_status(
+        cfg: AppConfig,
+        status: EngineStatus,
+    ) -> (
+        EngineHandle,
+        Arc<Mutex<AppConfig>>,
+        Arc<Mutex<EngineStatus>>,
+    ) {
         let (tx, _rx) = mpsc::sync_channel(16);
         let cfg_arc = Arc::new(Mutex::new(cfg));
-        let handle = EngineHandle::new(
-            tx,
-            Arc::new(Mutex::new(EngineStatus::default())),
-            Arc::clone(&cfg_arc),
-        );
-        (handle, cfg_arc)
+        let status_arc = Arc::new(Mutex::new(status));
+        let handle = EngineHandle::new(tx, Arc::clone(&status_arc), Arc::clone(&cfg_arc));
+        (handle, cfg_arc, status_arc)
     }
 
-    fn spawn_mock_ingest() -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().expect("addr").port();
-        listener.set_nonblocking(true).expect("nonblocking");
-        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let rec_bg = Arc::clone(&received);
-        let jh = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = Vec::new();
-                        let mut chunk = [0u8; 4096];
-                        let mut content_len: Option<usize> = None;
-                        let mut header_end: Option<usize> = None;
-                        loop {
-                            match stream.read(&mut chunk) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    buf.extend_from_slice(&chunk[..n]);
-                                    if header_end.is_none()
-                                        && let Some(pos) =
-                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
-                                    {
-                                        header_end = Some(pos + 4);
-                                        let hdrs = String::from_utf8_lossy(&buf[..pos]);
-                                        for line in hdrs.lines() {
-                                            if let Some(v) = line
-                                                .to_ascii_lowercase()
-                                                .strip_prefix("content-length:")
-                                            {
-                                                content_len = v.trim().parse::<usize>().ok();
+    fn make_handle(cfg: AppConfig) -> (EngineHandle, Arc<Mutex<AppConfig>>) {
+        let (h, c, _) = make_handle_with_status(cfg, EngineStatus::default());
+        (h, c)
+    }
+
+    struct MockIngestServer {
+        api_url: String,
+        received: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        join: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockIngestServer {
+        fn spawn() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let port = listener.local_addr().expect("addr").port();
+            listener.set_nonblocking(true).expect("nonblocking");
+            let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let rec_bg = Arc::clone(&received);
+            let stop_bg = Arc::clone(&stop);
+            let jh = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !stop_bg.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            // Windows accepted sockets inherit non-blocking mode from the listener.
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 4096];
+                            let mut content_len: Option<usize> = None;
+                            let mut header_end: Option<usize> = None;
+                            loop {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&chunk[..n]);
+                                        if header_end.is_none()
+                                            && let Some(pos) =
+                                                buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            header_end = Some(pos + 4);
+                                            let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                                            for line in hdrs.lines() {
+                                                if let Some(v) = line
+                                                    .to_ascii_lowercase()
+                                                    .strip_prefix("content-length:")
+                                                {
+                                                    content_len = v.trim().parse::<usize>().ok();
+                                                }
                                             }
                                         }
+                                        if let (Some(he), Some(cl)) = (header_end, content_len)
+                                            && buf.len() >= he + cl
+                                        {
+                                            break;
+                                        }
                                     }
-                                    if let (Some(he), Some(cl)) = (header_end, content_len)
-                                        && buf.len() >= he + cl
-                                    {
-                                        break;
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        thread::sleep(Duration::from_millis(5));
                                     }
+                                    Err(_) => break,
                                 }
-                                Err(_) => break,
                             }
-                        }
-                        if let Some(he) = header_end {
-                            let body = &buf[he..];
-                            let mut decoder = GzDecoder::new(body);
-                            let mut text = String::new();
-                            if decoder.read_to_string(&mut text).is_ok() {
-                                rec_bg.lock().unwrap().push(text);
+                            if let Some(he) = header_end {
+                                let end =
+                                    content_len.map_or(buf.len(), |cl| (he + cl).min(buf.len()));
+                                let body = &buf[he..end];
+                                let mut decoder = GzDecoder::new(body);
+                                let mut text = String::new();
+                                if decoder.read_to_string(&mut text).is_ok() {
+                                    rec_bg.lock().unwrap().push(text);
+                                }
                             }
+                            let resp = "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 45\r\nConnection: close\r\n\r\n{\"accepted\":1,\"server_time_utc\":\"2026-12-30T00:00:00Z\"}";
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
                         }
-                        let resp = "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 45\r\nConnection: close\r\n\r\n{\"accepted\":1,\"server_time_utc\":\"2026-12-30T00:00:00Z\"}";
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15));
-                    }
-                    Err(_) => break,
                 }
+            });
+            Self {
+                api_url: format!("http://127.0.0.1:{port}/v1"),
+                received,
+                stop,
+                join: Some(jh),
             }
-        });
-        (format!("http://127.0.0.1:{port}/v1"), received, jh)
+        }
+
+        fn wait_for_batches(&self, min_count: usize, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if self.received.lock().unwrap().len() >= min_count {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            self.received.lock().unwrap().len() >= min_count
+        }
+
+        fn shutdown(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(jh) = self.join.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+
+    impl Drop for MockIngestServer {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
     }
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -1093,10 +1250,10 @@ mod tests {
 
     #[test]
     fn minimal_sends_valid_gzip_batch_and_off_deletes_install_id() {
-        let (api_url, received, server_jh) = spawn_mock_ingest();
+        let mut server = MockIngestServer::spawn();
         let dir = temp_dir("minimal");
         let mut cfg = AppConfig {
-            auth_api_url: Some(api_url),
+            auth_api_url: Some(server.api_url.clone()),
             telemetry_level: TelemetryLevel::Minimal,
             ..AppConfig::default()
         };
@@ -1109,7 +1266,7 @@ mod tests {
             dir.clone(),
             InstallKind::Installed,
             TelemetryOsBucket::Win1124h2,
-            Duration::from_millis(40),
+            Duration::from_millis(30),
             Duration::from_secs(60),
             Some(empty_env),
         );
@@ -1117,7 +1274,12 @@ mod tests {
         // Error reports must be ignored in Minimal mode
         mgr.record_error_report("NVENC_INIT_FAILED", Some("replay-encode/src/nvenc.rs:412"));
 
-        thread::sleep(Duration::from_millis(350));
+        let got_batch = server.wait_for_batches(1, Duration::from_secs(5));
+        assert!(
+            got_batch,
+            "expected at least one telemetry batch (last_error={:?})",
+            handle.telemetry().last_error
+        );
         assert!(dir.join(TELEMETRY_ID_FILENAME).is_file());
 
         // Switching to Off must immediately delete telemetry.id and clear preview
@@ -1129,13 +1291,13 @@ mod tests {
         assert!(handle.telemetry().last_payload_json.is_none());
 
         mgr.stop();
-        let _ = server_jh.join();
+        server.shutdown();
         let _ = fs::remove_dir_all(&dir);
 
-        let batches = received.lock().unwrap();
-        assert!(!batches.is_empty(), "expected at least one telemetry batch");
+        let batches = server.received.lock().unwrap();
         let parsed: TelemetryBatchV1 =
             serde_json::from_str(&batches[0]).expect("valid TelemetryBatchV1 JSON");
+        assert!(parsed.validate().is_ok());
         assert_eq!(parsed.level, TelemetryLevel::Minimal);
         assert_eq!(parsed.install_hash.len(), 64);
         assert!(parsed.events.iter().all(|e| e.full.is_none()));
@@ -1149,10 +1311,10 @@ mod tests {
 
     #[test]
     fn do_not_track_env_blocks_all_traffic_and_install_id_creation() {
-        let (api_url, received, server_jh) = spawn_mock_ingest();
+        let mut server = MockIngestServer::spawn();
         let dir = temp_dir("dnt");
         let cfg = AppConfig {
-            auth_api_url: Some(api_url),
+            auth_api_url: Some(server.api_url.clone()),
             telemetry_level: TelemetryLevel::Full,
             ..AppConfig::default()
         };
@@ -1172,17 +1334,141 @@ mod tests {
         );
         mgr.record_clip_saved();
         mgr.record_error_report("DXGI_ACCESS_LOST", Some("replay-capture/src/dxgi.rs:100"));
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(150));
         mgr.stop();
-        let _ = server_jh.join();
+        server.shutdown();
         let _ = fs::remove_dir_all(&dir);
 
         assert!(!dir.join(TELEMETRY_ID_FILENAME).exists());
         assert_eq!(handle.telemetry().effective_level, TelemetryLevel::Off);
         assert!(handle.telemetry().lock_reason.is_some());
         assert!(
-            received.lock().unwrap().is_empty(),
+            server.received.lock().unwrap().is_empty(),
             "DO_NOT_TRACK=1 must send zero HTTP requests"
         );
+    }
+
+    #[test]
+    fn full_tier_sends_encode_p95_and_error_report() {
+        let mut server = MockIngestServer::spawn();
+        let dir = temp_dir("full");
+        let cfg = AppConfig {
+            auth_api_url: Some(server.api_url.clone()),
+            telemetry_level: TelemetryLevel::Full,
+            ..AppConfig::default()
+        };
+        let mut st = EngineStatus {
+            gpu_name: "NVIDIA GeForce RTX 4070".into(),
+            encoder_name: "NVENC".into(),
+            capture_resolution: (2560, 1440),
+            target_fps: 240,
+            ..EngineStatus::default()
+        };
+        st.runtime_telemetry.performance.encoder_samples = 120;
+        st.runtime_telemetry.performance.encoder_p95_us = 3_420;
+        st.runtime_telemetry.performance.capture_arrived_frames = 10_000;
+        st.runtime_telemetry.performance.capture_dropped_frames = 15;
+        let (handle, _, _) = make_handle_with_status(cfg.clone(), st);
+        let empty_env: EnvLookupFn = Arc::new(|_| None);
+
+        let mgr = TelemetryManager::spawn_with_options(
+            handle.clone(),
+            &cfg,
+            dir.clone(),
+            InstallKind::Installed,
+            TelemetryOsBucket::Win1124h2,
+            Duration::from_millis(30),
+            Duration::from_secs(60),
+            Some(empty_env),
+        );
+        mgr.record_clip_saved();
+        mgr.record_error_report("NVENC_INIT_FAILED", Some("replay-encode/src/nvenc.rs:412"));
+
+        assert!(
+            server.wait_for_batches(1, Duration::from_secs(5)),
+            "expected full telemetry batch (last_error={:?})",
+            handle.telemetry().last_error
+        );
+        mgr.stop();
+        server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+
+        let batches = server.received.lock().unwrap();
+        let parsed: TelemetryBatchV1 =
+            serde_json::from_str(&batches[0]).expect("valid Full TelemetryBatchV1");
+        assert!(parsed.validate().is_ok());
+        assert_eq!(parsed.level, TelemetryLevel::Full);
+        let perf_ev = parsed
+            .events
+            .iter()
+            .find(|e| e.kind == TelemetryEventKind::RuntimePerf)
+            .expect("runtime_perf event expected");
+        let full = perf_ev.full.as_ref().expect("full diagnostics");
+        assert_eq!(full.encode_p95_ms_tenths, Some(34));
+        assert_eq!(full.dropped_frame_bps, Some(15));
+        assert_eq!(
+            full.gpu_model_bucket.as_deref(),
+            Some("NVIDIA GeForce RTX 4070")
+        );
+        assert_eq!(full.display_hz_bucket, Some(240));
+        assert!(
+            parsed
+                .events
+                .iter()
+                .any(|e| e.kind == TelemetryEventKind::ErrorReport)
+        );
+    }
+
+    #[test]
+    fn active_recording_suppresses_periodic_and_shutdown_flushes() {
+        let mut server = MockIngestServer::spawn();
+        let dir = temp_dir("recording");
+        let cfg = AppConfig {
+            auth_api_url: Some(server.api_url.clone()),
+            telemetry_level: TelemetryLevel::Minimal,
+            ..AppConfig::default()
+        };
+        let st = EngineStatus {
+            is_recording: true,
+            ..EngineStatus::default()
+        };
+        let (handle, _, _) = make_handle_with_status(cfg.clone(), st);
+        let empty_env: EnvLookupFn = Arc::new(|_| None);
+
+        let mgr = TelemetryManager::spawn_with_options(
+            handle,
+            &cfg,
+            dir.clone(),
+            InstallKind::Installed,
+            TelemetryOsBucket::Win1124h2,
+            Duration::from_millis(30),
+            Duration::from_secs(60),
+            Some(empty_env),
+        );
+        mgr.record_clip_saved();
+        thread::sleep(Duration::from_millis(150));
+        mgr.stop();
+        server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            server.received.lock().unwrap().is_empty(),
+            "must never transmit telemetry while continuous recording is active, even on shutdown"
+        );
+    }
+
+    #[test]
+    fn off_generation_check_aborts_send_before_network_io() {
+        let mut server = MockIngestServer::spawn();
+        let res = post_telemetry_batch(
+            &format!("{}/telemetry/events", server.api_url),
+            b"{}",
+            true,
+            1000,
+            &|| true,
+        );
+        server.shutdown();
+        assert!(res.is_err());
+        assert!(server.received.lock().unwrap().is_empty());
     }
 }

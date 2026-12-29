@@ -520,8 +520,8 @@ Quick Start
    the native Direct3D 11 Wisp Settings & Library window. Closing that window
    reclaims 100% of UI memory immediately while recording continues.
 
-Default Hotkeys (all customizable in Settings -> Capture Hotkeys)
------------------------------------------------------------------
+Default Keybinds (all customizable or disabled in Settings -> Keybinds)
+-----------------------------------------------------------------------
 - Save Long Clip:       Ctrl+Shift+F10
 - Save Short Clip:      Ctrl+Shift+F9
 - Continuous Recording: Ctrl+Shift+F8

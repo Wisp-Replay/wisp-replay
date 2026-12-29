@@ -54,7 +54,9 @@ debug = 0
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+# ThinLTO already performs cross-CGU optimization in parallel across all cores;
+# keeping codegen-units = 16 unlocks parallel LLVM backend codegen (~2x faster release builds).
+codegen-units = 16
 debug = "line-tables-only"
 
 [profile.release.package.replay-ui]

@@ -1018,6 +1018,12 @@ fn query_handle_image_path(handle: HANDLE) -> Option<PathBuf> {
     }
 }
 
+fn process_handle_is_signaled(handle: HANDLE) -> bool {
+    // SAFETY: `handle` was opened with `SYNCHRONIZE`; a zero-time wait only observes whether the
+    // process has already exited and does not mutate process state.
+    unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 }
+}
+
 fn image_matches_exe(img: &Path, expected_exe: &Path) -> bool {
     paths_equal_case_insensitive(img, expected_exe)
         || (expected_exe.exists() && files_share_same_ntfs_id(img, expected_exe))
@@ -1085,6 +1091,14 @@ pub fn find_verified_running_processes_in_dir(
                     pid,
                 ) {
                     Ok(h) => {
+                        // A tracked process may terminate between PID collection and this sweep.
+                        // Treat a signaled handle as proven exit before querying image metadata.
+                        // This avoids converting a harmless teardown race into a fail-closed update
+                        // rejection while preserving strict verification for live processes.
+                        if process_handle_is_signaled(h) {
+                            let _ = CloseHandle(h);
+                            continue;
+                        }
                         let exempt_status =
                             exempt_parent.map(|ex| handle_identity_status(h, pid, ex));
                         if let Some(ProcessIdentityStatus::Unknown { win32_code }) = exempt_status {
@@ -1177,7 +1191,18 @@ pub fn wait_for_verified_pids_to_exit(
                 pid,
             ) {
                 Ok(h) => {
+                    // A child can exit after the updater collected its PID but before this wait
+                    // opens the handle. A signaled handle proves the process is already gone, so
+                    // no image-path verification is needed for that PID.
+                    if process_handle_is_signaled(h) {
+                        let _ = CloseHandle(h);
+                        continue;
+                    }
                     let Some(img) = query_handle_image_path(h) else {
+                        if process_handle_is_signaled(h) {
+                            let _ = CloseHandle(h);
+                            continue;
+                        }
                         let code = GetLastError().0;
                         let _ = CloseHandle(h);
                         for prev in handles {

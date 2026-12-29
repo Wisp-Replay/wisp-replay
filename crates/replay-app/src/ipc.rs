@@ -74,6 +74,9 @@ pub enum IpcRequest {
     },
     StartUpdateDownload,
     CancelUpdateDownload,
+    RecordTelemetryAction {
+        kind: String,
+    },
     Ping,
     PrepareMaintenanceShutdown {
         request_id: u64,
@@ -103,6 +106,8 @@ pub enum IpcResponse {
         config: Box<AppConfig>,
         #[serde(default)]
         updater: Box<UpdaterStatusSnapshot>,
+        #[serde(default)]
+        telemetry: Box<replay_core::TelemetryStatusSnapshot>,
         quit_requested: bool,
         switch_tab: Option<String>,
     },
@@ -214,6 +219,7 @@ pub struct IpcServerCallbacks {
     pub on_check_updates: Arc<dyn Fn(Option<UpdateTrack>) + Send + Sync>,
     pub on_start_update_download: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     pub on_cancel_update_download: Arc<dyn Fn() + Send + Sync>,
+    pub on_telemetry_action: Arc<dyn Fn(&str) + Send + Sync>,
     pub on_prepare_maintenance_shutdown: IpcMaintenancePrepareFn,
     pub on_begin_commit_maintenance_shutdown: IpcMaintenanceBeginCommitFn,
     pub on_finalize_commit_maintenance_shutdown: IpcMaintenanceFinalizeCommitFn,
@@ -432,6 +438,7 @@ fn handle_ipc_request(
                 status: Box::new(handle.status()),
                 config: Box::new(handle.config()),
                 updater: Box::new(handle.updater()),
+                telemetry: Box::new(handle.telemetry()),
                 quit_requested: handle.is_quit_requested(),
                 switch_tab,
             }
@@ -509,6 +516,10 @@ fn handle_ipc_request(
             (callbacks.on_cancel_update_download)();
             IpcResponse::Ok
         }
+        IpcRequest::RecordTelemetryAction { kind } => {
+            (callbacks.on_telemetry_action)(&kind);
+            IpcResponse::Ok
+        }
         IpcRequest::Ping => IpcResponse::Pong {
             pid: std::process::id(),
         },
@@ -562,6 +573,7 @@ pub struct IpcSnapshot {
     pub status: EngineStatus,
     pub config: AppConfig,
     pub updater: UpdaterStatusSnapshot,
+    pub telemetry: replay_core::TelemetryStatusSnapshot,
     pub quit_requested: bool,
     pub switch_tab: Option<String>,
 }
@@ -613,12 +625,14 @@ impl IpcClient {
                 status,
                 config,
                 updater,
+                telemetry,
                 quit_requested,
                 switch_tab,
             } => Ok(IpcSnapshot {
                 status: *status,
                 config: *config,
                 updater: *updater,
+                telemetry: *telemetry,
                 quit_requested,
                 switch_tab,
             }),
@@ -664,6 +678,7 @@ impl IpcClientBridge {
         let config = Arc::new(Mutex::new(init.config));
         let handle = EngineHandle::new(tx, Arc::clone(&status), Arc::clone(&config));
         handle.set_updater(init.updater);
+        handle.set_telemetry(init.telemetry);
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -708,6 +723,7 @@ impl IpcClientBridge {
                             status: st,
                             config: cfg,
                             updater: upd,
+                            telemetry: tel,
                             quit_requested: quit_req,
                             switch_tab,
                         }) => {
@@ -716,6 +732,10 @@ impl IpcClientBridge {
                             let updater_changed = handle_bg.updater() != upd;
                             if updater_changed {
                                 handle_bg.set_updater(upd);
+                            }
+                            let telemetry_changed = handle_bg.telemetry() != tel;
+                            if telemetry_changed {
+                                handle_bg.set_telemetry(tel);
                             }
                             let wake_needed = {
                                 let mut prev_st = status_bg
@@ -738,6 +758,7 @@ impl IpcClientBridge {
                                     || state_changed
                                     || cs2_changed
                                     || updater_changed
+                                    || telemetry_changed
                             };
                             *config_bg
                                 .lock()
@@ -879,6 +900,7 @@ mod tests {
             status: Box::new(status),
             config: Box::new(AppConfig::default()),
             updater: Box::new(updater),
+            telemetry: Box::new(replay_core::TelemetryStatusSnapshot::default()),
             quit_requested: false,
             switch_tab: Some("clips".into()),
         };
@@ -937,6 +959,7 @@ mod tests {
             on_check_updates: Arc::new(|_| {}),
             on_start_update_download: Arc::new(|| Ok(())),
             on_cancel_update_download: Arc::new(|| {}),
+            on_telemetry_action: Arc::new(|_| {}),
             on_prepare_maintenance_shutdown: Arc::new(|_, _, _| {
                 (MaintenanceShutdownResponse::Busy, 0, Vec::new())
             }),
@@ -1024,6 +1047,7 @@ mod tests {
             on_check_updates: Arc::new(|_| {}),
             on_start_update_download: Arc::new(|| Ok(())),
             on_cancel_update_download: Arc::new(|| {}),
+            on_telemetry_action: Arc::new(|_| {}),
             on_prepare_maintenance_shutdown: {
                 let h = handle.clone();
                 let g = Arc::clone(&gate);

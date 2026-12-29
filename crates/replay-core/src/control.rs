@@ -646,6 +646,9 @@ pub struct EngineStatus {
     pub mic_mute_hotkey_registered: bool,
     pub audio_profile_hotkey_registered: bool,
     pub last_saved_clip: Option<SavedClipInfo>,
+    /// Monotonic count of clips saved during this daemon lifetime (replay + continuous recording).
+    #[serde(default)]
+    pub clips_saved_session: u64,
     pub last_screenshot: Option<SavedScreenshotInfo>,
     pub last_error: Option<String>,
     /// Live status of the Counter-Strike 2 official Valve GSI localhost listener.
@@ -725,6 +728,7 @@ impl Default for EngineStatus {
             mic_mute_hotkey_registered: false,
             audio_profile_hotkey_registered: false,
             last_saved_clip: None,
+            clips_saved_session: 0,
             last_screenshot: None,
             last_error: None,
             cs2_gsi_status: Cs2GsiStatus::Disabled,
@@ -783,6 +787,7 @@ pub struct EngineHandle {
     status: Arc<Mutex<EngineStatus>>,
     config: Arc<Mutex<AppConfig>>,
     updater: Arc<Mutex<UpdaterStatusSnapshot>>,
+    telemetry: Arc<Mutex<crate::TelemetryStatusSnapshot>>,
     overlay_visible: Arc<AtomicBool>,
     quit_requested: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
@@ -805,6 +810,7 @@ impl EngineHandle {
             status,
             config,
             updater: Arc::new(Mutex::new(UpdaterStatusSnapshot::default())),
+            telemetry: Arc::new(Mutex::new(crate::TelemetryStatusSnapshot::default())),
             overlay_visible: Arc::new(AtomicBool::new(true)),
             quit_requested: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
@@ -935,6 +941,24 @@ impl EngineHandle {
     pub fn set_updater(&self, snapshot: UpdaterStatusSnapshot) {
         *self
             .updater
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        self.trigger_wake();
+    }
+
+    /// Read a consistent snapshot of the live desktop telemetry & privacy status.
+    #[must_use]
+    pub fn telemetry(&self) -> crate::TelemetryStatusSnapshot {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Update the live desktop telemetry status snapshot and wake any attached UI.
+    pub fn set_telemetry(&self, snapshot: crate::TelemetryStatusSnapshot) {
+        *self
+            .telemetry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
         self.trigger_wake();

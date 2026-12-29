@@ -73,7 +73,7 @@ External companion applications can discover the running Wisp daemon via `%APPDA
 
 Because `crates/wisp-ipc` is licensed under **Apache-2.0**, both open-source and proprietary companion apps can integrate cleanly over localhost TCP without linking against GPL-3.0 code.
 
-- **Pure Open-Source Standalone Default:** Core recording, 7-track per-app audio + sandboxed VST3 effects, lossless trimming, and Discord sharing work 100% locally with **no account required** and **zero network calls when signed out**.
+- **Pure Open-Source Standalone Default:** Core recording, 7-track per-app audio + sandboxed VST3 effects, lossless trimming, and Discord sharing work 100% locally with **no account required**. Transparent first-party telemetry (`Off` / `Minimal` / `Full`, respecting `DO_NOT_TRACK=1`) and scheduled GitHub update checks can both be disabled in *Settings → App* for fully offline operation — see [PRIVACY.md](PRIVACY.md).
 - **Optional Closed Beta Companion Install:** Users with Closed Beta access on [app.wispreplay.com/beta](https://app.wispreplay.com/beta) can optionally sign in from *Settings → Extensions* (RFC 8252 PKCE browser login, DPAPI-encrypted local token storage) to download, SHA-256-verify, and install the separate closed-source **Wisp Analytics** add-on alongside `wisp.exe`.
 
 ---

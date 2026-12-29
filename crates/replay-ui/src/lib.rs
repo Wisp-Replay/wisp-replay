@@ -46,9 +46,9 @@ use replay_core::{
     MIN_SHORT_CLIP_SECS, MicDspPreset, MicInputMode, MixerChannelId, NoiseSuppressionMode,
     NotificationPosition, OutputResolution, PreviewImage, QualityPreset, ReleaseSummaryEntry,
     RemixTrackGain, RemoteControlStatus, RunningAudioApp, SmartBitrateQuality, SourceConfidence,
-    SubmixBus, ToastAction, ToastMessage, ToastTone, UiThemePreset, UiWakeFn, UpdateTrack,
-    UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
-    audio_manifest_sidecar_path, compute_clips_folder_usage, default_flat_eq_bands,
+    SubmixBus, TelemetryLevel, ToastAction, ToastMessage, ToastTone, UiThemePreset, UiWakeFn,
+    UpdateTrack, UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig,
+    Vst3SlotState, audio_manifest_sidecar_path, compute_clips_folder_usage, default_flat_eq_bands,
     detect_game_from_executable, detect_game_from_text, discord_hard_cap_bytes, format_mm_ss,
     parse_hotkey_spec, parse_ptt_key_vk, preview_storage_retention, run_storage_retention,
     unique_derived_clip_path,
@@ -793,6 +793,8 @@ struct ControlApp {
     /// In-app What's New / Release Notes modal state.
     changelog_modal_open: bool,
     changelog_selected_version: Option<String>,
+    /// Disclosure state for inspecting the exact JSON telemetry payload in Settings -> App.
+    telemetry_payload_expanded: bool,
     /// Cached official Wisp logo texture (`assets/wisp_logo.png`) for the titlebar brand mark.
     logo_texture: Option<TextureHandle>,
     /// Input draft & live running-app list for Custom App Assignment inside the routing matrix.
@@ -959,6 +961,7 @@ impl ControlApp {
             discord_share_modal: None,
             changelog_modal_open: false,
             changelog_selected_version: None,
+            telemetry_payload_expanded: false,
             logo_texture: None,
             custom_app_exe_input: String::new(),
             custom_app_channel: MixerChannelId::Game,

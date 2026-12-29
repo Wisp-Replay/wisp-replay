@@ -1375,9 +1375,21 @@ pub struct AppConfig {
     /// When `true`, under-cap HEVC/AV1 SDR clips are copied directly without re-encoding to H.264.
     /// Defaults to `false` so every Discord clip plays inline across all Discord desktop/web/mobile clients.
     pub discord_keep_original_codec: bool,
-    /// Active update channel (`stable` or invite-only `beta`).
+    /// Active update channel (`stable` or `nightly`).
     #[serde(default = "default_update_track")]
     pub update_track: UpdateTrack,
+    /// When `true` (default), check GitHub Releases automatically on startup and every 6 hours.
+    /// When `false`, update checks run only when clicked manually in Settings -> App.
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    /// Tiered first-party desktop telemetry level (`off`, `minimal` [default], or `full`).
+    /// Overridden by `DO_NOT_TRACK=1`, `WISP_TELEMETRY_ENABLED=false`, or `WISP_TELEMETRY`.
+    #[serde(default)]
+    pub telemetry_level: crate::TelemetryLevel,
+}
+
+fn default_auto_check_updates() -> bool {
+    true
 }
 
 /// Official Valve Counter-Strike 2 Game State Integration (GSI) auto-clipping configuration (Slice 04).
@@ -1631,6 +1643,8 @@ impl Default for AppConfig {
             discord_share_max_mb: DEFAULT_DISCORD_SHARE_MAX_MB,
             discord_keep_original_codec: false,
             update_track: default_update_track(),
+            auto_check_updates: true,
+            telemetry_level: crate::TelemetryLevel::Minimal,
         }
     }
 }

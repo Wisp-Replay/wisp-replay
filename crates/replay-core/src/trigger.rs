@@ -5,6 +5,7 @@ use crate::time::{HNS_PER_SECOND, QpcTimestamp};
 /// Action emitted by live auto-clipping trackers (Valorant killfeed / CS2 GSI) to Wisp's
 /// Instant Replay engine supervisor.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum AutoClipDirective {
     /// Stamp an in-memory bookmark on the shared QPC clock (exported into the saved clip).
     AddBookmark {
@@ -34,6 +35,9 @@ pub struct ReplayTrigger {
     /// Optional game name persisted into `.wisp-library.toml` (e.g. `"Valorant"`).
     #[serde(default)]
     pub game: Option<String>,
+    /// Optional captured foreground process executable used for automatic game identification.
+    #[serde(default)]
+    pub game_exe: Option<String>,
     /// Optional mode label persisted into `.wisp-library.toml` (e.g. `"Deathmatch"`, `"Swiftplay"`).
     #[serde(default)]
     pub game_mode: Option<String>,
@@ -66,6 +70,7 @@ impl ReplayTrigger {
             pre_sec,
             post_sec: 0,
             game: None,
+            game_exe: None,
             game_mode: None,
             map_name: None,
             event_tags: Vec::new(),
@@ -109,6 +114,7 @@ impl ReplayTrigger {
             pre_sec,
             post_sec,
             game: Some(game.into()),
+            game_exe: None,
             game_mode: None,
             map_name: None,
             event_tags,

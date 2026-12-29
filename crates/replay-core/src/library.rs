@@ -53,6 +53,8 @@ pub struct CustomFolder {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct ClipEventMeta {
+    /// Captured foreground process executable used for automatic game identification.
+    pub game_exe: Option<String>,
     /// Game title (e.g. `"Valorant"`, `"CS2"`).
     pub game: Option<String>,
     /// Optional game mode label (e.g. `"Deathmatch"`, `"Swiftplay"`, `"Competitive"`).

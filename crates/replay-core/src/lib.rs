@@ -8,6 +8,7 @@ pub mod adapter;
 pub mod audio_routing;
 pub mod config;
 pub mod control;
+pub mod game;
 pub mod h264;
 pub mod library;
 pub mod pacer;
@@ -58,6 +59,7 @@ pub use control::{
     RuntimePerformanceCounters, RuntimeTelemetryCounters, SavedClipInfo, SavedScreenshotInfo,
     ToastAction, ToastMessage, ToastTone, UiWakeFn, resolve_diag_scenario_id, sanitize_scenario_id,
 };
+pub use game::{detect_game_from_executable, detect_game_from_text, well_known_game_names};
 pub use h264::{
     annex_b_to_avcc, annex_b_to_avcc_into, annex_b_to_avcc_len, annex_b_to_hvcc,
     annex_b_to_hvcc_into, annex_b_to_hvcc_len, contains_av1_keyframe, contains_hevc_keyframe,

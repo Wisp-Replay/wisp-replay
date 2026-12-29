@@ -43,8 +43,8 @@ use std::time::{Duration, Instant};
 
 use replay_capture::{WinRtGuard, query_qpc_timestamp};
 use replay_core::{
-    AudioDeviceInfo, AudioMixParams, HNS_PER_SECOND, MIXER_CHANNEL_COUNT, MicInputMode,
-    MixerChannelId, QpcTimestamp, SUBMIX_BUS_COUNT, SubmixBus, Vst3RackConfig,
+    AudioDeviceInfo, AudioMixParams, HNS_PER_SECOND, MIXER_CHANNEL_COUNT, MicChannelMode,
+    MicInputMode, MixerChannelId, QpcTimestamp, SUBMIX_BUS_COUNT, SubmixBus, Vst3RackConfig,
     Vst3SlotRuntimeStatus, mix_submix_bus_block,
 };
 use submix_router::SubmixRenderManager;
@@ -760,6 +760,7 @@ impl WasapiRenderSink {
 struct CaptureEndpointState {
     id: String,
     name: String,
+    loopback: bool,
     client: IAudioClient,
     capture: IAudioCaptureClient,
     format: MixFormatInfo,
@@ -862,6 +863,7 @@ impl CaptureEndpointState {
         Ok(Self {
             id,
             name,
+            loopback,
             client,
             capture,
             format,
@@ -910,7 +912,11 @@ impl CaptureEndpointState {
                     let raw_len = (frames as usize) * usize::from(self.format.block_align);
                     // SAFETY: Valid native buffer before `ReleaseBuffer`.
                     let raw = unsafe { std::slice::from_raw_parts(ptr, raw_len) };
-                    decode_native_to_48k_stereo_f32(raw, self.format, queue);
+                    if self.loopback {
+                        decode_native_to_48k_stereo_f32(raw, self.format, queue);
+                    } else {
+                        decode_mic_native_to_48k_stereo_f32(raw, self.format, queue);
+                    }
                 }
             }
 
@@ -1047,6 +1053,7 @@ where
         mixer_channel_db: [-96.0; MIXER_CHANNEL_COUNT],
         mixer_submix_db: [-96.0; SUBMIX_BUS_COUNT],
     };
+    let mut mic_channel_mapper = MicChannelMapper::default();
     let mut suppressor = MicSuppressorPipeline::default();
     let mut dsp_rack = MicDspRack::default();
     let mut auto_ducker = AutoDucker::default();
@@ -1098,6 +1105,7 @@ where
                     &mut mic_queue,
                 )
             {
+                mic_channel_mapper.reset();
                 changed = true;
             }
             if changed {
@@ -1121,6 +1129,7 @@ where
             ep.stop();
             mic_ep = None;
             mic_queue.clear();
+            mic_channel_mapper.reset();
             publish_active_names(&active_names, system_ep.as_ref(), mic_ep.as_ref());
         }
 
@@ -1226,11 +1235,18 @@ where
                     / u128::from(AUDIO_SAMPLE_RATE)) as i64;
             emitted_frames += MIX_TICK_FRAMES as u64;
 
-            // Pull exact 10 ms / 480-frame microphone block and run configured noise suppression +
-            // pure-Rust DSP rack (HPF, Gate, 5-Band EQ, De-Esser, Compressor, Clipguard Limiter).
+            // Pull exact 10 ms / 480-frame microphone block, map mono/channel routing before gain
+            // so 1-sided stereo/multi-channel audio interfaces (e.g. XLR Input 1 on Left only)
+            // center cleanly at full volume in both ears, then run noise suppression + DSP rack.
             for slot in &mut mic_frame_buf {
-                let [ml, mr] = mic_queue.pop_front().unwrap_or([0.0, 0.0]);
-                *slot = [ml * mic_gain, mr * mic_gain];
+                *slot = mic_queue.pop_front().unwrap_or([0.0, 0.0]);
+            }
+            if mix.mic_mode != MicInputMode::Off {
+                mic_channel_mapper.process_10ms_48k(mix.mic_channel_mode, &mut mic_frame_buf);
+            }
+            for slot in &mut mic_frame_buf {
+                slot[0] *= mic_gain;
+                slot[1] *= mic_gain;
             }
             let dsp_tel = if mix.mic_mode != MicInputMode::Off {
                 suppressor.process(mix.mic_noise_suppression, &mut mic_frame_buf);
@@ -1539,6 +1555,378 @@ fn resampled_frame_count(in_frames: usize, src_rate: u32) -> usize {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum MonoChannelDetect {
+    #[default]
+    Unknown,
+    LeftOnly,
+    RightOnly,
+    Dual,
+}
+
+/// Stateful real-time microphone channel mapper (`Mono` / `Left` / `Right` / `Stereo`).
+///
+/// In [`MicChannelMode::Mono`] (default), detects single-sided 2-channel or multi-channel audio
+/// interface inputs (such as XLR interfaces where Input 1 is Left-only and Input 2 is unplugged)
+/// on the first active 10 ms speech block, smoothly slews weights to `(1.0, 0.0)` or `(0.0, 1.0)`
+/// while maintaining `w_l + w_r == 1.0` at every sample (click-free and clip-free), and latches
+/// across speech pauses to prevent gain pumping. Dual-mono and stereo sources use `(0.5, 0.5)` so
+/// dual-mono stays at unity 0 dB and two simultaneous inputs never clip.
+#[derive(Clone, Copy, Debug)]
+pub struct MicChannelMapper {
+    detect: MonoChannelDetect,
+    w_l: f32,
+    dual_dead_right_ticks: u16,
+    dual_dead_left_ticks: u16,
+}
+
+impl Default for MicChannelMapper {
+    fn default() -> Self {
+        Self {
+            detect: MonoChannelDetect::Unknown,
+            w_l: 0.5,
+            dual_dead_right_ticks: 0,
+            dual_dead_left_ticks: 0,
+        }
+    }
+}
+
+impl MicChannelMapper {
+    /// Reset learned channel balance (called when the microphone endpoint changes or reconnects).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Map one 10 ms (`480`-frame @ 48 kHz) stereo microphone block in-place according to `mode`.
+    pub fn process_10ms_48k(&mut self, mode: MicChannelMode, frames: &mut [[f32; 2]]) {
+        if frames.is_empty() {
+            return;
+        }
+        if mode == MicChannelMode::Stereo {
+            self.reset();
+            return;
+        }
+
+        const ACTIVE_RMS: f32 = 0.001; // -60 dBFS (catches quiet dynamic mics like SM7B before boost)
+        const DUAL_ACTIVE_RMS: f32 = 0.003; // -50 dBFS (prevents preamp/room noise floor entering Dual)
+        const ONE_SIDED_RATIO: f32 = 0.08; // -22 dB separation between active & silent channel
+        const DUAL_DEAD_RMS: f32 = 0.002; // -54 dBFS ceiling for an unplugged/silent channel
+        const DUAL_DEAD_RATIO: f32 = 0.04; // -28 dB separation before leaving Dual mode
+        const DUAL_DEAD_HOLD_TICKS: u16 = 200; // 2.0 s of active speech before leaving Dual
+        const MAX_WEIGHT_STEP: f32 = 1.0 / 240.0; // 5 ms full 0->1 slew (2.5 ms for 0.5->1.0)
+
+        let target_l = match mode {
+            MicChannelMode::Left => {
+                self.detect = MonoChannelDetect::Unknown;
+                self.dual_dead_right_ticks = 0;
+                self.dual_dead_left_ticks = 0;
+                1.0
+            }
+            MicChannelMode::Right => {
+                self.detect = MonoChannelDetect::Unknown;
+                self.dual_dead_right_ticks = 0;
+                self.dual_dead_left_ticks = 0;
+                0.0
+            }
+            MicChannelMode::Mono => {
+                let (rms_l, rms_r) = block_channel_rms(frames);
+                let left_active = rms_l >= ACTIVE_RMS;
+                let right_active = rms_r >= ACTIVE_RMS;
+                let left_only = left_active && rms_r <= rms_l * ONE_SIDED_RATIO;
+                let right_only = right_active && rms_l <= rms_r * ONE_SIDED_RATIO;
+                let both_active = rms_l >= DUAL_ACTIVE_RMS
+                    && rms_r >= DUAL_ACTIVE_RMS
+                    && !left_only
+                    && !right_only;
+
+                match self.detect {
+                    MonoChannelDetect::Unknown => {
+                        if left_only {
+                            self.detect = MonoChannelDetect::LeftOnly;
+                        } else if right_only {
+                            self.detect = MonoChannelDetect::RightOnly;
+                        } else if both_active {
+                            self.detect = MonoChannelDetect::Dual;
+                        }
+                    }
+                    MonoChannelDetect::LeftOnly => {
+                        if both_active {
+                            self.detect = MonoChannelDetect::Dual;
+                            self.dual_dead_right_ticks = 0;
+                            self.dual_dead_left_ticks = 0;
+                        } else if right_only {
+                            self.detect = MonoChannelDetect::RightOnly;
+                        }
+                    }
+                    MonoChannelDetect::RightOnly => {
+                        if both_active {
+                            self.detect = MonoChannelDetect::Dual;
+                            self.dual_dead_right_ticks = 0;
+                            self.dual_dead_left_ticks = 0;
+                        } else if left_only {
+                            self.detect = MonoChannelDetect::LeftOnly;
+                        }
+                    }
+                    MonoChannelDetect::Dual => {
+                        if left_active && rms_r <= DUAL_DEAD_RMS && rms_r <= rms_l * DUAL_DEAD_RATIO
+                        {
+                            self.dual_dead_right_ticks =
+                                self.dual_dead_right_ticks.saturating_add(1);
+                            self.dual_dead_left_ticks = 0;
+                            if self.dual_dead_right_ticks >= DUAL_DEAD_HOLD_TICKS {
+                                self.detect = MonoChannelDetect::LeftOnly;
+                                self.dual_dead_right_ticks = 0;
+                            }
+                        } else if right_active
+                            && rms_l <= DUAL_DEAD_RMS
+                            && rms_l <= rms_r * DUAL_DEAD_RATIO
+                        {
+                            self.dual_dead_left_ticks = self.dual_dead_left_ticks.saturating_add(1);
+                            self.dual_dead_right_ticks = 0;
+                            if self.dual_dead_left_ticks >= DUAL_DEAD_HOLD_TICKS {
+                                self.detect = MonoChannelDetect::RightOnly;
+                                self.dual_dead_left_ticks = 0;
+                            }
+                        } else if left_active || right_active {
+                            self.dual_dead_right_ticks = 0;
+                            self.dual_dead_left_ticks = 0;
+                        }
+                    }
+                }
+
+                match self.detect {
+                    MonoChannelDetect::LeftOnly => 1.0,
+                    MonoChannelDetect::RightOnly => 0.0,
+                    MonoChannelDetect::Unknown | MonoChannelDetect::Dual => 0.5,
+                }
+            }
+            MicChannelMode::Stereo => unreachable!(),
+        };
+
+        if (self.w_l - target_l).abs() < 1e-6 {
+            self.w_l = target_l;
+            if target_l >= 0.999 {
+                for slot in frames.iter_mut() {
+                    let m = slot[0];
+                    *slot = [m, m];
+                }
+            } else if target_l <= 0.001 {
+                for slot in frames.iter_mut() {
+                    let m = slot[1];
+                    *slot = [m, m];
+                }
+            } else {
+                for slot in frames.iter_mut() {
+                    let m = (slot[0] + slot[1]) * 0.5;
+                    *slot = [m, m];
+                }
+            }
+        } else {
+            for slot in frames.iter_mut() {
+                let step = (target_l - self.w_l).clamp(-MAX_WEIGHT_STEP, MAX_WEIGHT_STEP);
+                self.w_l += step;
+                let w_r = 1.0 - self.w_l;
+                let m = (slot[0] * self.w_l + slot[1] * w_r).clamp(-1.0, 1.0);
+                *slot = [m, m];
+            }
+        }
+    }
+}
+
+fn block_channel_rms(frames: &[[f32; 2]]) -> (f32, f32) {
+    let inv_n = 1.0 / (frames.len() as f32);
+    // For full 10 ms blocks (>= 128 frames), subtract the block DC mean so a constant ADC DC
+    // offset on an unplugged interface input never registers as live speech energy.
+    let (mean_l, mean_r) = if frames.len() >= 128 {
+        let mut sum_l = 0.0_f32;
+        let mut sum_r = 0.0_f32;
+        for &[l, r] in frames {
+            sum_l += l;
+            sum_r += r;
+        }
+        (sum_l * inv_n, sum_r * inv_n)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut energy_l = 0.0_f32;
+    let mut energy_r = 0.0_f32;
+    for &[l, r] in frames {
+        let dl = l - mean_l;
+        let dr = r - mean_r;
+        energy_l += dl * dl;
+        energy_r += dr * dr;
+    }
+    ((energy_l * inv_n).sqrt(), (energy_r * inv_n).sqrt())
+}
+
+fn resample_stereo_to_48k(stereo_f32: &[[f32; 2]], src_rate: u32, out: &mut VecDeque<[f32; 2]>) {
+    let in_frames = stereo_f32.len();
+    if in_frames == 0 {
+        return;
+    }
+    let out_frames = resampled_frame_count(in_frames, src_rate);
+    let ratio = f64::from(src_rate) / f64::from(AUDIO_SAMPLE_RATE);
+    let max_idx = (in_frames - 1) as f64;
+    for i in 0..out_frames {
+        let src_pos = (i as f64 * ratio).min(max_idx);
+        let idx0 = src_pos as usize;
+        let idx1 = (idx0 + 1).min(in_frames - 1);
+        let frac = (src_pos - idx0 as f64) as f32;
+        let l = stereo_f32[idx0][0] * (1.0 - frac) + stereo_f32[idx1][0] * frac;
+        let r = stereo_f32[idx0][1] * (1.0 - frac) + stereo_f32[idx1][1] * frac;
+        out.push_back([l, r]);
+    }
+}
+
+/// Decode a native WASAPI microphone (`eCapture`) mix-format buffer into 48 kHz stereo `f32`
+/// frames appended to `out`.
+///
+/// Unlike render loopback [`decode_native_to_48k_stereo_f32`], multi-channel (`ch >= 3`) capture
+/// devices (such as 4/6/8-channel XLR audio interfaces or 4-channel laptop mic arrays) are NOT
+/// passed through a home-theater 5.1/7.1 surround matrix (which would drop channel 3 as LFE).
+/// Instead, active even/odd channels are normalized per parity group so every physical input is
+/// captured at unity gain without clipping beamforming mic arrays, before [`MicChannelMapper`]
+/// centers the result according to the user's selected [`MicChannelMode`].
+pub fn decode_mic_native_to_48k_stereo_f32(
+    raw: &[u8],
+    fmt: MixFormatInfo,
+    out: &mut VecDeque<[f32; 2]>,
+) {
+    let block = usize::from(fmt.block_align);
+    let ch = usize::from(fmt.channels);
+    if block == 0 || ch == 0 || raw.len() < block {
+        return;
+    }
+    if ch <= 2 {
+        decode_native_to_48k_stereo_f32(raw, fmt, out);
+        return;
+    }
+
+    let in_frames = raw.len() / block;
+    let bytes_per_sample = block / ch;
+    let direct_48k = fmt.sample_rate == AUDIO_SAMPLE_RATE || in_frames <= 1;
+    let mut stereo_f32: Vec<[f32; 2]> = if direct_48k {
+        Vec::new()
+    } else {
+        Vec::with_capacity(in_frames)
+    };
+
+    const MAX_CAPTURE_CH: usize = 32;
+    let ch_used = ch.min(MAX_CAPTURE_CH);
+    let mut ch_peaks = [0.0_f32; MAX_CAPTURE_CH];
+    if in_frames >= 2 {
+        let mut ch_min = [f32::INFINITY; MAX_CAPTURE_CH];
+        let mut ch_max = [f32::NEG_INFINITY; MAX_CAPTURE_CH];
+        for f in 0..in_frames {
+            let frame_slice = &raw[f * block..(f + 1) * block];
+            for c in 0..ch_used {
+                let off = c * bytes_per_sample;
+                let v = read_sample_f32(&frame_slice[off..off + bytes_per_sample], fmt);
+                if v < ch_min[c] {
+                    ch_min[c] = v;
+                }
+                if v > ch_max[c] {
+                    ch_max[c] = v;
+                }
+            }
+        }
+        for c in 0..ch_used {
+            ch_peaks[c] = (ch_max[c] - ch_min[c]) * 0.5;
+        }
+    } else {
+        let frame_slice = &raw[..block];
+        for (c, peak) in ch_peaks[..ch_used].iter_mut().enumerate() {
+            let off = c * bytes_per_sample;
+            *peak = read_sample_f32(&frame_slice[off..off + bytes_per_sample], fmt).abs();
+        }
+    }
+
+    let mut even_max = 0.0_f32;
+    let mut odd_max = 0.0_f32;
+    let mut total_even = 0_usize;
+    let mut total_odd = 0_usize;
+    for (c, &peak) in ch_peaks[..ch_used].iter().enumerate() {
+        if c % 2 == 0 {
+            total_even += 1;
+            even_max = even_max.max(peak);
+        } else {
+            total_odd += 1;
+            odd_max = odd_max.max(peak);
+        }
+    }
+
+    let even_thresh = (even_max * 0.05).max(1e-4);
+    let odd_thresh = (odd_max * 0.05).max(1e-4);
+    let mut active_even = 0_usize;
+    let mut active_odd = 0_usize;
+    for (c, &peak) in ch_peaks[..ch_used].iter().enumerate() {
+        if c % 2 == 0 {
+            if peak >= even_thresh {
+                active_even += 1;
+            }
+        } else if peak >= odd_thresh {
+            active_odd += 1;
+        }
+    }
+
+    let mut weights = [0.0_f32; MAX_CAPTURE_CH];
+    for c in 0..ch_used {
+        if c % 2 == 0 {
+            weights[c] = if active_even > 0 {
+                if ch_peaks[c] >= even_thresh {
+                    1.0 / (active_even as f32)
+                } else {
+                    0.0
+                }
+            } else if total_even > 0 {
+                1.0 / (total_even as f32)
+            } else {
+                0.0
+            };
+        } else {
+            weights[c] = if active_odd > 0 {
+                if ch_peaks[c] >= odd_thresh {
+                    1.0 / (active_odd as f32)
+                } else {
+                    0.0
+                }
+            } else if total_odd > 0 {
+                1.0 / (total_odd as f32)
+            } else {
+                0.0
+            };
+        }
+    }
+
+    for f in 0..in_frames {
+        let frame_slice = &raw[f * block..(f + 1) * block];
+        let mut l_acc = 0.0_f32;
+        let mut r_acc = 0.0_f32;
+        for (c, &w) in weights[..ch_used].iter().enumerate() {
+            if w <= 0.0 {
+                continue;
+            }
+            let off = c * bytes_per_sample;
+            let s = read_sample_f32(&frame_slice[off..off + bytes_per_sample], fmt) * w;
+            if c % 2 == 0 {
+                l_acc += s;
+            } else {
+                r_acc += s;
+            }
+        }
+        let pair = [l_acc.clamp(-1.0, 1.0), r_acc.clamp(-1.0, 1.0)];
+        if direct_48k {
+            out.push_back(pair);
+        } else {
+            stereo_f32.push(pair);
+        }
+    }
+
+    if !direct_48k {
+        resample_stereo_to_48k(&stereo_f32, fmt.sample_rate, out);
+    }
+}
+
 /// Decode a native WASAPI mix-format buffer into 48 kHz stereo `f32` frames appended to `out`.
 pub fn decode_native_to_48k_stereo_f32(
     raw: &[u8],
@@ -1610,18 +1998,7 @@ pub fn decode_native_to_48k_stereo_f32(
     }
 
     if !direct_48k {
-        let out_frames = resampled_frame_count(in_frames, fmt.sample_rate);
-        let ratio = f64::from(fmt.sample_rate) / f64::from(AUDIO_SAMPLE_RATE);
-        let max_idx = (in_frames - 1) as f64;
-        for i in 0..out_frames {
-            let src_pos = (i as f64 * ratio).min(max_idx);
-            let idx0 = src_pos as usize;
-            let idx1 = (idx0 + 1).min(in_frames - 1);
-            let frac = (src_pos - idx0 as f64) as f32;
-            let l = stereo_f32[idx0][0] * (1.0 - frac) + stereo_f32[idx1][0] * frac;
-            let r = stereo_f32[idx0][1] * (1.0 - frac) + stereo_f32[idx1][1] * frac;
-            out.push_back([l, r]);
-        }
+        resample_stereo_to_48k(&stereo_f32, fmt.sample_rate, out);
     }
 }
 
@@ -1864,5 +2241,228 @@ mod tests {
         decode_native_to_48k_stereo_f32(&raw, fmt, &mut q);
         assert_eq!(q.len(), 480);
         assert!(q[0][0] > 0.5 && q[0][0] < 0.7);
+    }
+
+    fn make_sine_block(freq_hz: f32, amp_l: f32, amp_r: f32, phase_start: usize) -> Vec<[f32; 2]> {
+        (0..MIX_TICK_FRAMES)
+            .map(|i| {
+                let t = (phase_start + i) as f32 / AUDIO_SAMPLE_RATE as f32;
+                let s = (2.0 * std::f32::consts::PI * freq_hz * t).sin();
+                [s * amp_l, s * amp_r]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mic_mono_centers_one_sided_left_and_right_interfaces_at_full_volume() {
+        // Focusrite-style 2ch interface: voice on Input 1 (Left), Input 2 (Right) silent.
+        let mut mapper = MicChannelMapper::default();
+        let mut block1 = make_sine_block(440.0, 0.5, 0.0, 0);
+        mapper.process_10ms_48k(MicChannelMode::Mono, &mut block1);
+        for &[l, r] in &block1 {
+            assert!((l - r).abs() < 1e-6, "output must be centered mono");
+        }
+        // After the 2.5 ms ramp, gain reaches exact 0 dB unity (peak ~0.5, NOT 0.25!).
+        let peak_b1_tail = block1[240..]
+            .iter()
+            .map(|f| f[0].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (peak_b1_tail - 0.5).abs() < 0.01,
+            "expected full unity peak 0.5 on left-only input, got {peak_b1_tail}"
+        );
+
+        // Pause between words (both channels quiet): weights stay latched with zero pumping.
+        let mut pause = vec![[0.0001_f32, 0.0001]; MIX_TICK_FRAMES];
+        mapper.process_10ms_48k(MicChannelMode::Mono, &mut pause);
+        let mut block2 = make_sine_block(440.0, 0.5, 0.0, MIX_TICK_FRAMES * 2);
+        mapper.process_10ms_48k(MicChannelMode::Mono, &mut block2);
+        let peak_b2_head = block2[..120]
+            .iter()
+            .map(|f| f[0].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (peak_b2_head - 0.5).abs() < 0.01,
+            "expected zero gain pumping on speech resume, got {peak_b2_head}"
+        );
+
+        // Preamp/room noise floor (~-58 dBFS) on both inputs before speech must NOT lock Dual.
+        let mut mapper_noisy = MicChannelMapper::default();
+        let mut noise_floor = make_sine_block(180.0, 0.0018, 0.0015, 0);
+        mapper_noisy.process_10ms_48k(MicChannelMode::Mono, &mut noise_floor);
+        let mut speech = make_sine_block(440.0, 0.35, 0.0015, MIX_TICK_FRAMES);
+        mapper_noisy.process_10ms_48k(MicChannelMode::Mono, &mut speech);
+        let peak_speech = speech[240..]
+            .iter()
+            .map(|f| f[0].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (peak_speech - 0.35).abs() < 0.01,
+            "noise floor before speech must not halve unity gain, got {peak_speech}"
+        );
+
+        // Right-only interface (mic plugged into Input 2, Input 1 has tiny preamp hiss + DC offset).
+        let mut mapper_r = MicChannelMapper::default();
+        let mut r_block = make_sine_block(440.0, 0.0002, 0.4, 0);
+        for slot in &mut r_block {
+            slot[0] += 0.004; // constant DC offset on unplugged Input 1
+        }
+        mapper_r.process_10ms_48k(MicChannelMode::Mono, &mut r_block);
+        let mut r_block2 = make_sine_block(440.0, 0.0002, 0.4, MIX_TICK_FRAMES);
+        for slot in &mut r_block2 {
+            slot[0] += 0.004;
+        }
+        mapper_r.process_10ms_48k(MicChannelMode::Mono, &mut r_block2);
+        for &[l, r] in &r_block2 {
+            assert!((l - r).abs() < 1e-6);
+        }
+        let peak_r = r_block2.iter().map(|f| f[0].abs()).fold(0.0_f32, f32::max);
+        assert!(
+            (peak_r - 0.4).abs() < 0.01,
+            "expected full unity peak 0.4 on right-only input, got {peak_r}"
+        );
+    }
+
+    #[test]
+    fn mic_mono_preserves_unity_on_dual_mono_and_never_clips_stereo_inputs() {
+        let mut mapper = MicChannelMapper::default();
+        let mut dual = make_sine_block(440.0, 0.8, 0.8, 0);
+        mapper.process_10ms_48k(MicChannelMode::Mono, &mut dual);
+        let peak = dual.iter().map(|f| f[0].abs()).fold(0.0_f32, f32::max);
+        assert!(
+            (peak - 0.8).abs() < 0.01,
+            "dual-mono mic must stay at 0.8 unity without clipping, got {peak}"
+        );
+        for &[l, r] in &dual {
+            assert!((l - r).abs() < 1e-6);
+        }
+
+        // Brief pause on one channel in Dual mode must NOT pump the other channel by +6 dB.
+        for tick in 1..20 {
+            let mut one_side_brief = make_sine_block(440.0, 0.4, 0.0, tick * MIX_TICK_FRAMES);
+            mapper.process_10ms_48k(MicChannelMode::Mono, &mut one_side_brief);
+            let p = one_side_brief
+                .iter()
+                .map(|f| f[0].abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                (p - 0.2).abs() < 0.02,
+                "dual mode must not pump during brief single-side speech (got {p})"
+            );
+        }
+    }
+
+    #[test]
+    fn mic_channel_modes_left_right_and_stereo_behave_accurately() {
+        let mut mapper = MicChannelMapper::default();
+        // Left mode isolates Input 1 and ignores loud signal on Input 2.
+        let mut b = make_sine_block(440.0, 0.3, 0.9, 0);
+        mapper.process_10ms_48k(MicChannelMode::Left, &mut b);
+        let mut b2 = make_sine_block(440.0, 0.3, 0.9, MIX_TICK_FRAMES);
+        mapper.process_10ms_48k(MicChannelMode::Left, &mut b2);
+        let peak_l = b2.iter().map(|f| f[0].abs()).fold(0.0_f32, f32::max);
+        assert!((peak_l - 0.3).abs() < 0.01);
+        assert!(b2.iter().all(|&[l, r]| (l - r).abs() < 1e-6));
+
+        // Right mode isolates Input 2 and ignores loud signal on Input 1.
+        let mut b3 = make_sine_block(440.0, 0.9, 0.25, MIX_TICK_FRAMES * 2);
+        mapper.process_10ms_48k(MicChannelMode::Right, &mut b3);
+        let mut b4 = make_sine_block(440.0, 0.9, 0.25, MIX_TICK_FRAMES * 3);
+        mapper.process_10ms_48k(MicChannelMode::Right, &mut b4);
+        let peak_r = b4.iter().map(|f| f[0].abs()).fold(0.0_f32, f32::max);
+        assert!((peak_r - 0.25).abs() < 0.01);
+        assert!(b4.iter().all(|&[l, r]| (l - r).abs() < 1e-6));
+
+        // Stereo mode passes both channels through untouched.
+        let orig = make_sine_block(440.0, 0.6, 0.2, 0);
+        let mut stereo = orig.clone();
+        mapper.process_10ms_48k(MicChannelMode::Stereo, &mut stereo);
+        assert_eq!(stereo, orig);
+    }
+
+    #[test]
+    fn decode_mic_native_captures_multichannel_interfaces_and_mic_arrays_cleanly() {
+        // 6-channel interface with mic plugged into Input 4 (channel index 3 — NOT surround LFE!).
+        let fmt6 = MixFormatInfo {
+            sample_rate: 48_000,
+            channels: 6,
+            bits_per_sample: 32,
+            block_align: 24,
+            is_float: true,
+        };
+        let mut raw6 = Vec::new();
+        for i in 0..MIX_TICK_FRAMES {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48_000.0)).sin() * 0.5;
+            for v in [0.0_f32, 0.0, 0.0, s, 0.0, 0.0] {
+                raw6.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut q6 = VecDeque::new();
+        decode_mic_native_to_48k_stereo_f32(&raw6, fmt6, &mut q6);
+        assert_eq!(q6.len(), MIX_TICK_FRAMES);
+        let mut buf6: Vec<[f32; 2]> = q6.into_iter().collect();
+        let mut mapper = MicChannelMapper::default();
+        mapper.process_10ms_48k(MicChannelMode::Mono, &mut buf6);
+        let peak6 = buf6[240..]
+            .iter()
+            .map(|f| f[0].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (peak6 - 0.5).abs() < 0.01,
+            "6ch interface Input 4 (ch 3) must be captured at full unity 0.5, got {peak6}"
+        );
+        assert!(buf6.iter().all(|&[l, r]| (l - r).abs() < 1e-6));
+
+        // 4-channel laptop beamforming mic array where all 4 channels carry identical signal.
+        let fmt4 = MixFormatInfo {
+            sample_rate: 48_000,
+            channels: 4,
+            bits_per_sample: 32,
+            block_align: 16,
+            is_float: true,
+        };
+        let mut raw4 = Vec::new();
+        for i in 0..MIX_TICK_FRAMES {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48_000.0)).sin() * 0.6;
+            for _ in 0..4 {
+                raw4.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        let mut q4 = VecDeque::new();
+        decode_mic_native_to_48k_stereo_f32(&raw4, fmt4, &mut q4);
+        let mut buf4: Vec<[f32; 2]> = q4.into_iter().collect();
+        let mut mapper4 = MicChannelMapper::default();
+        mapper4.process_10ms_48k(MicChannelMode::Mono, &mut buf4);
+        let peak4 = buf4.iter().map(|f| f[0].abs()).fold(0.0_f32, f32::max);
+        assert!(
+            (peak4 - 0.6).abs() < 0.01,
+            "4ch mic array must stay at 0.6 unity without +6 dB clipping, got {peak4}"
+        );
+    }
+
+    #[test]
+    fn mic_mono_plus_built_in_noise_gate_outputs_centered_audio() {
+        let mut mapper = MicChannelMapper::default();
+        let mut gate = BuiltInNoiseGate::default();
+        let mut last_block = Vec::new();
+        for tick in 0..6 {
+            let mut b = make_sine_block(440.0, 0.25, 0.0, tick * MIX_TICK_FRAMES);
+            mapper.process_10ms_48k(MicChannelMode::Mono, &mut b);
+            gate.process_10ms_48k(&mut b);
+            last_block = b;
+        }
+        let peak_l = last_block
+            .iter()
+            .map(|f| f[0].abs())
+            .fold(0.0_f32, f32::max);
+        let peak_r = last_block
+            .iter()
+            .map(|f| f[1].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(peak_l > 0.20, "expected left voice passed, got {peak_l}");
+        assert!(
+            (peak_l - peak_r).abs() < 1e-5,
+            "expected identical centered L/R after gate ({peak_l} vs {peak_r})"
+        );
     }
 }

@@ -29,7 +29,9 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIKeyedMutex, IDXGIResource};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIKeyedMutex, IDXGIResource,
+};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
@@ -54,7 +56,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
-use windows_core::{Interface, PCWSTR};
+use windows_core::{HRESULT, Interface, PCWSTR};
 
 use crate::clip_remix::StreamingLiveMixStems;
 use replay_export::transcode::seek_reader_hns;
@@ -75,12 +77,36 @@ fn next_shared_gpu_id() -> u64 {
     NEXT_SHARED_GPU_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+const HR_WAIT_ABANDONED: HRESULT = HRESULT(0x0000_0080);
+const HR_WAIT_TIMEOUT: HRESULT = HRESULT(0x0000_0102);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeyedMutexAcquire {
+    Acquired,
+    Timeout,
+    Abandoned,
+    Error(HRESULT),
+}
+
+fn classify_acquire_hr(hr: HRESULT) -> KeyedMutexAcquire {
+    if hr == S_OK {
+        KeyedMutexAcquire::Acquired
+    } else if hr == HR_WAIT_TIMEOUT {
+        KeyedMutexAcquire::Timeout
+    } else if hr == HR_WAIT_ABANDONED {
+        KeyedMutexAcquire::Abandoned
+    } else {
+        KeyedMutexAcquire::Error(hr)
+    }
+}
+
 /// Strictly acquire a DXGI keyed mutex, verifying raw `HRESULT == S_OK`.
 ///
-/// `IDXGIKeyedMutex::AcquireSync` returns `WAIT_TIMEOUT` (`0x00000102`, a positive HRESULT) on
-/// timeout, which `windows::core::Result::is_ok()` treats as `Ok(())`. Checking `S_OK` directly
-/// guarantees a timed-out wait never reads/writes the shared texture or calls `ReleaseSync`.
-fn acquire_keyed_mutex(mutex: &IDXGIKeyedMutex, key: u64, timeout_ms: u32) -> bool {
+/// `IDXGIKeyedMutex::AcquireSync` returns `WAIT_TIMEOUT` (`0x00000102`) and `WAIT_ABANDONED`
+/// (`0x00000080`), both positive HRESULTs that `windows::core::Result::is_ok()` treats as
+/// `Ok(())`. Classifying the raw HRESULT ensures non-`S_OK` outcomes never touch the texture or
+/// call `ReleaseSync`.
+fn acquire_keyed_mutex(mutex: &IDXGIKeyedMutex, key: u64, timeout_ms: u32) -> KeyedMutexAcquire {
     // SAFETY: Standard COM vtable invocation on a live `IDXGIKeyedMutex`.
     let hr = unsafe {
         (windows_core::Interface::vtable(mutex).AcquireSync)(
@@ -89,7 +115,23 @@ fn acquire_keyed_mutex(mutex: &IDXGIKeyedMutex, key: u64, timeout_ms: u32) -> bo
             timeout_ms,
         )
     };
-    hr == S_OK
+    classify_acquire_hr(hr)
+}
+
+/// Strictly release a DXGI keyed mutex, verifying raw `HRESULT == S_OK`.
+fn release_keyed_mutex(mutex: &IDXGIKeyedMutex, key: u64) -> Result<(), HRESULT> {
+    // SAFETY: Standard COM vtable invocation on a live `IDXGIKeyedMutex`.
+    let hr = unsafe {
+        (windows_core::Interface::vtable(mutex).ReleaseSync)(
+            windows_core::Interface::as_raw(mutex),
+            key,
+        )
+    };
+    if hr == S_OK { Ok(()) } else { Err(hr) }
+}
+
+fn is_dxgi_device_lost(hr: HRESULT) -> bool {
+    hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
 }
 
 struct SharedPlayerState {
@@ -774,14 +816,15 @@ fn run_player_thread(
                 }
             };
             if seek_ok {
-                let want_shared_gpu = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .shared_gpu_enabled;
+                let want_shared_gpu = !shared_gpu_ring.is_disabled()
+                    && state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .shared_gpu_enabled;
                 if !want_shared_gpu {
                     refill_recycled_rgba(&state, &mut staging_cache);
                 }
-                if let Ok(Some((pts_s, decoded))) = decode_video_frame_at_or_after(
+                let decoded_seek = decode_video_frame_at_or_after(
                     &opened.reader,
                     video_stream_idx,
                     target_hns,
@@ -792,7 +835,11 @@ fn run_player_thread(
                     want_shared_gpu,
                     &mut shared_gpu_ring,
                     &mut staging_cache,
-                ) {
+                );
+                if want_shared_gpu {
+                    sync_disabled_shared_gpu_state(&state, &shared_gpu_ring);
+                }
+                if let Ok(Some((pts_s, decoded))) = decoded_seek {
                     let landed_hns = (pts_s * (HNS_PER_SECOND as f64)).round() as i64;
                     last_video_pts_hns = Some(landed_hns);
                     if is_playing {
@@ -965,14 +1012,15 @@ fn run_player_thread(
                 || lateness_secs < 0.025
                 || (pts_secs - last_published_pts) >= 0.016 * f64::from(playback_speed);
             if should_publish {
-                let want_shared_gpu = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .shared_gpu_enabled;
+                let want_shared_gpu = !shared_gpu_ring.is_disabled()
+                    && state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .shared_gpu_enabled;
                 if !want_shared_gpu {
                     refill_recycled_rgba(&state, &mut staging_cache);
                 }
-                if let Some(decoded) = sample_to_decoded_frame(
+                let decoded_frame = sample_to_decoded_frame(
                     &sample,
                     opened.out_w,
                     opened.out_h,
@@ -981,7 +1029,11 @@ fn run_player_thread(
                     want_shared_gpu,
                     &mut shared_gpu_ring,
                     &mut staging_cache,
-                ) {
+                );
+                if want_shared_gpu {
+                    sync_disabled_shared_gpu_state(&state, &shared_gpu_ring);
+                }
+                if let Some(decoded) = decoded_frame {
                     publish_decoded_frame(&state, &wake, pts_secs, decoded);
                     last_published_pts = pts_secs;
                 }
@@ -1101,18 +1153,89 @@ struct SharedGpuSlot {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    timeout_strikes: u8,
 }
 
 const SHARED_GPU_RING_SLOTS: usize = 3;
+/// Consecutive keyed-mutex or shared-resource failures before disabling zero-copy shared GPU
+/// output for the remainder of this playback session and staying on native-resolution CPU RGBA.
+const SHARED_GPU_MAX_CONSECUTIVE_FAILURES: u32 = 2;
+/// Number of `WAIT_TIMEOUT` occurrences on the same slot before retiring that slot so a leaked
+/// consumer lock can never wedge a ring entry on future wraps.
+const SHARED_GPU_SLOT_MAX_TIMEOUT_STRIKES: u8 = 2;
+
+fn create_shared_gpu_slot(
+    d3d11: &D3d11Context,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Option<SharedGpuSlot> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
+    };
+    let mut tex_opt: Option<ID3D11Texture2D> = None;
+    unsafe {
+        d3d11
+            .device()
+            .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+    }
+    .ok()?;
+    let tex = tex_opt?;
+    let dxgi_res: IDXGIResource = tex.cast().ok()?;
+    let handle = unsafe { dxgi_res.GetSharedHandle() }.ok()?;
+    if handle.is_invalid() || handle.0.is_null() {
+        return None;
+    }
+    let mutex: IDXGIKeyedMutex = tex.cast().ok()?;
+    Some(SharedGpuSlot {
+        tex,
+        mutex,
+        resource_id: next_shared_gpu_id(),
+        shared_handle: handle.0 as usize,
+        width,
+        height,
+        format,
+        timeout_strikes: 0,
+    })
+}
+
+fn sync_disabled_shared_gpu_state(
+    state: &Arc<Mutex<SharedPlayerState>>,
+    shared_gpu_ring: &DxvaSharedGpuRing,
+) {
+    if shared_gpu_ring.is_disabled() {
+        let mut g = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.shared_gpu_enabled {
+            g.shared_gpu_enabled = false;
+            g.latest_shared_gpu = None;
+        }
+    }
+}
 
 struct DxvaSharedGpuRing {
     session_id: u64,
     slots: [Option<SharedGpuSlot>; SHARED_GPU_RING_SLOTS],
-    /// Keeps replaced slots alive until session drop so an in-flight UI `OpenSharedResource`
-    /// never races with a mid-stream resolution change.
+    /// Keeps replaced or retired slots alive until session drop so an in-flight UI
+    /// `OpenSharedResource` never races with a mid-stream resolution change or slot retirement.
     retired: Vec<SharedGpuSlot>,
     next_slot: usize,
     generation: u64,
+    consecutive_failures: u32,
+    disabled: bool,
 }
 
 impl DxvaSharedGpuRing {
@@ -1123,6 +1246,36 @@ impl DxvaSharedGpuRing {
             retired: Vec::new(),
             next_slot: 0,
             generation: 0,
+            consecutive_failures: 0,
+            disabled: false,
+        }
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    fn push_retired(&mut self, old: SharedGpuSlot) {
+        if self.retired.len() >= 6 {
+            self.retired.remove(0);
+        }
+        self.retired.push(old);
+    }
+
+    fn retire_slot(&mut self, slot_idx: usize) {
+        if let Some(old) = self.slots[slot_idx].take() {
+            self.push_retired(old);
+        }
+    }
+
+    fn record_failure(&mut self, slot_idx: usize, retire_slot: bool, fatal: bool) {
+        if retire_slot {
+            self.retire_slot(slot_idx);
+        }
+        self.next_slot = (slot_idx + 1) % SHARED_GPU_RING_SLOTS;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if fatal || self.consecutive_failures >= SHARED_GPU_MAX_CONSECUTIVE_FAILURES {
+            self.disabled = true;
         }
     }
 
@@ -1133,6 +1286,9 @@ impl DxvaSharedGpuRing {
         fallback_h: u32,
         d3d11: &D3d11Context,
     ) -> Option<SharedGpuTextureFrame> {
+        if self.disabled {
+            return None;
+        }
         let media_buf = unsafe { sample.GetBufferByIndex(0) }.ok()?;
         let dxgi_buf: IMFDXGIBuffer = media_buf.cast().ok()?;
         let mut src_tex_opt: Option<ID3D11Texture2D> = None;
@@ -1145,6 +1301,35 @@ impl DxvaSharedGpuRing {
         .ok()?;
         let src_tex = src_tex_opt?;
         let subresource = unsafe { dxgi_buf.GetSubresourceIndex() }.unwrap_or(0);
+        self.copy_texture_with_sync(
+            &src_tex,
+            subresource,
+            fallback_w,
+            fallback_h,
+            d3d11,
+            |mutex| acquire_keyed_mutex(mutex, 0, 50),
+            |mutex| release_keyed_mutex(mutex, 0),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_texture_with_sync<FAcq, FRel>(
+        &mut self,
+        src_tex: &ID3D11Texture2D,
+        subresource: u32,
+        fallback_w: u32,
+        fallback_h: u32,
+        d3d11: &D3d11Context,
+        acquire_fn: FAcq,
+        release_fn: FRel,
+    ) -> Option<SharedGpuTextureFrame>
+    where
+        FAcq: FnOnce(&IDXGIKeyedMutex) -> KeyedMutexAcquire,
+        FRel: FnOnce(&IDXGIKeyedMutex) -> Result<(), HRESULT>,
+    {
+        if self.disabled {
+            return None;
+        }
 
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src_tex.GetDesc(&mut src_desc) };
@@ -1173,58 +1358,68 @@ impl DxvaSharedGpuRing {
             None => true,
         };
         if need_new {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: eff_w,
-                Height: eff_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: src_desc.Format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
-            };
-            let mut tex_opt: Option<ID3D11Texture2D> = None;
-            unsafe {
-                d3d11
-                    .device()
-                    .CreateTexture2D(&desc, None, Some(&mut tex_opt))
-            }
-            .ok()?;
-            let tex = tex_opt?;
-            let dxgi_res: IDXGIResource = tex.cast().ok()?;
-            let handle = unsafe { dxgi_res.GetSharedHandle() }.ok()?;
-            if handle.is_invalid() || handle.0.is_null() {
+            let Some(new_slot) = create_shared_gpu_slot(d3d11, eff_w, eff_h, src_desc.Format)
+            else {
+                warn!(
+                    slot_idx,
+                    width = eff_w,
+                    height = eff_h,
+                    "failed to allocate DXGI shared keyed-mutex slot; falling back to CPU frame"
+                );
+                self.record_failure(slot_idx, true, false);
                 return None;
-            }
-            let mutex: IDXGIKeyedMutex = tex.cast().ok()?;
-            let new_slot = SharedGpuSlot {
-                tex,
-                mutex,
-                resource_id: next_shared_gpu_id(),
-                shared_handle: handle.0 as usize,
-                width: eff_w,
-                height: eff_h,
-                format: src_desc.Format,
             };
             if let Some(old) = self.slots[slot_idx].replace(new_slot) {
-                if self.retired.len() >= 6 {
-                    self.retired.remove(0);
-                }
-                self.retired.push(old);
+                self.push_retired(old);
             }
         }
 
-        let slot = self.slots[slot_idx].as_ref()?;
         // Key 0 is the steady ready state; acquire with strict `S_OK` verification, GPU-copy exact
-        // active rect, and release key 0 (which flushes the producer context for GPU coherence).
-        if !acquire_keyed_mutex(&slot.mutex, 0, 50) {
-            return None;
+        // active rect, and strictly verify `ReleaseSync(0) == S_OK` before publishing the frame.
+        let (acquire_res, resource_id) = {
+            let slot = self.slots[slot_idx].as_ref()?;
+            (acquire_fn(&slot.mutex), slot.resource_id)
+        };
+        match acquire_res {
+            KeyedMutexAcquire::Acquired => {}
+            KeyedMutexAcquire::Timeout => {
+                let strikes = {
+                    let slot = self.slots[slot_idx].as_mut()?;
+                    slot.timeout_strikes = slot.timeout_strikes.saturating_add(1);
+                    slot.timeout_strikes
+                };
+                let retire = strikes >= SHARED_GPU_SLOT_MAX_TIMEOUT_STRIKES;
+                warn!(
+                    slot_idx,
+                    resource_id,
+                    strikes,
+                    retire,
+                    "shared GPU producer AcquireSync(0) timed out; falling back to CPU frame"
+                );
+                self.record_failure(slot_idx, retire, false);
+                return None;
+            }
+            KeyedMutexAcquire::Abandoned => {
+                warn!(
+                    slot_idx,
+                    resource_id,
+                    "shared GPU producer AcquireSync(0) returned WAIT_ABANDONED; retiring slot and falling back to CPU frame"
+                );
+                self.record_failure(slot_idx, true, false);
+                return None;
+            }
+            KeyedMutexAcquire::Error(hr) => {
+                warn!(
+                    slot_idx,
+                    resource_id,
+                    hr = ?hr,
+                    "shared GPU producer AcquireSync(0) failed; retiring slot and falling back to CPU frame"
+                );
+                self.record_failure(slot_idx, true, is_dxgi_device_lost(hr));
+                return None;
+            }
         }
+
         let copy_box = D3D11_BOX {
             left: 0,
             top: 0,
@@ -1233,26 +1428,44 @@ impl DxvaSharedGpuRing {
             bottom: eff_h,
             back: 1,
         };
-        unsafe {
-            d3d11.immediate_context().CopySubresourceRegion(
-                &slot.tex,
-                0,
-                0,
-                0,
-                0,
-                &src_tex,
-                subresource,
-                Some(&copy_box),
+        let (release_res, shared_handle) = {
+            let slot = self.slots[slot_idx].as_ref()?;
+            unsafe {
+                d3d11.immediate_context().CopySubresourceRegion(
+                    &slot.tex,
+                    0,
+                    0,
+                    0,
+                    0,
+                    src_tex,
+                    subresource,
+                    Some(&copy_box),
+                );
+            }
+            (release_fn(&slot.mutex), slot.shared_handle)
+        };
+
+        if let Err(hr) = release_res {
+            warn!(
+                slot_idx,
+                resource_id,
+                hr = ?hr,
+                "shared GPU producer ReleaseSync(0) failed; retiring poisoned slot without publishing"
             );
-            let _ = slot.mutex.ReleaseSync(0);
+            self.record_failure(slot_idx, true, is_dxgi_device_lost(hr));
+            return None;
         }
 
+        if let Some(slot) = self.slots[slot_idx].as_mut() {
+            slot.timeout_strikes = 0;
+        }
+        self.consecutive_failures = 0;
         self.next_slot = (slot_idx + 1) % SHARED_GPU_RING_SLOTS;
         self.generation = self.generation.wrapping_add(1);
         Some(SharedGpuTextureFrame {
             session_id: self.session_id,
-            resource_id: slot.resource_id,
-            shared_handle: slot.shared_handle,
+            resource_id,
+            shared_handle,
             width: eff_w,
             height: eff_h,
             generation: self.generation,
@@ -2563,14 +2776,15 @@ mod tests {
             }
             .expect("CreateTexture2D(staging)");
             let stg = stg_opt.expect("staging");
-            assert!(
+            assert_eq!(
                 acquire_keyed_mutex(&ui_mutex, 0, 200),
+                KeyedMutexAcquire::Acquired,
                 "UI device must acquire DXGI keyed mutex with exact S_OK"
             );
             unsafe {
                 d3d11_ui.immediate_context().CopyResource(&stg, &opened_tex);
-                ui_mutex.ReleaseSync(0).expect("ReleaseSync(0)");
             }
+            release_keyed_mutex(&ui_mutex, 0).expect("ReleaseSync(0) must return S_OK");
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
                 d3d11_ui
@@ -2618,5 +2832,255 @@ mod tests {
 
         drop(session);
         let _ = std::fs::remove_file(&mp4_path);
+    }
+
+    #[test]
+    fn classify_acquire_hr_distinguishes_s_ok_timeout_abandoned_and_errors() {
+        assert_eq!(classify_acquire_hr(S_OK), KeyedMutexAcquire::Acquired);
+        assert_eq!(
+            classify_acquire_hr(HR_WAIT_TIMEOUT),
+            KeyedMutexAcquire::Timeout
+        );
+        assert_eq!(
+            classify_acquire_hr(HR_WAIT_ABANDONED),
+            KeyedMutexAcquire::Abandoned
+        );
+        assert_eq!(
+            classify_acquire_hr(DXGI_ERROR_DEVICE_REMOVED),
+            KeyedMutexAcquire::Error(DXGI_ERROR_DEVICE_REMOVED)
+        );
+        let e_fail = HRESULT(0x8000_4005u32 as i32);
+        assert_eq!(
+            classify_acquire_hr(e_fail),
+            KeyedMutexAcquire::Error(e_fail)
+        );
+    }
+
+    #[test]
+    fn dxva_shared_gpu_ring_retires_poisoned_slots_on_release_and_acquire_failures() {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::HANDLE;
+
+        let Ok(d3d11_prod) = D3d11Context::new_for_monitor(None) else {
+            return;
+        };
+        let Ok(d3d11_ui) = D3d11Context::new_for_monitor(None) else {
+            return;
+        };
+
+        let tex_desc = D3D11_TEXTURE2D_DESC {
+            Width: 64,
+            Height: 64,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut src_opt: Option<ID3D11Texture2D> = None;
+        unsafe {
+            d3d11_prod
+                .device()
+                .CreateTexture2D(&tex_desc, None, Some(&mut src_opt))
+                .expect("CreateTexture2D(src)");
+        }
+        let src_tex = src_opt.expect("src_tex");
+        let e_fail = HRESULT(0x8000_4005u32 as i32);
+
+        // 1. Producer ReleaseSync(0) failure must NEVER publish the frame, must retire the
+        //    poisoned slot immediately, and must advance to the next healthy slot.
+        let mut ring = DxvaSharedGpuRing::new();
+        let failed = ring.copy_texture_with_sync(
+            &src_tex,
+            0,
+            64,
+            64,
+            &d3d11_prod,
+            |m| acquire_keyed_mutex(m, 0, 50),
+            |_m| Err(e_fail),
+        );
+        assert!(
+            failed.is_none(),
+            "failed ReleaseSync(0) must not publish a SharedGpuTextureFrame"
+        );
+        assert!(
+            ring.slots[0].is_none(),
+            "poisoned slot 0 must be removed from the active ring"
+        );
+        assert_eq!(
+            ring.retired.len(),
+            1,
+            "poisoned slot 0 must be kept alive in retired until session drop"
+        );
+        assert_eq!(ring.next_slot, 1);
+        assert_eq!(ring.generation, 0);
+        assert!(!ring.is_disabled());
+
+        // Next healthy slot succeeds and resets consecutive failure count.
+        let ok1 = ring
+            .copy_texture_with_sync(
+                &src_tex,
+                0,
+                64,
+                64,
+                &d3d11_prod,
+                |m| acquire_keyed_mutex(m, 0, 50),
+                |m| release_keyed_mutex(m, 0),
+            )
+            .expect("slot 1 healthy copy");
+        assert_eq!(ok1.generation, 1);
+        assert_eq!(ring.consecutive_failures, 0);
+
+        // 2. Real cross-device keyed-mutex checks:
+        //    - Releasing an unacquired keyed mutex must fail strictly (`Err`).
+        //    - Holding key 0 on `d3d11_ui` causes real `WAIT_TIMEOUT` on `d3d11_prod`, advancing
+        //      past the stuck slot and retiring it on its second timeout strike.
+        let mut opened_opt: Option<ID3D11Texture2D> = None;
+        unsafe {
+            d3d11_ui
+                .device()
+                .OpenSharedResource(HANDLE(ok1.shared_handle as *mut c_void), &mut opened_opt)
+        }
+        .expect("UI OpenSharedResource");
+        let ui_mutex: IDXGIKeyedMutex = opened_opt.expect("opened").cast().expect("keyed mutex");
+        assert!(
+            release_keyed_mutex(&ui_mutex, 0).is_err(),
+            "ReleaseSync(0) on an unacquired keyed mutex must fail strictly"
+        );
+        assert_eq!(
+            acquire_keyed_mutex(&ui_mutex, 0, 50),
+            KeyedMutexAcquire::Acquired
+        );
+        // Point producer at slot 1 (currently held by UI device).
+        ring.next_slot = 1;
+        let timed_out_1 = ring.copy_texture_with_sync(
+            &src_tex,
+            0,
+            64,
+            64,
+            &d3d11_prod,
+            |m| acquire_keyed_mutex(m, 0, 5),
+            |m| release_keyed_mutex(m, 0),
+        );
+        assert!(timed_out_1.is_none());
+        assert_eq!(ring.next_slot, 2);
+        assert_eq!(
+            ring.slots[1].as_ref().map(|s| s.timeout_strikes),
+            Some(1),
+            "first timeout increments slot strike without immediate retirement"
+        );
+
+        // Healthy frame on slot 2 resets ring-wide consecutive_failures, then hitting stuck slot 1
+        // a second time must STILL retire slot 1!
+        let _ok2 = ring
+            .copy_texture_with_sync(
+                &src_tex,
+                0,
+                64,
+                64,
+                &d3d11_prod,
+                |m| acquire_keyed_mutex(m, 0, 50),
+                |m| release_keyed_mutex(m, 0),
+            )
+            .expect("slot 2 healthy copy");
+        ring.next_slot = 1;
+        let timed_out_2 = ring.copy_texture_with_sync(
+            &src_tex,
+            0,
+            64,
+            64,
+            &d3d11_prod,
+            |m| acquire_keyed_mutex(m, 0, 5),
+            |m| release_keyed_mutex(m, 0),
+        );
+        assert!(timed_out_2.is_none());
+        assert!(
+            ring.slots[1].is_none(),
+            "stuck slot 1 must be retired on second timeout strike"
+        );
+        release_keyed_mutex(&ui_mutex, 0).expect("release held UI mutex");
+
+        // 3. Two consecutive ReleaseSync failures disable the ring permanently for the session.
+        let mut ring2 = DxvaSharedGpuRing::new();
+        assert!(
+            ring2
+                .copy_texture_with_sync(
+                    &src_tex,
+                    0,
+                    64,
+                    64,
+                    &d3d11_prod,
+                    |m| acquire_keyed_mutex(m, 0, 50),
+                    |_m| Err(e_fail),
+                )
+                .is_none()
+        );
+        assert!(!ring2.is_disabled());
+        assert!(
+            ring2
+                .copy_texture_with_sync(
+                    &src_tex,
+                    0,
+                    64,
+                    64,
+                    &d3d11_prod,
+                    |m| acquire_keyed_mutex(m, 0, 50),
+                    |_m| Err(e_fail),
+                )
+                .is_none()
+        );
+        assert!(
+            ring2.is_disabled(),
+            "repeated ReleaseSync failures must disable shared GPU ring for CPU fallback"
+        );
+
+        // 4. Device-lost HRESULT on ReleaseSync immediately disables the ring on first failure.
+        let mut ring3 = DxvaSharedGpuRing::new();
+        assert!(
+            ring3
+                .copy_texture_with_sync(
+                    &src_tex,
+                    0,
+                    64,
+                    64,
+                    &d3d11_prod,
+                    |m| acquire_keyed_mutex(m, 0, 50),
+                    |_m| Err(DXGI_ERROR_DEVICE_REMOVED),
+                )
+                .is_none()
+        );
+        assert!(
+            ring3.is_disabled(),
+            "DXGI_ERROR_DEVICE_REMOVED must immediately disable shared GPU ring"
+        );
+
+        // 5. WAIT_ABANDONED on AcquireSync immediately retires the slot without calling ReleaseSync.
+        let mut ring4 = DxvaSharedGpuRing::new();
+        let mut release_called = false;
+        assert!(
+            ring4
+                .copy_texture_with_sync(
+                    &src_tex,
+                    0,
+                    64,
+                    64,
+                    &d3d11_prod,
+                    |_m| KeyedMutexAcquire::Abandoned,
+                    |_m| {
+                        release_called = true;
+                        Ok(())
+                    },
+                )
+                .is_none()
+        );
+        assert!(!release_called);
+        assert!(ring4.slots[0].is_none());
+        assert_eq!(ring4.retired.len(), 1);
     }
 }

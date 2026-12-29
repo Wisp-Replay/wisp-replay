@@ -6,6 +6,28 @@ use std::path::PathBuf;
 use crate::audio_routing::RemixTrackGain;
 use crate::config::PreviewImage;
 
+/// Zero-copy DXGI shared GPU texture handle (`D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`)
+/// produced directly by the hardware DXVA decoder so the D3D11 UI renderer can sample native
+/// 1080p/1440p/4K frames at up to 160+ FPS with zero CPU readback or PCIe roundtrips.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SharedGpuTextureFrame {
+    /// Process-unique identifier of the owning [`ClipPlayerSession`] so the UI renderer
+    /// immediately evicts stale cached textures when switching clips without a blank frame.
+    pub session_id: u64,
+    /// Process-unique identifier of this shared D3D11 texture slot (prevents cache collisions
+    /// if Windows recycles a legacy DXGI `HANDLE` integer value across sessions or resizes).
+    pub resource_id: u64,
+    /// Legacy DXGI shared resource `HANDLE` (`IDXGIResource::GetSharedHandle`).
+    /// Valid while the owning [`ClipPlayerSession`] remains alive.
+    pub shared_handle: usize,
+    /// Native decoded texture width in pixels.
+    pub width: u32,
+    /// Native decoded texture height in pixels.
+    pub height: u32,
+    /// Monotonic frame generation counter bumped on every written GPU frame.
+    pub generation: u64,
+}
+
 /// Live playback telemetry snapshot polled by the UI while previewing or trimming a clip.
 #[derive(Clone, Debug)]
 pub struct PlayerSnapshot {
@@ -31,6 +53,17 @@ pub trait ClipPlayerSession: Send {
     /// Return `(frame_seq, frame_pts_secs, image)` for the latest decoded RGBA video frame if newer
     /// than `last_seen_seq`, keeping synced timelines locked to the exact displayed video frame.
     fn take_latest_frame(&self, last_seen_seq: u64) -> Option<(u64, f64, PreviewImage)>;
+    /// Enable or disable zero-copy DXGI shared GPU texture output (enabled by the D3D11 UI host;
+    /// disabled automatically if `OpenSharedResource` is unsupported on the UI adapter).
+    fn set_shared_gpu_enabled(&self, _enabled: bool) {}
+    /// Return `(frame_seq, frame_pts_secs, gpu_frame)` for the latest zero-copy GPU texture frame
+    /// if newer than `last_seen_seq`.
+    fn latest_shared_gpu_frame(
+        &self,
+        _last_seen_seq: u64,
+    ) -> Option<(u64, f64, SharedGpuTextureFrame)> {
+        None
+    }
     /// Optionally return a consumed frame's RGBA buffer so the decoder can reuse its allocation on
     /// subsequent frames instead of allocating a fresh multi-megabyte `Vec<u8>` every frame.
     fn recycle_frame_buffer(&self, _rgba: Vec<u8>) {}

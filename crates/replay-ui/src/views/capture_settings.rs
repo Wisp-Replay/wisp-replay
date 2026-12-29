@@ -101,6 +101,9 @@ impl ControlApp {
             let src_short = src_w.min(src_h);
             let res_right_w = if src_short >= 2160 { 276.0 } else { 238.0 };
 
+            let prev_rec_br = self.draft.replay.recommended_bitrate_mbps(src_w, src_h);
+            let was_preset_or_rec = self.draft.replay.bitrate_mbps == prev_rec_br
+                || self.draft.replay.detect_preset() != QualityPreset::Custom;
             let res_now = self.draft.replay.resolution;
             split_setting_row(
                 ui,
@@ -170,6 +173,10 @@ impl ControlApp {
                         .unwrap_or(0);
                     if segmented_group_toned(ui, &mut res_idx, res_labels, btn_w, 24.0) {
                         self.draft.replay.resolution = res_vals[res_idx];
+                        if was_preset_or_rec {
+                            self.draft.replay.bitrate_mbps =
+                                self.draft.replay.recommended_bitrate_mbps(src_w, src_h);
+                        }
                     }
                 },
             );
@@ -201,6 +208,10 @@ impl ControlApp {
                     ) && let Some(&picked) = fps_vals.get(fps_idx)
                     {
                         self.draft.replay.fps = picked;
+                        if was_preset_or_rec {
+                            self.draft.replay.bitrate_mbps =
+                                self.draft.replay.recommended_bitrate_mbps(src_w, src_h);
+                        }
                     }
                 });
             });
@@ -212,21 +223,61 @@ impl ControlApp {
             .changed()
             {
                 self.draft.replay.fps = (fps_f.round() as u32).clamp(15, MAX_TARGET_FPS);
+                if was_preset_or_rec {
+                    self.draft.replay.bitrate_mbps =
+                        self.draft.replay.recommended_bitrate_mbps(src_w, src_h);
+                }
             }
 
             obs_divider(ui);
 
             // ── 4. Bitrate (Mbps) ───────────────────────────────────────────────────
-            field_label(ui, "BITRATE");
+            let (eff_w, eff_h) = self.draft.replay.resolution.resolve_dimensions_for_codec(
+                src_w,
+                src_h,
+                self.draft.replay.codec,
+            );
+            let rec_br = self.draft.replay.recommended_bitrate_mbps(src_w, src_h);
+            let bitrate_low = self.draft.replay.bitrate_mbps < (rec_br * 75) / 100;
+            ui.horizontal(|ui| {
+                field_label(ui, "BITRATE");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.draft.replay.bitrate_mbps != rec_br {
+                        let btn_lbl = format!("Set {rec_br} Mbps");
+                        if sharp_button(ui, &btn_lbl, bitrate_low, vec2(104.0, 22.0)).clicked() {
+                            self.draft.replay.bitrate_mbps = rec_br;
+                        }
+                    }
+                });
+            });
             ui.add_space(4.0);
             let mut br = self.draft.replay.bitrate_mbps as f32;
-            if obs_slider(ui, &mut br, 5.0..=150.0, |v| {
+            if obs_slider(ui, &mut br, 5.0..=200.0, |v| {
                 format!("{} Mbps", v.round() as u32)
             })
             .changed()
             {
-                self.draft.replay.bitrate_mbps = br.round() as u32;
+                self.draft.replay.bitrate_mbps = (br.round() as u32).clamp(1, 200);
             }
+            ui.add_space(4.0);
+            let br_hint = if bitrate_low {
+                format!(
+                    "Low for {eff_w}×{eff_h} at {} FPS ({}). Recommended: {rec_br} Mbps.",
+                    self.draft.replay.fps,
+                    self.draft.replay.codec.label()
+                )
+            } else {
+                format!(
+                    "Recommended for {eff_w}×{eff_h} at {} FPS ({}): {rec_br} Mbps.",
+                    self.draft.replay.fps,
+                    self.draft.replay.codec.label()
+                )
+            };
+            ui.label(
+                RichText::new(br_hint)
+                    .font(FontId::monospace(10.0))
+                    .color(if bitrate_low { AMBER } else { TEXT_LABEL }),
+            );
 
             obs_divider(ui);
 
@@ -671,9 +722,22 @@ impl ControlApp {
                         72.0,
                         24.0,
                     ) {
+                        let (src_w, src_h) = if status.capture_resolution.0 > 0 {
+                            status.capture_resolution
+                        } else if let Some((_, _, mw, mh, _)) = self.monitors.iter().find(|m| m.4) {
+                            (*mw, *mh)
+                        } else {
+                            status.resolution
+                        };
+                        let prev_rec = self.draft.replay.recommended_bitrate_mbps(src_w, src_h);
+                        let follow_rec = self.draft.replay.bitrate_mbps == prev_rec;
                         self.draft.replay.codec = codecs[c_idx];
                         if self.draft.replay.codec == VideoCodec::H264 {
                             self.draft.replay.hdr_10bit = false;
+                        }
+                        if follow_rec {
+                            self.draft.replay.bitrate_mbps =
+                                self.draft.replay.recommended_bitrate_mbps(src_w, src_h);
                         }
                     }
                 },

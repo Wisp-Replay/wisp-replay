@@ -272,6 +272,13 @@ impl VideoEncoder for HardwareVideoEncoder {
         }
     }
 
+    fn flush_pending(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), EncodeError> {
+        match self {
+            Self::DirectNvenc(enc) => enc.flush_pending(out),
+            Self::MediaFoundation(enc) => enc.flush_pending(out),
+        }
+    }
+
     fn finish(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<AvcCodecConfig, EncodeError> {
         match self {
             Self::DirectNvenc(enc) => enc.finish(out),

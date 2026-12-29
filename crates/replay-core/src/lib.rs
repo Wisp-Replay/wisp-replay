@@ -52,6 +52,7 @@ pub use config::{
     ReplaySettings, SettingsError, SmartBitrateQuality, UiThemePreset, UpdateTrack,
     ValorantAutoClipConfig, VideoCodec, default_flat_eq_bands, default_update_track,
     discord_hard_cap_bytes, discord_target_encode_bytes, parse_hotkey_spec, parse_ptt_key_vk,
+    recommended_bitrate_mbps,
 };
 pub use control::{
     Cs2GsiStatus, DEFAULT_TOAST_DURATION_MS, DIAG_SCENARIO_ENV_VAR, DIAG_SCENARIO_ID_MAX_LEN,
@@ -77,7 +78,7 @@ pub use packet::{
     AudioCodecConfig, Av1CodecConfig, AvcCodecConfig, EncodedAudioPacket, EncodedVideoPacket,
     HevcCodecConfig, VideoCodecConfig,
 };
-pub use player::{ClipPlayerSession, PlayerSnapshot};
+pub use player::{ClipPlayerSession, PlayerSnapshot, SharedGpuTextureFrame};
 pub use ringbuf::{
     AudioRingBuffer, BookmarkEntry, BookmarkRing, ClipBookmark, GopClipSnapshot, GopRingBuffer,
     SnapshotPacketMeta, cleanup_stale_ring_cache,

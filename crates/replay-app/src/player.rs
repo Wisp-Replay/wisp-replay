@@ -7,23 +7,29 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use replay_capture::D3d11Context;
 use replay_core::{
-    ClipPlayerSession, HNS_PER_SECOND, PlayerSnapshot, PreviewImage, RemixTrackGain, UiWakeFn,
+    ClipPlayerSession, HNS_PER_SECOND, PlayerSnapshot, PreviewImage, RemixTrackGain,
+    SharedGpuTextureFrame, UiWakeFn,
 };
 use replay_encode::MfGuard;
 use replay_mux::probe_mp4_duration_secs;
 use tracing::{debug, info, warn};
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_OK};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{IDXGIKeyedMutex, IDXGIResource};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
@@ -53,17 +59,38 @@ use windows_core::{Interface, PCWSTR};
 use crate::clip_remix::StreamingLiveMixStems;
 use replay_export::transcode::seek_reader_hns;
 
-/// Maximum preview frame width uploaded to D3D11 (`1280×720` crisp HD for large/theater
-/// playback while keeping DXVA GPU-scaled readback + upload lean).
-const MAX_PREVIEW_WIDTH: u32 = 1280;
-/// Minimum interval between published video frames during continuous playback (~30 FPS UI updates
-/// even when playing 60/120 FPS clips, halving CPU/GPU texture upload & egui repaint load).
-const MIN_PUBLISH_INTERVAL_SECS: f64 = 0.030;
+/// Maximum decoded width on the hardware DXVA path (preserves native 720p/1080p/1440p/4K).
+const MAX_HW_PREVIEW_WIDTH: u32 = 3840;
+/// Maximum preview width on the CPU readback fallback path (preserves native 720p/1080p/1440p
+/// without 720p downscaling blur while capping extreme 4K+ software readback cost).
+const MAX_PREVIEW_WIDTH: u32 = 2560;
 const PLAYER_AUDIO_SR: u32 = 48_000;
 const PLAYER_AUDIO_CH: u16 = 2;
-/// Upper bound on recycled RGBA frame buffer capacity kept across frames (`16 MiB`, well above
-/// `1280x720` RGBA8 = `3.68 MiB` while preventing oversized transient buffers from sticking).
-const MAX_RECYCLED_RGBA_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on recycled RGBA frame buffer capacity kept across frames (`32 MiB`, well above
+/// `2560x1440` RGBA8 = `14.7 MiB` while preventing oversized transient buffers from sticking).
+const MAX_RECYCLED_RGBA_BYTES: usize = 32 * 1024 * 1024;
+static NEXT_SHARED_GPU_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_shared_gpu_id() -> u64 {
+    NEXT_SHARED_GPU_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Strictly acquire a DXGI keyed mutex, verifying raw `HRESULT == S_OK`.
+///
+/// `IDXGIKeyedMutex::AcquireSync` returns `WAIT_TIMEOUT` (`0x00000102`, a positive HRESULT) on
+/// timeout, which `windows::core::Result::is_ok()` treats as `Ok(())`. Checking `S_OK` directly
+/// guarantees a timed-out wait never reads/writes the shared texture or calls `ReleaseSync`.
+fn acquire_keyed_mutex(mutex: &IDXGIKeyedMutex, key: u64, timeout_ms: u32) -> bool {
+    // SAFETY: Standard COM vtable invocation on a live `IDXGIKeyedMutex`.
+    let hr = unsafe {
+        (windows_core::Interface::vtable(mutex).AcquireSync)(
+            windows_core::Interface::as_raw(mutex),
+            key,
+            timeout_ms,
+        )
+    };
+    hr == S_OK
+}
 
 struct SharedPlayerState {
     path: PathBuf,
@@ -84,6 +111,9 @@ struct SharedPlayerState {
     frame_seq: u64,
     latest_frame_pts_secs: f64,
     latest_frame: Option<PreviewImage>,
+    shared_gpu_enabled: bool,
+    force_redecode_paused_frame: bool,
+    latest_shared_gpu: Option<SharedGpuTextureFrame>,
     recycled_rgba: Option<Vec<u8>>,
 }
 
@@ -124,6 +154,9 @@ pub fn open_native_clip_player(
         frame_seq: 0,
         latest_frame_pts_secs: 0.0,
         latest_frame: None,
+        shared_gpu_enabled: false,
+        force_redecode_paused_frame: false,
+        latest_shared_gpu: None,
         recycled_rgba: None,
     }));
     let cvar = Arc::new(Condvar::new());
@@ -194,6 +227,40 @@ impl ClipPlayerSession for NativeClipPlayer {
         if g.frame_seq > last_seen_seq {
             let pts = g.latest_frame_pts_secs;
             g.latest_frame.take().map(|img| (g.frame_seq, pts, img))
+        } else {
+            None
+        }
+    }
+
+    fn set_shared_gpu_enabled(&self, enabled: bool) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let had_shared = g.latest_shared_gpu.take().is_some();
+        g.shared_gpu_enabled = enabled;
+        if !enabled && (had_shared || g.latest_frame.is_none()) && !g.is_playing {
+            // If the UI fell back to CPU preview frames while paused, force an immediate
+            // re-decode at the current timestamp so the paused viewport never goes black.
+            g.force_redecode_paused_frame = true;
+            if g.pending_seek.is_none() {
+                g.pending_seek = Some(g.position_secs);
+            }
+        }
+        self.cvar.notify_all();
+    }
+
+    fn latest_shared_gpu_frame(
+        &self,
+        last_seen_seq: u64,
+    ) -> Option<(u64, f64, SharedGpuTextureFrame)> {
+        let g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.frame_seq > last_seen_seq {
+            let pts = g.latest_frame_pts_secs;
+            g.latest_shared_gpu.map(|f| (g.frame_seq, pts, f))
         } else {
             None
         }
@@ -496,6 +563,8 @@ fn run_player_thread(
     ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
     let _com = ComMtaGuard::enter();
+    crate::win32_util::disable_background_timer_throttling();
+    let hr_timer = crate::win32_util::HighResWaitableTimer::new();
     let _mf = match MfGuard::startup() {
         Ok(g) => g,
         Err(err) => {
@@ -530,11 +599,12 @@ fn run_player_thread(
     }
 
     let mut staging_cache = DxvaStagingCache::default();
+    let mut shared_gpu_ring = DxvaSharedGpuRing::new();
     let mut last_video_pts_hns: Option<i64> = None;
     let mut audio_needs_resync = false;
 
     // Decode & publish frame 0 immediately before signaling ready.
-    if let Ok(Some((pts_s, img))) = decode_video_frame_at_or_after(
+    if let Ok(Some((pts_s, decoded))) = decode_video_frame_at_or_after(
         &opened.reader,
         video_stream_idx,
         0,
@@ -542,10 +612,12 @@ fn run_player_thread(
         opened.out_h,
         opened.stride,
         opened.hw_d3d11.as_ref(),
+        false,
+        &mut shared_gpu_ring,
         &mut staging_cache,
     ) {
         last_video_pts_hns = Some((pts_s * (HNS_PER_SECOND as f64)).round() as i64);
-        publish_frame(&state, &wake, pts_s, img);
+        publish_decoded_frame(&state, &wake, pts_s, decoded);
     }
     let _ = ready_tx.send(Ok(()));
 
@@ -570,6 +642,7 @@ fn run_player_thread(
             stop,
             is_playing,
             pending_seek,
+            force_redecode,
             loop_range,
             volume,
             muted,
@@ -582,6 +655,7 @@ fn run_player_thread(
             while !g.stop
                 && !g.is_playing
                 && g.pending_seek.is_none()
+                && !g.force_redecode_paused_frame
                 && !(g.live_mix_gains.is_some() && matches!(mix_cache, LiveMixCache::Inactive))
                 && !(g.live_mix_gains.is_none() && !matches!(mix_cache, LiveMixCache::Inactive))
             {
@@ -597,10 +671,16 @@ fn run_player_thread(
                     .wait(g)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+            let force_redecode = std::mem::take(&mut g.force_redecode_paused_frame);
+            let pending_seek = g
+                .pending_seek
+                .take()
+                .or_else(|| force_redecode.then_some(g.position_secs));
             (
                 g.stop,
                 g.is_playing,
-                g.pending_seek.take(),
+                pending_seek,
+                force_redecode,
                 g.loop_range,
                 g.volume,
                 g.muted,
@@ -667,8 +747,9 @@ fn run_player_thread(
             mix_cursor = None;
             last_published_pts = -1.0;
             let target_hns = (target_secs.max(0.0) * (HNS_PER_SECOND as f64)).round() as i64;
-            // Skip redundant sub-4 ms no-op seeks while scrubbing.
+            // Skip redundant sub-4 ms no-op seeks while scrubbing (unless forcing a fallback re-decode).
             if !is_playing
+                && !force_redecode
                 && let Some(prev_hns) = last_video_pts_hns
                 && target_hns.abs_diff(prev_hns) <= 40_000
             {
@@ -678,6 +759,7 @@ fn run_player_thread(
             // <= 1.5 s from the current decoded position, decode straight forward (~1 ms/frame)
             // instead of rewinding up to 2 s back to the preceding IDR keyframe!
             let fast_forward_step = !is_playing
+                && !force_redecode
                 && last_video_pts_hns
                     .is_some_and(|prev| target_hns > prev && target_hns - prev <= 15_000_000);
             let seek_ok = if fast_forward_step {
@@ -692,8 +774,14 @@ fn run_player_thread(
                 }
             };
             if seek_ok {
-                refill_recycled_rgba(&state, &mut staging_cache);
-                if let Ok(Some((pts_s, img))) = decode_video_frame_at_or_after(
+                let want_shared_gpu = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .shared_gpu_enabled;
+                if !want_shared_gpu {
+                    refill_recycled_rgba(&state, &mut staging_cache);
+                }
+                if let Ok(Some((pts_s, decoded))) = decode_video_frame_at_or_after(
                     &opened.reader,
                     video_stream_idx,
                     target_hns,
@@ -701,6 +789,8 @@ fn run_player_thread(
                     opened.out_h,
                     opened.stride,
                     opened.hw_d3d11.as_ref(),
+                    want_shared_gpu,
+                    &mut shared_gpu_ring,
                     &mut staging_cache,
                 ) {
                     let landed_hns = (pts_s * (HNS_PER_SECOND as f64)).round() as i64;
@@ -715,7 +805,7 @@ fn run_player_thread(
                         // Defer audio catch-up until playback resumes so paused scrubbing stays instant.
                         audio_needs_resync = audio_stream_idx.is_some();
                     }
-                    publish_frame(&state, &wake, pts_s, img);
+                    publish_decoded_frame(&state, &wake, pts_s, decoded);
                     last_published_pts = pts_s;
                 }
             }
@@ -830,49 +920,69 @@ fn run_player_thread(
                 opened.stride = ns;
             }
 
-            // Pace frame presentation to real wall clock scaled by `playback_speed`
-            // (interruptible immediately on seek/pause/speed-change/stop).
+            // Pace frame presentation to real wall clock scaled by `playback_speed` using a
+            // high-resolution waitable timer so 120–160 FPS playback avoids 15.6 ms sleep jitter
+            // while staying responsive (<= 8 ms wake slice) to seek/pause/speed/stop commands.
             let (anchor_inst, anchor_pts) = *play_anchor.get_or_insert((Instant::now(), pts_secs));
             let target_delta = pts_secs - anchor_pts;
             let wall_delta = target_delta / f64::from(playback_speed);
+            let mut lateness_secs = 0.0_f64;
             if wall_delta > 0.0 && wall_delta < 4.0 {
                 let target_time = anchor_inst + Duration::from_secs_f64(wall_delta);
-                let now = Instant::now();
-                if target_time > now {
-                    let wait_dur = target_time.saturating_duration_since(now);
-                    let g = state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !g.stop
-                        && g.is_playing
-                        && g.pending_seek.is_none()
-                        && (g.playback_speed - playback_speed).abs() <= 0.005
-                    {
-                        let _ = cvar.wait_timeout(g, wait_dur);
+                loop {
+                    let now = Instant::now();
+                    if now >= target_time {
+                        lateness_secs = now.saturating_duration_since(target_time).as_secs_f64();
+                        break;
                     }
+                    let rem = target_time.saturating_duration_since(now);
+                    if rem <= Duration::from_micros(250) {
+                        break;
+                    }
+                    {
+                        let g = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if g.stop
+                            || !g.is_playing
+                            || g.pending_seek.is_some()
+                            || (g.playback_speed - playback_speed).abs() > 0.005
+                        {
+                            break;
+                        }
+                    }
+                    hr_timer.sleep(rem.min(Duration::from_millis(8)));
                 }
             } else if wall_delta.abs() >= 4.0 {
                 play_anchor = Some((Instant::now(), pts_secs));
             }
 
-            // Keep UI texture uploads & repaints at ~30 FPS wall-clock across ALL speeds (`1x`,
-            // `1.5x`, `2x`) while publishing every single 60 FPS video frame during slow-mo
-            // (`0.25x`/`0.5x`) so video and COPE playhead never lag or drift at any speed.
-            let min_pub_pts = MIN_PUBLISH_INTERVAL_SECS * f64::from(playback_speed);
+            // Publish every decoded frame at full native clip cadence (60 / 120 / 144 / 160 FPS).
+            // Only skip a frame copy if decode genuinely falls > 25 ms behind real-time audio so
+            // slow fallback decoders catch up cleanly without stalling playback.
             let should_publish = last_published_pts < 0.0
                 || pts_secs < last_published_pts
-                || (pts_secs - last_published_pts) >= min_pub_pts;
+                || lateness_secs < 0.025
+                || (pts_secs - last_published_pts) >= 0.016 * f64::from(playback_speed);
             if should_publish {
-                refill_recycled_rgba(&state, &mut staging_cache);
-                if let Some(img) = sample_to_preview(
+                let want_shared_gpu = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .shared_gpu_enabled;
+                if !want_shared_gpu {
+                    refill_recycled_rgba(&state, &mut staging_cache);
+                }
+                if let Some(decoded) = sample_to_decoded_frame(
                     &sample,
                     opened.out_w,
                     opened.out_h,
                     opened.stride,
                     opened.hw_d3d11.as_ref(),
+                    want_shared_gpu,
+                    &mut shared_gpu_ring,
                     &mut staging_cache,
                 ) {
-                    publish_frame(&state, &wake, pts_secs, img);
+                    publish_decoded_frame(&state, &wake, pts_secs, decoded);
                     last_published_pts = pts_secs;
                 }
             }
@@ -978,21 +1088,197 @@ fn init_dxva_device_manager() -> Option<(D3d11Context, IMFDXGIDeviceManager)> {
     Some((d3d11, mgr))
 }
 
-fn compute_preview_dims(w: u32, h: u32) -> (u32, u32) {
-    if w <= MAX_PREVIEW_WIDTH || w == 0 || h == 0 {
+enum DecodedPlayerFrame {
+    SharedGpu(SharedGpuTextureFrame),
+    CpuRgba(PreviewImage),
+}
+
+struct SharedGpuSlot {
+    tex: ID3D11Texture2D,
+    mutex: IDXGIKeyedMutex,
+    resource_id: u64,
+    shared_handle: usize,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+
+const SHARED_GPU_RING_SLOTS: usize = 3;
+
+struct DxvaSharedGpuRing {
+    session_id: u64,
+    slots: [Option<SharedGpuSlot>; SHARED_GPU_RING_SLOTS],
+    /// Keeps replaced slots alive until session drop so an in-flight UI `OpenSharedResource`
+    /// never races with a mid-stream resolution change.
+    retired: Vec<SharedGpuSlot>,
+    next_slot: usize,
+    generation: u64,
+}
+
+impl DxvaSharedGpuRing {
+    fn new() -> Self {
+        Self {
+            session_id: next_shared_gpu_id(),
+            slots: [None, None, None],
+            retired: Vec::new(),
+            next_slot: 0,
+            generation: 0,
+        }
+    }
+
+    fn copy_sample(
+        &mut self,
+        sample: &IMFSample,
+        fallback_w: u32,
+        fallback_h: u32,
+        d3d11: &D3d11Context,
+    ) -> Option<SharedGpuTextureFrame> {
+        let media_buf = unsafe { sample.GetBufferByIndex(0) }.ok()?;
+        let dxgi_buf: IMFDXGIBuffer = media_buf.cast().ok()?;
+        let mut src_tex_opt: Option<ID3D11Texture2D> = None;
+        unsafe {
+            dxgi_buf.GetResource(
+                &ID3D11Texture2D::IID,
+                (&mut src_tex_opt as *mut Option<ID3D11Texture2D>).cast(),
+            )
+        }
+        .ok()?;
+        let src_tex = src_tex_opt?;
+        let subresource = unsafe { dxgi_buf.GetSubresourceIndex() }.unwrap_or(0);
+
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_tex.GetDesc(&mut src_desc) };
+        if src_desc.Width == 0 || src_desc.Height == 0 {
+            return None;
+        }
+        if src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            && src_desc.Format != DXGI_FORMAT_B8G8R8X8_UNORM
+        {
+            return None;
+        }
+        let eff_w = if fallback_w > 0 {
+            fallback_w.min(src_desc.Width)
+        } else {
+            src_desc.Width
+        };
+        let eff_h = if fallback_h > 0 {
+            fallback_h.min(src_desc.Height)
+        } else {
+            src_desc.Height
+        };
+
+        let slot_idx = self.next_slot % SHARED_GPU_RING_SLOTS;
+        let need_new = match self.slots[slot_idx].as_ref() {
+            Some(s) => s.width != eff_w || s.height != eff_h || s.format != src_desc.Format,
+            None => true,
+        };
+        if need_new {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: eff_w,
+                Height: eff_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: src_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe {
+                d3d11
+                    .device()
+                    .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+            }
+            .ok()?;
+            let tex = tex_opt?;
+            let dxgi_res: IDXGIResource = tex.cast().ok()?;
+            let handle = unsafe { dxgi_res.GetSharedHandle() }.ok()?;
+            if handle.is_invalid() || handle.0.is_null() {
+                return None;
+            }
+            let mutex: IDXGIKeyedMutex = tex.cast().ok()?;
+            let new_slot = SharedGpuSlot {
+                tex,
+                mutex,
+                resource_id: next_shared_gpu_id(),
+                shared_handle: handle.0 as usize,
+                width: eff_w,
+                height: eff_h,
+                format: src_desc.Format,
+            };
+            if let Some(old) = self.slots[slot_idx].replace(new_slot) {
+                if self.retired.len() >= 6 {
+                    self.retired.remove(0);
+                }
+                self.retired.push(old);
+            }
+        }
+
+        let slot = self.slots[slot_idx].as_ref()?;
+        // Key 0 is the steady ready state; acquire with strict `S_OK` verification, GPU-copy exact
+        // active rect, and release key 0 (which flushes the producer context for GPU coherence).
+        if !acquire_keyed_mutex(&slot.mutex, 0, 50) {
+            return None;
+        }
+        let copy_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: eff_w,
+            bottom: eff_h,
+            back: 1,
+        };
+        unsafe {
+            d3d11.immediate_context().CopySubresourceRegion(
+                &slot.tex,
+                0,
+                0,
+                0,
+                0,
+                &src_tex,
+                subresource,
+                Some(&copy_box),
+            );
+            let _ = slot.mutex.ReleaseSync(0);
+        }
+
+        self.next_slot = (slot_idx + 1) % SHARED_GPU_RING_SLOTS;
+        self.generation = self.generation.wrapping_add(1);
+        Some(SharedGpuTextureFrame {
+            session_id: self.session_id,
+            resource_id: slot.resource_id,
+            shared_handle: slot.shared_handle,
+            width: eff_w,
+            height: eff_h,
+            generation: self.generation,
+        })
+    }
+}
+
+fn compute_preview_dims_with_cap(w: u32, h: u32, max_width: u32) -> (u32, u32) {
+    if w <= max_width || w == 0 || h == 0 {
         return (w, h);
     }
-    let scale = (MAX_PREVIEW_WIDTH as f64) / (w as f64);
-    let dst_w = MAX_PREVIEW_WIDTH & !1;
+    let scale = (max_width as f64) / (w as f64);
+    let dst_w = max_width & !1;
     let dst_h = (((h as f64 * scale).round() as u32).max(2) + 1) & !1;
     (dst_w, dst_h)
 }
 
-fn publish_frame(
+fn compute_preview_dims(w: u32, h: u32) -> (u32, u32) {
+    compute_preview_dims_with_cap(w, h, MAX_PREVIEW_WIDTH)
+}
+
+fn publish_decoded_frame(
     state: &Arc<Mutex<SharedPlayerState>>,
     wake: &Option<UiWakeFn>,
     pts_secs: f64,
-    img: PreviewImage,
+    frame: DecodedPlayerFrame,
 ) {
     {
         let mut g = state
@@ -1001,10 +1287,23 @@ fn publish_frame(
         let clamped = pts_secs.clamp(0.0, g.duration_secs.max(pts_secs));
         g.position_secs = clamped;
         g.latest_frame_pts_secs = clamped;
-        if let Some(dropped) = g.latest_frame.replace(img)
-            && dropped.rgba.capacity() <= MAX_RECYCLED_RGBA_BYTES
-        {
-            g.recycled_rgba = Some(dropped.rgba);
+        match frame {
+            DecodedPlayerFrame::SharedGpu(gpu) => {
+                g.latest_shared_gpu = Some(gpu);
+                if let Some(dropped) = g.latest_frame.take()
+                    && dropped.rgba.capacity() <= MAX_RECYCLED_RGBA_BYTES
+                {
+                    g.recycled_rgba = Some(dropped.rgba);
+                }
+            }
+            DecodedPlayerFrame::CpuRgba(img) => {
+                g.latest_shared_gpu = None;
+                if let Some(dropped) = g.latest_frame.replace(img)
+                    && dropped.rgba.capacity() <= MAX_RECYCLED_RGBA_BYTES
+                {
+                    g.recycled_rgba = Some(dropped.rgba);
+                }
+            }
         }
         g.frame_seq = g.frame_seq.wrapping_add(1);
     }
@@ -1079,7 +1378,15 @@ fn open_source_reader_inner(
     }
 
     let (native_w, native_h) = read_native_video_size(&reader, actual_video_idx).unwrap_or((0, 0));
-    let (target_w, target_h) = compute_preview_dims(native_w, native_h);
+    let (target_w, target_h) = compute_preview_dims_with_cap(
+        native_w,
+        native_h,
+        if use_hw {
+            MAX_HW_PREVIEW_WIDTH
+        } else {
+            MAX_PREVIEW_WIDTH
+        },
+    );
 
     // Configure video stream -> RGB32 (hardware DXVA NVDEC + GPU NV12->RGB32 + GPU scaling when active).
     let mut configured = false;
@@ -1284,8 +1591,10 @@ fn decode_video_frame_at_or_after(
     height: u32,
     stride: i32,
     hw_d3d11: Option<&D3d11Context>,
+    want_shared_gpu: bool,
+    shared_gpu_ring: &mut DxvaSharedGpuRing,
     staging_cache: &mut DxvaStagingCache,
-) -> Result<Option<(f64, PreviewImage)>, String> {
+) -> Result<Option<(f64, DecodedPlayerFrame)>, String> {
     let mut last_sample: Option<(i64, IMFSample)> = None;
     let tolerance_hns = 80_000_i64; // 8 ms (~half a 60 FPS frame for frame-accurate scrubbing)
     for _ in 0..400 {
@@ -1319,12 +1628,20 @@ fn decode_video_frame_at_or_after(
     let Some((ts_hns, sample)) = last_sample else {
         return Ok(None);
     };
-    let Some(img) = sample_to_preview(&sample, width, height, stride, hw_d3d11, staging_cache)
-    else {
+    let Some(decoded) = sample_to_decoded_frame(
+        &sample,
+        width,
+        height,
+        stride,
+        hw_d3d11,
+        want_shared_gpu,
+        shared_gpu_ring,
+        staging_cache,
+    ) else {
         return Ok(None);
     };
     let pts_s = (ts_hns.max(0) as f64) / (HNS_PER_SECOND as f64);
-    Ok(Some((pts_s, img)))
+    Ok(Some((pts_s, decoded)))
 }
 
 /// Discard stale post-keyframe audio packets before `landed_video_hns` after a seek so resumed
@@ -1359,6 +1676,29 @@ fn drain_audio_stream_to_pts(
             break;
         }
     }
+}
+
+/// Convert a decoded Media Foundation RGB32 sample either to a zero-copy DXGI shared GPU texture
+/// (`want_shared_gpu == true` with hardware DXVA decode) or to an RGBA [`PreviewImage`] fallback.
+#[allow(clippy::too_many_arguments)]
+fn sample_to_decoded_frame(
+    sample: &IMFSample,
+    width: u32,
+    height: u32,
+    stride: i32,
+    hw_d3d11: Option<&D3d11Context>,
+    want_shared_gpu: bool,
+    shared_gpu_ring: &mut DxvaSharedGpuRing,
+    staging_cache: &mut DxvaStagingCache,
+) -> Option<DecodedPlayerFrame> {
+    if want_shared_gpu
+        && let Some(d3d11) = hw_d3d11
+        && let Some(gpu) = shared_gpu_ring.copy_sample(sample, width, height, d3d11)
+    {
+        return Some(DecodedPlayerFrame::SharedGpu(gpu));
+    }
+    sample_to_preview(sample, width, height, stride, hw_d3d11, staging_cache)
+        .map(DecodedPlayerFrame::CpuRgba)
 }
 
 /// Convert a decoded Media Foundation RGB32 sample to an RGBA [`PreviewImage`].
@@ -1682,9 +2022,9 @@ mod tests {
             ]
         );
 
-        // 2. Downscaled path (> MAX_PREVIEW_WIDTH = 1280): verify cached x_map matches exact
-        // integer nearest-neighbor formula pixel-for-pixel across rows.
-        let (w, h) = (1920_u32, 4_u32);
+        // 2. Downscaled path (> MAX_PREVIEW_WIDTH = 2560): verify cached x_map matches exact
+        // integer formula pixel-for-pixel across rows.
+        let (w, h) = (MAX_PREVIEW_WIDTH + 640, 4_u32);
         let stride = (w as usize) * 4 + 16; // include row padding
         let mut wide = vec![0_u8; stride * (h as usize)];
         for y in 0..h as usize {
@@ -2035,6 +2375,248 @@ mod tests {
             "expected loud MasterMix tone (> -15 dBFS), got {rms_db:.1} dBFS"
         );
 
+        let _ = std::fs::remove_file(&mp4_path);
+    }
+
+    #[test]
+    fn shared_gpu_zero_copy_player_opens_across_d3d11_devices_and_recovers_on_paused_fallback() {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
+
+        let Ok(d3d11_enc) = D3d11Context::new_for_monitor(None) else {
+            return;
+        };
+        // Simulate a completely separate UI D3D11 device (like `D3d11EguiRenderer`).
+        let Ok(d3d11_ui) = D3d11Context::new_for_monitor(None) else {
+            return;
+        };
+
+        // Encode a real 1920x1080 @ 160 FPS H.264 clip (80 frames = 0.5s) with a distinct BGRA color.
+        let (w, h, fps) = (1920_u32, 1080_u32, 160_u32);
+        let src_bgra = [210_u8, 110, 40, 255]; // B=210, G=110, R=40
+        let mut pixels = vec![0_u8; (w * h * 4) as usize];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&src_bgra);
+        }
+        let tex_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut bgra_opt: Option<ID3D11Texture2D> = None;
+        unsafe {
+            d3d11_enc
+                .device()
+                .CreateTexture2D(&tex_desc, Some(&init), Some(&mut bgra_opt))
+                .expect("CreateTexture2D(1080p)");
+        }
+        let bgra = bgra_opt.expect("bgra 1080p");
+        let settings = ReplaySettings {
+            codec: VideoCodec::H264,
+            fps,
+            bitrate_mbps: 24,
+            gop_secs: 1,
+            ..Default::default()
+        };
+        let Ok(mut enc) = HardwareVideoEncoder::new(&d3d11_enc, w, h, true, &settings) else {
+            return;
+        };
+        let mut conv = replay_capture::GpuColorConverter::new(&d3d11_enc, w, h, fps).expect("conv");
+        let dur = HNS_PER_SECOND / i64::from(fps);
+        let mut pkts = Vec::new();
+        for i in 0..80_i64 {
+            let inp = if enc.accepts_bgra_directly() {
+                bgra.clone()
+            } else {
+                conv.convert_bgra_to_nv12_for_frame(&bgra, i as u64)
+                    .expect("nv12")
+            };
+            enc.submit_texture(&inp, QpcTimestamp::from_hns(i * dur), dur)
+                .expect("submit 1080p160");
+            enc.drain_packets(&mut pkts).expect("drain");
+        }
+        let _ = enc.finish(&mut pkts);
+        let Some(vcfg) = enc.video_codec_config() else {
+            return;
+        };
+
+        let mp4_path = std::env::temp_dir().join(format!(
+            "wisp_shared_gpu_1080p160_test_{}.mp4",
+            std::process::id()
+        ));
+        write_video_av_mp4_tracks_file(&mp4_path, &vcfg, &pkts, &[]).expect("mux 1080p160");
+
+        let session = open_native_clip_player(&mp4_path, None).expect("open player");
+        let (seq0, _pts0, frame0) = session.take_latest_frame(0).expect("initial frame 0");
+        assert_eq!(
+            (frame0.width, frame0.height),
+            (w, h),
+            "initial frame must preserve full native 1080p resolution (no 720p cap)"
+        );
+
+        // Enable zero-copy shared GPU path, start playback, and count published GPU frames.
+        session.set_shared_gpu_enabled(true);
+        session.set_playing(true);
+
+        let mut last_seq = seq0;
+        let mut shared_frames_seen = 0_u32;
+        let mut last_gpu: Option<SharedGpuTextureFrame> = None;
+        let play_start = Instant::now();
+        while play_start.elapsed() < Duration::from_millis(450) {
+            if let Some((seq, _pts, gpu)) = session.latest_shared_gpu_frame(last_seq) {
+                assert_eq!(
+                    (gpu.width, gpu.height),
+                    (w, h),
+                    "shared GPU frame must be native 1080p"
+                );
+                assert_ne!(gpu.session_id, 0);
+                assert_ne!(gpu.resource_id, 0);
+                assert_ne!(gpu.shared_handle, 0);
+                last_seq = seq;
+                last_gpu = Some(gpu);
+                shared_frames_seen += 1;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Pause while holding the last shared GPU frame.
+        session.set_playing(false);
+        thread::sleep(Duration::from_millis(30));
+        if let Some((seq, _pts, gpu)) = session.latest_shared_gpu_frame(last_seq) {
+            last_seq = seq;
+            last_gpu = Some(gpu);
+            shared_frames_seen += 1;
+        }
+
+        if let Some(gpu) = last_gpu {
+            // Must publish well above the old 30 FPS throttle (0.45s @ 30 FPS <= 13 frames).
+            assert!(
+                shared_frames_seen >= 20,
+                "expected high-FPS zero-copy GPU delivery (>30 FPS), got {shared_frames_seen} frames in 450 ms"
+            );
+
+            // Open the shared handle on our independent UI D3D11 device, verify SRV + KeyedMutex + actual pixel color!
+            let mut opened_tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe {
+                d3d11_ui.device().OpenSharedResource(
+                    HANDLE(gpu.shared_handle as *mut c_void),
+                    &mut opened_tex_opt,
+                )
+            }
+            .expect("UI D3D11 device must open DXGI shared handle");
+            let opened_tex = opened_tex_opt.expect("opened shared texture");
+            let ui_mutex: IDXGIKeyedMutex = opened_tex.cast().expect("IDXGIKeyedMutex");
+            let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+            unsafe {
+                d3d11_ui
+                    .device()
+                    .CreateShaderResourceView(&opened_tex, None, Some(&mut srv_opt))
+            }
+            .expect("CreateShaderResourceView on shared texture");
+            assert!(srv_opt.is_some());
+
+            let mut opened_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { opened_tex.GetDesc(&mut opened_desc) };
+            assert_eq!((opened_desc.Width, opened_desc.Height), (w, h));
+            eprintln!(
+                "SHARED GPU CHECK: frames={shared_frames_seen} fmt={:?} size={}x{}",
+                opened_desc.Format, opened_desc.Width, opened_desc.Height
+            );
+
+            // Read center pixel via staging texture on `d3d11_ui` under KeyedMutex to prove GPU coherence!
+            let stg_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: opened_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut stg_opt: Option<ID3D11Texture2D> = None;
+            unsafe {
+                d3d11_ui
+                    .device()
+                    .CreateTexture2D(&stg_desc, None, Some(&mut stg_opt))
+            }
+            .expect("CreateTexture2D(staging)");
+            let stg = stg_opt.expect("staging");
+            assert!(
+                acquire_keyed_mutex(&ui_mutex, 0, 200),
+                "UI device must acquire DXGI keyed mutex with exact S_OK"
+            );
+            unsafe {
+                d3d11_ui.immediate_context().CopyResource(&stg, &opened_tex);
+                ui_mutex.ReleaseSync(0).expect("ReleaseSync(0)");
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                d3d11_ui
+                    .immediate_context()
+                    .Map(&stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            }
+            .expect("Map(staging)");
+            let row_pitch = mapped.RowPitch as usize;
+            let center_off = (h as usize / 2) * row_pitch + (w as usize / 2) * 4;
+            let px = unsafe {
+                let base = mapped.pData.cast::<u8>();
+                [
+                    *base.add(center_off),
+                    *base.add(center_off + 1),
+                    *base.add(center_off + 2),
+                ]
+            };
+            unsafe { d3d11_ui.immediate_context().Unmap(&stg, 0) };
+            assert!(
+                px[0].abs_diff(src_bgra[0]) <= 20
+                    && px[1].abs_diff(src_bgra[1]) <= 20
+                    && px[2].abs_diff(src_bgra[2]) <= 20,
+                "cross-device shared GPU texture pixel {:?} drifted from encoded BGRA {:?}",
+                px,
+                &src_bgra[..3]
+            );
+
+            // Simulate `on_shared_video_failed()` while PAUSED: player MUST immediately re-decode
+            // the current paused frame onto CPU RGBA so the viewport never stays black.
+            session.set_shared_gpu_enabled(false);
+            let fb_start = Instant::now();
+            let mut recovered = None;
+            while fb_start.elapsed() < Duration::from_secs(2) {
+                if let Some((seq, _pts, img)) = session.take_latest_frame(last_seq) {
+                    recovered = Some((seq, img));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let (rec_seq, rec_img) =
+                recovered.expect("paused fallback to CPU RGBA must immediately republish a frame");
+            assert!(rec_seq > last_seq);
+            assert_eq!((rec_img.width, rec_img.height), (w, h));
+        }
+
+        drop(session);
         let _ = std::fs::remove_file(&mp4_path);
     }
 }

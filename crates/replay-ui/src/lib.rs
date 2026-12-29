@@ -31,10 +31,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 pub use d3d11_host::UiHostError;
-use d3d11_host::{D3d11EguiApp, WindowConfig, run_d3d11_window};
+use d3d11_host::{D3d11EguiApp, SHARED_VIDEO_TEXTURE_ID, WindowConfig, run_d3d11_window};
 use egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Frame, Key, Layout, Margin, Rect,
-    RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand, pos2, vec2,
+    RichText, Sense, Stroke, TextureHandle, TextureId, TextureOptions, Vec2, ViewportCommand, pos2,
+    vec2,
 };
 use replay_core::{
     AccountAddonSnapshot, AccountAddonState, AppConfig, AudioDeviceInfo, AudioProfilePreset,
@@ -46,13 +47,14 @@ use replay_core::{
     MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT, MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS,
     MIN_SHORT_CLIP_SECS, MicChannelMode, MicDspPreset, MicInputMode, MixerChannelId,
     NoiseSuppressionMode, NotificationPosition, OutputResolution, PreviewImage, QualityPreset,
-    ReleaseSummaryEntry, RemixTrackGain, RemoteControlStatus, RunningAudioApp, SmartBitrateQuality,
-    SourceConfidence, SubmixBus, TelemetryLevel, ToastAction, ToastMessage, ToastTone,
-    UiThemePreset, UiWakeFn, UpdateTrack, UpdaterPhase, UpdaterStatusSnapshot, VideoCodec,
-    Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState, audio_manifest_sidecar_path,
-    compute_clips_folder_usage, default_flat_eq_bands, detect_game_from_executable,
-    detect_game_from_text, discord_hard_cap_bytes, format_mm_ss, parse_hotkey_spec,
-    parse_ptt_key_vk, preview_storage_retention, run_storage_retention, unique_derived_clip_path,
+    ReleaseSummaryEntry, RemixTrackGain, RemoteControlStatus, RunningAudioApp,
+    SharedGpuTextureFrame, SmartBitrateQuality, SourceConfidence, SubmixBus, TelemetryLevel,
+    ToastAction, ToastMessage, ToastTone, UiThemePreset, UiWakeFn, UpdateTrack, UpdaterPhase,
+    UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
+    audio_manifest_sidecar_path, compute_clips_folder_usage, default_flat_eq_bands,
+    detect_game_from_executable, detect_game_from_text, discord_hard_cap_bytes, format_mm_ss,
+    parse_hotkey_spec, parse_ptt_key_vk, preview_storage_retention, run_storage_retention,
+    unique_derived_clip_path,
 };
 use serde::Deserialize;
 
@@ -418,6 +420,8 @@ struct ActiveClipPreview {
     bookmarks: Vec<ClipBookmark>,
     session: Box<dyn ClipPlayerSession>,
     texture: Option<TextureHandle>,
+    shared_gpu_enabled: bool,
+    shared_gpu_frame: Option<SharedGpuTextureFrame>,
     last_frame_seq: u64,
     /// Exact video PTS (seconds) of the GPU frame currently held in `texture`, so synced COPE
     /// playback stays 100% locked to the visible video frame across all speeds (`0.25x..2x`).
@@ -1524,6 +1528,7 @@ impl ControlApp {
         let _ = self.probe_clip_audio_cached(&path);
         match (self.callbacks.on_open_clip_player)(&path, Some(Arc::clone(&self.ui_wake))) {
             Ok(session) => {
+                session.set_shared_gpu_enabled(true);
                 if autoplay {
                     session.set_playing(true);
                 }
@@ -1533,6 +1538,8 @@ impl ControlApp {
                     bookmarks,
                     session,
                     texture: None,
+                    shared_gpu_enabled: true,
+                    shared_gpu_frame: None,
                     last_frame_seq: 0,
                     displayed_pts_secs: 0.0,
                     scrub_pts_secs: None,
@@ -1553,9 +1560,21 @@ impl ControlApp {
         let Some(ref mut preview) = self.active_preview else {
             return;
         };
+        if preview.shared_gpu_enabled
+            && let Some((seq, pts, gpu)) = preview
+                .session
+                .latest_shared_gpu_frame(preview.last_frame_seq)
+        {
+            preview.last_frame_seq = seq;
+            preview.displayed_pts_secs = pts;
+            preview.shared_gpu_frame = Some(gpu);
+            preview.texture = None;
+            return;
+        }
         if let Some((seq, pts, img)) = preview.session.take_latest_frame(preview.last_frame_seq) {
             preview.last_frame_seq = seq;
             preview.displayed_pts_secs = pts;
+            preview.shared_gpu_frame = None;
             let ci = ColorImage::from_rgba_unmultiplied(
                 [img.width as usize, img.height as usize],
                 &img.rgba,
@@ -1654,6 +1673,21 @@ impl ControlApp {
 impl D3d11EguiApp for ControlApp {
     fn clear_color(&self) -> [f32; 4] {
         [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0]
+    }
+
+    fn shared_video_frame(&self) -> Option<SharedGpuTextureFrame> {
+        self.active_preview
+            .as_ref()
+            .filter(|p| p.shared_gpu_enabled)
+            .and_then(|p| p.shared_gpu_frame)
+    }
+
+    fn on_shared_video_failed(&mut self) {
+        if let Some(ref mut preview) = self.active_preview {
+            preview.shared_gpu_enabled = false;
+            preview.shared_gpu_frame = None;
+            preview.session.set_shared_gpu_enabled(false);
+        }
     }
 
     fn should_exit(&self) -> bool {
@@ -1828,8 +1862,8 @@ impl D3d11EguiApp for ControlApp {
             let repaint_interval = if export_busy || remix_busy {
                 Some(Duration::from_millis(100))
             } else if preview_playing {
-                // `player.rs` wakes the UI directly on every new ~30 FPS decoded frame; keep only
-                // a gentle 120 ms fallback so we never double-fire repaints mid-frame.
+                // `player.rs` wakes the UI directly on every newly decoded frame at native clip
+                // cadence; keep only a gentle 120 ms fallback so we never double-fire repaints.
                 Some(Duration::from_millis(120))
             } else if async_loading {
                 Some(Duration::from_millis(150))

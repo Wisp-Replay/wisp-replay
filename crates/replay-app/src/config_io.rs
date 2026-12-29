@@ -220,11 +220,12 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use replay_core::{CaptureTarget, MicInputMode, RateControlMode};
+    use replay_core::{CaptureTarget, MicChannelMode, MicInputMode, RateControlMode};
 
     #[test]
     fn config_toml_roundtrip_preserves_custom_preset() {
         let mut cfg = AppConfig::default();
+        assert_eq!(cfg.mic_channel_mode, MicChannelMode::Mono);
         cfg.replay.lookback_secs = 90;
         cfg.replay.bitrate_mbps = 35;
         cfg.replay.fps = 60;
@@ -236,11 +237,16 @@ mod tests {
         cfg.mic_ptt_key = "Mouse4".into();
         cfg.mic_volume_pct = 90;
         cfg.mic_boost_pct = 25;
+        cfg.mic_channel_mode = MicChannelMode::Left;
 
         let text = toml::to_string_pretty(&cfg).expect("serialize");
         let parsed: AppConfig = toml::from_str(&text).expect("deserialize");
         assert_eq!(parsed, cfg);
         assert!(parsed.validate().is_ok());
+
+        // Existing configs without `mic_channel_mode` default cleanly to `Mono`.
+        let legacy_toml: AppConfig = toml::from_str("mic_volume_pct = 80\n").expect("legacy toml");
+        assert_eq!(legacy_toml.mic_channel_mode, MicChannelMode::Mono);
     }
 
     #[test]

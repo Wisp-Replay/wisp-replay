@@ -295,6 +295,45 @@ impl ControlApp {
 
                 obs_divider(ui);
 
+                // Input Channel routing row (centers 1-sided audio interface inputs by default)
+                ui.horizontal(|ui| {
+                    field_label_tip(
+                        ui,
+                        "INPUT CHANNELS",
+                        "Mono centers 1-sided XLR/interface mics in both ears. Pick Left or Right to isolate one input, or Stereo for dual-capsule mics.",
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let ch_modes = [
+                            MicChannelMode::Mono,
+                            MicChannelMode::Left,
+                            MicChannelMode::Right,
+                            MicChannelMode::Stereo,
+                        ];
+                        let mut ch_idx = ch_modes
+                            .iter()
+                            .position(|&m| m == self.draft.mic_channel_mode)
+                            .unwrap_or(0);
+                        if segmented_group_toned(
+                            ui,
+                            &mut ch_idx,
+                            &[
+                                ("MONO", SegmentTone::Emerald),
+                                ("LEFT", SegmentTone::Indigo),
+                                ("RIGHT", SegmentTone::Indigo),
+                                ("STEREO", SegmentTone::Indigo),
+                            ],
+                            58.0,
+                            24.0,
+                        ) {
+                            self.draft.mic_channel_mode = ch_modes[ch_idx];
+                            self.push_live_audio_mix();
+                            self.commit_config_now(None);
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
                 // Noise Suppression row (Built-in Gate + pure-Rust RNNoise neural denoiser)
                 ui.horizontal(|ui| {
                     field_label_tip(

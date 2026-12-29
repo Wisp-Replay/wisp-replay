@@ -46,11 +46,11 @@ pub use config::{
     DISK_CACHE_RECOMMENDED_MIN_LOOKBACK_SECS, EqBandConfig, HotkeySpec, MAX_DISCORD_SHARE_MAX_MB,
     MAX_LONG_CLIP_SECS, MAX_LOOKBACK_SECS, MAX_SHORT_CLIP_SECS, MAX_TARGET_FPS, MIN_CS2_GSI_PORT,
     MIN_DISCORD_SHARE_MAX_MB, MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS, MIN_SHORT_CLIP_SECS,
-    MicDspConfig, MicDspPreset, MicInputMode, NoiseSuppressionMode, NotificationPosition,
-    OutputResolution, PreviewImage, QualityPreset, RateControlMode, ReplaySettings, SettingsError,
-    SmartBitrateQuality, UiThemePreset, UpdateTrack, ValorantAutoClipConfig, VideoCodec,
-    default_flat_eq_bands, default_update_track, discord_hard_cap_bytes,
-    discord_target_encode_bytes, parse_hotkey_spec, parse_ptt_key_vk,
+    MicChannelMode, MicDspConfig, MicDspPreset, MicInputMode, NoiseSuppressionMode,
+    NotificationPosition, OutputResolution, PreviewImage, QualityPreset, RateControlMode,
+    ReplaySettings, SettingsError, SmartBitrateQuality, UiThemePreset, UpdateTrack,
+    ValorantAutoClipConfig, VideoCodec, default_flat_eq_bands, default_update_track,
+    discord_hard_cap_bytes, discord_target_encode_bytes, parse_hotkey_spec, parse_ptt_key_vk,
 };
 pub use control::{
     Cs2GsiStatus, DEFAULT_TOAST_DURATION_MS, DIAG_SCENARIO_ENV_VAR, DIAG_SCENARIO_ID_MAX_LEN,

@@ -76,11 +76,13 @@ impl ControlApp {
                             clip_name,
                             file_size_bytes,
                             range_secs,
+                            remix_config,
                             ..
                         } = &modal.target;
                         let clip_name = clip_name.as_str();
                         let file_size_bytes = *file_size_bytes;
                         let range_secs = *range_secs;
+                        let has_custom_remix = remix_config.is_some();
 
                         Frame::NONE
                             .fill(BG_CELL)
@@ -114,7 +116,7 @@ impl ControlApp {
                                 if let Some((s, e)) = range_secs {
                                     let dur = (e - s).max(0.0);
                                     let tag = format!(
-                                        "TRIMMED CUT · {} → {} ({:.1}s)",
+                                        "Trimmed cut {} to {} ({:.1}s)",
                                         format_mm_ss_tenths(s as f32),
                                         format_mm_ss_tenths(e as f32),
                                         dur
@@ -123,6 +125,13 @@ impl ControlApp {
                                         RichText::new(tag)
                                             .font(FontId::monospace(9.5))
                                             .color(CYAN),
+                                    );
+                                }
+                                if has_custom_remix {
+                                    ui.label(
+                                        RichText::new("Custom multi-track audio mix applied")
+                                            .font(FontId::monospace(9.5))
+                                            .color(EMERALD),
                                     );
                                 }
                             });
@@ -347,6 +356,8 @@ impl ControlApp {
             let DiscordShareModalTarget::Clip {
                 clip_path,
                 range_secs,
+                remix_config,
+                remix_uncategorized_ack,
                 ..
             } = confirmed.target;
             self.start_discord_share(DiscordShareRequest {
@@ -354,6 +365,8 @@ impl ControlApp {
                 range_secs,
                 max_mb: confirmed.max_mb,
                 keep_original_codec: confirmed.keep_original_codec,
+                remix_config,
+                remix_uncategorized_ack,
             });
         }
     }

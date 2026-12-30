@@ -6040,10 +6040,9 @@ mod tests {
         assert_eq!(probe.uncategorized_processes, vec!["unknown_notifier.exe"]);
 
         let muted_voice = RemixTrackGain {
-            label: "VoiceChat".into(),
             gain_pct: 0,
             muted: true,
-            solo: false,
+            ..RemixTrackGain::unity("VoiceChat")
         };
         // Without acknowledging uncategorized loss, selective remix MUST be blocked.
         let remix_out = tmp.join("test_7track_remix.mp4");
@@ -6057,6 +6056,8 @@ mod tests {
             ],
             bitrate_kbps: 192,
             uncategorized_loss_acknowledged: false,
+            master: Default::default(),
+            range_secs: None,
         });
         assert!(
             blocked.is_err(),
@@ -6074,6 +6075,8 @@ mod tests {
             ],
             bitrate_kbps: 192,
             uncategorized_loss_acknowledged: true,
+            master: Default::default(),
+            range_secs: None,
         })
         .expect("acknowledged selective remix succeeds");
         assert_eq!(summary.audio_tracks_written, 1);

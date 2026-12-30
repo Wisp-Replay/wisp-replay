@@ -7,26 +7,35 @@
 //! — zero `mfplat.dll`, zero external FFmpeg, and strictly non-destructive to the original MP4.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs;
+use std::f64::consts::{PI, SQRT_2};
+use std::fs::{self, File};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use replay_audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, ContinuousResampler};
 use replay_core::routing_matrix::soft_limit_sample;
 use replay_core::{
-    AudioTrackCategory, CaptureManifest, ClipAudioTrackInfo, ClipRemixProbe, ClipRemixRequest,
-    ClipRemixSummary, EncodedAudioPacket, HNS_PER_SECOND, QpcTimestamp, RemixPlanError,
-    RemixTrackGain, SelectiveRemixRequest, audio_manifest_sidecar_path,
-    find_audio_manifest_sidecar_path, unique_derived_clip_path, validate_selective_remix_plan,
-    write_bytes_atomic,
+    AudioTrackCategory, CaptureManifest, ClipAudioTrackInfo, ClipAudioWaveforms, ClipRemixProbe,
+    ClipRemixRequest, ClipRemixSummary, EncodedAudioPacket, HNS_PER_SECOND, LiveMixMeterSnapshot,
+    QpcTimestamp, RemixMasterSettings, RemixMixConfig, RemixNormalizeMode, RemixPlanError,
+    RemixTrackGain, SelectiveRemixRequest, TrackMeterLevel, TrackWaveformData,
+    audio_manifest_sidecar_path, compute_remix_normalize_gain, find_audio_manifest_sidecar_path,
+    unique_derived_clip_path, validate_selective_remix_plan, write_bytes_atomic,
 };
 use replay_encode::{NativeAacDecoder, NativeAacEncoder, clamp_aac_bitrate_kbps};
+use replay_export::PcmSource;
 use replay_mux::{
-    Mp4AudioTrackStream, NamedAudioTrackInput, open_mp4_audio_track_streams,
-    paths_refer_to_same_file, probe_mp4_audio_tracks, rewrite_mp4_with_new_audio_tracks,
+    Mp4AudioTrackStream, NamedAudioTrackInput, PreparedAudioTrack, estimate_trimmed_mp4_size,
+    open_mp4_audio_track_streams, paths_refer_to_same_file, probe_mp4_audio_tracks,
+    remux_mp4_with_audio, rewrite_mp4_with_new_audio_tracks,
 };
 
 const REMIX_LIMITER_CEILING: f32 = 0.995;
+const SAMPLE_RATE_F32: f32 = AUDIO_SAMPLE_RATE as f32;
+const SAMPLE_RATE_F64: f64 = AUDIO_SAMPLE_RATE as f64;
+const DUCK_HOLD_SAMPLES: u32 = (AUDIO_SAMPLE_RATE * 120) / 1000;
+const GATE_HOLD_SAMPLES: u32 = (AUDIO_SAMPLE_RATE * 90) / 1000;
 
 const AAC_FRAME_SAMPLES: usize = 1024;
 const AAC_FRAME_DURATION_HNS: i64 = (AAC_FRAME_SAMPLES as i64 * HNS_PER_SECOND) / 48_000;
@@ -296,7 +305,7 @@ impl StreamingAacTrackDecoder {
         Ok(())
     }
 
-    fn mix_next_frames(&mut self, gain: f32, out: &mut [[f32; 2]]) -> Result<usize, String> {
+    fn read_raw_frames(&mut self, out: &mut [[f32; 2]]) -> Result<usize, String> {
         while self.fifo.len() < out.len() && !self.eof {
             if !self.decode_next_packet()? {
                 break;
@@ -304,9 +313,10 @@ impl StreamingAacTrackDecoder {
         }
         let take = out.len().min(self.fifo.len());
         for slot in &mut out[..take] {
-            let [l, r] = self.fifo.pop_front().unwrap_or([0.0, 0.0]);
-            slot[0] += l * gain;
-            slot[1] += r * gain;
+            *slot = self.fifo.pop_front().unwrap_or([0.0, 0.0]);
+        }
+        if take < out.len() {
+            out[take..].fill([0.0, 0.0]);
         }
         self.cursor_48k_frame += take;
         Ok(take)
@@ -318,37 +328,500 @@ impl StreamingAacTrackDecoder {
     }
 }
 
-/// Non-destructively remix selected audio tracks of `req.input_path` into `req.output_path`,
-/// preserving H.264 / HEVC / AV1 video packets bit-for-bit with zero Media Foundation dependency.
-///
-/// Decodes, sums, soft-knee-limits, and re-encodes in streaming `1024`-frame chunks so peak
-/// decoded PCM working memory stays `O(1)` (`< 2 MiB`) regardless of clip duration.
-pub fn export_remixed_clip(req: &ClipRemixRequest) -> Result<ClipRemixSummary, String> {
-    let start = Instant::now();
-    if paths_refer_to_same_file(&req.input_path, &req.output_path) {
-        return Err(
-            "output path must differ from input path to preserve original clip".to_string(),
-        );
+// ── Pure-Rust Per-Track & Master DSP Primitives (Shared by Live Audition + Exports) ─────────
+
+#[inline]
+fn linear_to_db(lin: f32) -> f32 {
+    if lin <= 1e-6 {
+        -120.0
+    } else {
+        20.0 * lin.log10()
+    }
+}
+
+#[inline]
+fn db_to_linear(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+#[inline]
+fn ms_to_one_pole(ms: f32) -> f32 {
+    let samples = (ms.max(0.1) * 0.001) * SAMPLE_RATE_F32;
+    (1.0 - (-1.0 / samples).exp()).clamp(1e-5, 1.0)
+}
+
+#[inline]
+fn flush_denormal(v: f32) -> f32 {
+    if v.abs() < 1e-24 || !v.is_finite() {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RemixBiquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: [f32; 2],
+    z2: [f32; 2],
+}
+
+impl Default for RemixBiquad {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl RemixBiquad {
+    const fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        }
     }
 
-    let streams = open_mp4_audio_track_streams(&req.input_path).map_err(|e| e.to_string())?;
-    let manifest_opt = load_audio_manifest(&req.input_path);
+    fn reset(&mut self) {
+        self.z1 = [0.0; 2];
+        self.z2 = [0.0; 2];
+    }
+
+    fn set_normalized(&mut self, b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) {
+        let inv = if a0.abs() > 1e-12 { 1.0 / a0 } else { 1.0 };
+        self.b0 = (b0 * inv) as f32;
+        self.b1 = (b1 * inv) as f32;
+        self.b2 = (b2 * inv) as f32;
+        self.a1 = (a1 * inv) as f32;
+        self.a2 = (a2 * inv) as f32;
+    }
+
+    fn set_high_pass(&mut self, cutoff_hz: f64) {
+        let w0 = 2.0 * PI * cutoff_hz.clamp(20.0, SAMPLE_RATE_F64 * 0.45) / SAMPLE_RATE_F64;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * (1.0 / SQRT_2));
+        let b0 = (1.0 + cos_w0) * 0.5;
+        let b1 = -(1.0 + cos_w0);
+        let b2 = (1.0 + cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+        self.set_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn set_low_shelf(&mut self, freq_hz: f64, gain_db: f64, q: f64) {
+        let a_amp = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq_hz.clamp(20.0, SAMPLE_RATE_F64 * 0.45) / SAMPLE_RATE_F64;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.clamp(0.25, 8.0));
+        let two_sqrt_a_alpha = 2.0 * a_amp.sqrt() * alpha;
+        let b0 = a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = 2.0 * a_amp * ((a_amp - 1.0) - (a_amp + 1.0) * cos_w0);
+        let b2 = a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a_amp + 1.0) + (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = -2.0 * ((a_amp - 1.0) + (a_amp + 1.0) * cos_w0);
+        let a2 = (a_amp + 1.0) + (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        self.set_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn set_peaking(&mut self, freq_hz: f64, gain_db: f64, q: f64) {
+        let a_amp = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq_hz.clamp(20.0, SAMPLE_RATE_F64 * 0.45) / SAMPLE_RATE_F64;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.clamp(0.25, 8.0));
+        let b0 = 1.0 + alpha * a_amp;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a_amp;
+        let a0 = 1.0 + alpha / a_amp;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a_amp;
+        self.set_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn set_high_shelf(&mut self, freq_hz: f64, gain_db: f64, q: f64) {
+        let a_amp = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq_hz.clamp(20.0, SAMPLE_RATE_F64 * 0.45) / SAMPLE_RATE_F64;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.clamp(0.25, 8.0));
+        let two_sqrt_a_alpha = 2.0 * a_amp.sqrt() * alpha;
+        let b0 = a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = -2.0 * a_amp * ((a_amp - 1.0) + (a_amp + 1.0) * cos_w0);
+        let b2 = a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = 2.0 * ((a_amp - 1.0) - (a_amp + 1.0) * cos_w0);
+        let a2 = (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        self.set_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn process_block_in_place(&mut self, frames: &mut [[f32; 2]]) {
+        for slot in frames.iter_mut() {
+            for ch in 0..2 {
+                let x = slot[ch];
+                let y = self.b0 * x + self.z1[ch];
+                self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
+                self.z2[ch] = self.b2 * x - self.a2 * y;
+                slot[ch] = y;
+            }
+        }
+        for ch in 0..2 {
+            self.z1[ch] = flush_denormal(self.z1[ch]);
+            self.z2[ch] = flush_denormal(self.z2[ch]);
+        }
+    }
+}
+
+/// Lazily updated per-track channel-strip DSP state (mono, 85 Hz HPF, noise gate, 3-band EQ, pan).
+struct TrackDspState {
+    hpf: RemixBiquad,
+    eq_low: RemixBiquad,
+    eq_mid: RemixBiquad,
+    eq_high: RemixBiquad,
+    cached_low: i8,
+    cached_mid: i8,
+    cached_high: i8,
+    hpf_was_on: bool,
+    gate_env: f32,
+    gate_gain: f32,
+    gate_hold_left: u32,
+    gate_was_on: bool,
+}
+
+impl Default for TrackDspState {
+    fn default() -> Self {
+        let mut hpf = RemixBiquad::identity();
+        hpf.set_high_pass(85.0);
+        Self {
+            hpf,
+            eq_low: RemixBiquad::identity(),
+            eq_mid: RemixBiquad::identity(),
+            eq_high: RemixBiquad::identity(),
+            cached_low: 0,
+            cached_mid: 0,
+            cached_high: 0,
+            hpf_was_on: false,
+            gate_env: 0.0,
+            gate_gain: 1.0,
+            gate_hold_left: 0,
+            gate_was_on: false,
+        }
+    }
+}
+
+impl TrackDspState {
+    fn reset(&mut self) {
+        self.hpf.reset();
+        self.eq_low.reset();
+        self.eq_mid.reset();
+        self.eq_high.reset();
+        self.gate_env = 0.0;
+        self.gate_gain = 1.0;
+        self.gate_hold_left = 0;
+    }
+
+    fn process_block(&mut self, cfg: &RemixTrackGain, frames: &mut [[f32; 2]]) {
+        if !cfg.has_fx() {
+            if self.hpf_was_on || self.gate_was_on {
+                self.reset();
+                self.hpf_was_on = false;
+                self.gate_was_on = false;
+            }
+            return;
+        }
+
+        if cfg.mono {
+            for slot in frames.iter_mut() {
+                let m = 0.5 * (slot[0] + slot[1]);
+                *slot = [m, m];
+            }
+        }
+
+        if cfg.hpf_enabled {
+            if !self.hpf_was_on {
+                self.hpf.reset();
+                self.hpf_was_on = true;
+            }
+            self.hpf.process_block_in_place(frames);
+        } else {
+            self.hpf_was_on = false;
+        }
+
+        if cfg.gate_enabled {
+            if !self.gate_was_on {
+                self.gate_env = 0.0;
+                self.gate_gain = db_to_linear(-28.0);
+                self.gate_hold_left = 0;
+                self.gate_was_on = true;
+            }
+            let open_thresh = db_to_linear(-38.0);
+            let close_thresh = db_to_linear(-42.0);
+            let floor_gain = db_to_linear(-28.0);
+            let env_atk = ms_to_one_pole(2.0);
+            let env_rel = ms_to_one_pole(25.0);
+            let gain_atk = ms_to_one_pole(4.0);
+            let gain_rel = ms_to_one_pole(140.0);
+            for slot in frames.iter_mut() {
+                let level = slot[0].abs().max(slot[1].abs());
+                let ec = if level > self.gate_env {
+                    env_atk
+                } else {
+                    env_rel
+                };
+                self.gate_env += (level - self.gate_env) * ec;
+                let target = if self.gate_env >= open_thresh {
+                    self.gate_hold_left = GATE_HOLD_SAMPLES;
+                    1.0
+                } else if self.gate_hold_left > 0 {
+                    if self.gate_env >= close_thresh {
+                        self.gate_hold_left = GATE_HOLD_SAMPLES;
+                    } else {
+                        self.gate_hold_left -= 1;
+                    }
+                    1.0
+                } else {
+                    floor_gain
+                };
+                let gc = if target > self.gate_gain {
+                    gain_atk
+                } else {
+                    gain_rel
+                };
+                self.gate_gain += (target - self.gate_gain) * gc;
+                slot[0] *= self.gate_gain;
+                slot[1] *= self.gate_gain;
+            }
+            self.gate_env = flush_denormal(self.gate_env);
+        } else {
+            self.gate_was_on = false;
+        }
+
+        let low_db = cfg.eq_low_db.clamp(-12, 12);
+        if low_db != 0 {
+            if self.cached_low != low_db {
+                self.eq_low.set_low_shelf(160.0, f64::from(low_db), 0.707);
+                self.cached_low = low_db;
+            }
+            self.eq_low.process_block_in_place(frames);
+        } else if self.cached_low != 0 {
+            self.eq_low.reset();
+            self.cached_low = 0;
+        }
+
+        let mid_db = cfg.eq_mid_db.clamp(-12, 12);
+        if mid_db != 0 {
+            if self.cached_mid != mid_db {
+                self.eq_mid.set_peaking(1800.0, f64::from(mid_db), 1.0);
+                self.cached_mid = mid_db;
+            }
+            self.eq_mid.process_block_in_place(frames);
+        } else if self.cached_mid != 0 {
+            self.eq_mid.reset();
+            self.cached_mid = 0;
+        }
+
+        let high_db = cfg.eq_high_db.clamp(-12, 12);
+        if high_db != 0 {
+            if self.cached_high != high_db {
+                self.eq_high
+                    .set_high_shelf(7500.0, f64::from(high_db), 0.707);
+                self.cached_high = high_db;
+            }
+            self.eq_high.process_block_in_place(frames);
+        } else if self.cached_high != 0 {
+            self.eq_high.reset();
+            self.cached_high = 0;
+        }
+
+        if cfg.pan != 0 {
+            let (pl, pr) = cfg.pan_gains();
+            for slot in frames.iter_mut() {
+                slot[0] *= pl;
+                slot[1] *= pr;
+            }
+        }
+    }
+}
+
+/// Sidechain auto-ducker that smoothly attenuates non-voice stems while Microphone or VoiceChat speaks.
+struct RemixAutoDucker {
+    envelope: f32,
+    gain: f32,
+    hold_left: u32,
+}
+
+impl Default for RemixAutoDucker {
+    fn default() -> Self {
+        Self {
+            envelope: 0.0,
+            gain: 1.0,
+            hold_left: 0,
+        }
+    }
+}
+
+impl RemixAutoDucker {
+    fn reset(&mut self) {
+        self.envelope = 0.0;
+        self.gain = 1.0;
+        self.hold_left = 0;
+    }
+
+    /// Compute per-sample ducking multipliers (`0.0..=1.0`) from `voice_key` peaks and return
+    /// peak attenuation in dB (`<= 0.0`).
+    fn compute_gains(&mut self, voice_key: &[f32], duck_db: u8, out_gains: &mut [f32]) -> f32 {
+        let open_thresh = db_to_linear(-32.0);
+        let close_thresh = db_to_linear(-35.0);
+        let target_duck = db_to_linear(-f32::from(duck_db.clamp(3, 18))).clamp(0.08, 1.0);
+        let env_atk = ms_to_one_pole(3.0);
+        let env_rel = ms_to_one_pole(30.0);
+        let atk = ms_to_one_pole(15.0);
+        let rel = ms_to_one_pole(260.0);
+        let mut min_g = 1.0_f32;
+
+        for (&level, dst) in voice_key.iter().zip(out_gains.iter_mut()) {
+            let ec = if level > self.envelope {
+                env_atk
+            } else {
+                env_rel
+            };
+            self.envelope += (level - self.envelope) * ec;
+            let target = if self.envelope >= open_thresh {
+                self.hold_left = DUCK_HOLD_SAMPLES;
+                target_duck
+            } else if self.hold_left > 0 {
+                if self.envelope >= close_thresh {
+                    self.hold_left = DUCK_HOLD_SAMPLES;
+                } else {
+                    self.hold_left -= 1;
+                }
+                target_duck
+            } else {
+                1.0
+            };
+            let gc = if target < self.gain { atk } else { rel };
+            self.gain += (target - self.gain) * gc;
+            *dst = self.gain;
+            min_g = min_g.min(self.gain);
+        }
+        self.envelope = flush_denormal(self.envelope);
+        if min_g >= 0.999 {
+            0.0
+        } else {
+            linear_to_db(min_g).min(0.0)
+        }
+    }
+}
+
+fn is_voice_sidechain_label(label: &str) -> bool {
+    matches!(
+        AudioTrackCategory::from_handler_name(label),
+        Some(AudioTrackCategory::Microphone | AudioTrackCategory::VoiceChat)
+    )
+}
+
+/// Fast O(1)-RAM streaming scan computing normalized peak & RMS waveform envelopes for every
+/// non-aggregate isolated track in `path`.
+pub fn scan_clip_audio_waveforms(path: &Path, bins: usize) -> Result<ClipAudioWaveforms, String> {
+    let bins = bins.clamp(64, 512);
+    let streams = open_mp4_audio_track_streams(path).map_err(|e| e.to_string())?;
     let has_isolated_app_stems = streams.iter().any(|t| {
         AudioTrackCategory::from_handler_name(t.label())
             .is_some_and(AudioTrackCategory::is_isolated_app)
     });
 
-    let any_solo = req.tracks.iter().any(|t| !t.muted && t.solo);
+    let mut tracks_out = Vec::new();
+    let mut max_duration_secs = 0.0_f64;
+    let mut block = [[0.0_f32; 2]; AAC_FRAME_SAMPLES];
 
-    // 1. Enforce selective-remix safety invariants before decoding or writing any bytes:
-    //    - Reject any overlapping aggregate track (`MasterMix` / `DesktopAll`) with non-zero gain.
-    //    - Require explicit `uncategorized_loss_acknowledged` whenever `CaptureManifest` reports
-    //      uncategorized desktop audio.
+    for stream in streams {
+        if is_aggregate_track_label(stream.label(), has_isolated_app_stems) {
+            continue;
+        }
+        let label = stream.label().to_string();
+        let mut dec = StreamingAacTrackDecoder::new(stream)?;
+        let est_frames = dec.estimated_total_48k_frames().max(1);
+        let mut peaks = vec![0.0_f32; bins];
+        let mut sum_sq = vec![0.0_f64; bins];
+        let mut counts = vec![0_usize; bins];
+        let mut overall_peak = 0.0_f32;
+        let mut overall_sum_sq = 0.0_f64;
+        let mut total_read = 0_usize;
+
+        loop {
+            let n = dec.read_raw_frames(&mut block)?;
+            if n == 0 {
+                break;
+            }
+            for &[l, r] in &block[..n] {
+                let abs = l.abs().max(r.abs());
+                let sq = 0.5 * (f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r));
+                overall_peak = overall_peak.max(abs);
+                overall_sum_sq += sq;
+                let bin = ((total_read as u64 * bins as u64) / est_frames as u64)
+                    .min((bins - 1) as u64) as usize;
+                if abs > peaks[bin] {
+                    peaks[bin] = abs;
+                }
+                sum_sq[bin] += sq;
+                counts[bin] += 1;
+                total_read += 1;
+            }
+        }
+
+        let rms: Vec<f32> = sum_sq
+            .iter()
+            .zip(&counts)
+            .map(|(&sq, &c)| {
+                if c == 0 {
+                    0.0
+                } else {
+                    (sq / c as f64).sqrt() as f32
+                }
+            })
+            .collect();
+        let dur = total_read as f64 / SAMPLE_RATE_F64;
+        max_duration_secs = max_duration_secs.max(dur);
+        let peak_db = linear_to_db(overall_peak);
+        let overall_rms = if total_read == 0 {
+            0.0
+        } else {
+            (overall_sum_sq / total_read as f64).sqrt() as f32
+        };
+        let rms_db = linear_to_db(overall_rms);
+        tracks_out.push(TrackWaveformData {
+            label,
+            peaks,
+            rms,
+            peak_db,
+            rms_db,
+            is_silent: peak_db < -65.0,
+            duration_secs: dur,
+        });
+    }
+
+    Ok(ClipAudioWaveforms {
+        duration_secs: max_duration_secs,
+        tracks: tracks_out,
+    })
+}
+
+fn validate_remix_request_invariants(
+    input_path: &Path,
+    tracks: &[RemixTrackGain],
+    uncategorized_loss_acknowledged: bool,
+    has_isolated_app_stems: bool,
+) -> Result<(), String> {
+    let manifest_opt = load_audio_manifest(input_path);
+    let any_solo = tracks.iter().any(|t| !t.muted && t.solo);
     let mut selected_categories = Vec::new();
-    let mut gain_by_label: HashMap<String, f32> = HashMap::with_capacity(req.tracks.len());
-    for g in &req.tracks {
+    for g in tracks {
         let eff = g.effective_gain(any_solo);
-        let norm = g.label.trim().to_ascii_lowercase();
         if eff > 0.0 {
             if is_aggregate_track_label(&g.label, has_isolated_app_stems) {
                 let category = AudioTrackCategory::from_handler_name(&g.label)
@@ -361,48 +834,118 @@ pub fn export_remixed_clip(req: &ClipRemixRequest) -> Result<ClipRemixSummary, S
                 selected_categories.push(cat);
             }
         }
-        gain_by_label.insert(norm, eff);
     }
-
     if has_isolated_app_stems || manifest_opt.is_some() {
         let effective_manifest = manifest_opt.unwrap_or_default();
         validate_selective_remix_plan(
             &SelectiveRemixRequest {
                 selected_sources: selected_categories,
-                uncategorized_loss_acknowledged: req.uncategorized_loss_acknowledged,
+                uncategorized_loss_acknowledged,
             },
             &effective_manifest,
         )
         .map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
 
-    // 2. Initialize streaming decoders only for non-aggregate tracks with effective gain > 0.
-    let mut active_decoders: Vec<(StreamingAacTrackDecoder, f32)> = Vec::new();
+/// Resolve an export's effective [`RemixMasterSettings`], automatically scanning waveforms to
+/// compute `normalize_gain` if normalization was requested without a pre-computed value.
+fn resolve_master_settings_for_export(
+    input_path: &Path,
+    tracks: &[RemixTrackGain],
+    master: &RemixMasterSettings,
+) -> RemixMasterSettings {
+    let mut resolved = master.clone();
+    resolved.bypass_original = false;
+    if resolved.normalize != RemixNormalizeMode::Off
+        && (resolved.normalize_gain - 1.0).abs() < 1e-4
+        && let Ok(wf) = scan_clip_audio_waveforms(input_path, 200)
+    {
+        let cfg = RemixMixConfig {
+            tracks: tracks.to_vec(),
+            master: resolved.clone(),
+        };
+        resolved.normalize_gain = compute_remix_normalize_gain(&wf, &cfg);
+    }
+    resolved
+}
+
+/// Non-destructively remix selected audio tracks of `req.input_path` into `req.output_path`,
+/// preserving H.264 / HEVC / AV1 video packets bit-for-bit with zero Media Foundation dependency.
+///
+/// Decodes, applies per-track channel-strip DSP, cut/duck regions, sidechain auto-ducking, master
+/// gain/normalize/fades, soft-knee limiting, and re-encodes in streaming `1024`-frame chunks so
+/// peak decoded PCM working memory stays `O(1)` (`< 2 MiB`) regardless of clip duration.
+pub fn export_remixed_clip(req: &ClipRemixRequest) -> Result<ClipRemixSummary, String> {
+    let start = Instant::now();
+    if paths_refer_to_same_file(&req.input_path, &req.output_path) {
+        return Err(
+            "output path must differ from input path to preserve original clip".to_string(),
+        );
+    }
+
+    let streams = open_mp4_audio_track_streams(&req.input_path).map_err(|e| e.to_string())?;
+    let has_isolated_app_stems = streams.iter().any(|t| {
+        AudioTrackCategory::from_handler_name(t.label())
+            .is_some_and(AudioTrackCategory::is_isolated_app)
+    });
+    validate_remix_request_invariants(
+        &req.input_path,
+        &req.tracks,
+        req.uncategorized_loss_acknowledged,
+        has_isolated_app_stems,
+    )?;
+
+    let any_solo = req.tracks.iter().any(|t| !t.muted && t.solo);
+    let mut gain_by_label: HashMap<String, f32> = HashMap::with_capacity(req.tracks.len());
+    for g in &req.tracks {
+        gain_by_label.insert(
+            g.label.trim().to_ascii_lowercase(),
+            g.effective_gain(any_solo),
+        );
+    }
+
     let mut mixed_sources: Vec<String> = Vec::new();
-    let mut estimated_packets = 0_usize;
-    for stream in streams {
+    for stream in &streams {
         if is_aggregate_track_label(stream.label(), has_isolated_app_stems) {
             continue;
         }
         let key = stream.label().trim().to_ascii_lowercase();
-        if let Some(&gain) = gain_by_label.get(&key)
-            && gain > 0.0
-        {
+        if gain_by_label.get(&key).copied().unwrap_or(0.0) > 0.0 {
             mixed_sources.push(stream.label().to_string());
-            estimated_packets = estimated_packets.max(stream.sample_count());
-            let decoder = StreamingAacTrackDecoder::new(stream)?;
-            active_decoders.push((decoder, gain));
         }
     }
+    drop(streams);
 
-    // 3. Handle intentional all-muted / silent export (0 audio tracks, video copied losslessly).
-    if active_decoders.is_empty() {
-        let summary = rewrite_mp4_with_new_audio_tracks(&req.input_path, &req.output_path, &[])
-            .map_err(|e| e.to_string())?;
+    // Handle optional trimmed export span: resolve lossless IDR bounds once for exact audio alignment
+    // while passing the caller's original `(s, e)` to `remux_mp4_with_audio` to prevent double-rounding.
+    let trimmed_span = if let Some((s, e)) = req.range_secs {
+        if !s.is_finite() || !e.is_finite() || e <= s {
+            return Err("invalid trim range: end must be greater than start".to_string());
+        }
+        let est = estimate_trimmed_mp4_size(&req.input_path, s, e)
+            .map_err(|err| format!("failed resolving trimmed video span: {err}"))?;
+        Some((s, e, est.actual_start_secs, est.actual_end_secs))
+    } else {
+        None
+    };
+
+    // Intentional all-muted / silent export (0 audio tracks, video copied losslessly).
+    if mixed_sources.is_empty() {
+        let (bytes_written, duration_secs) = if let Some((orig_s, orig_e, _, _)) = trimmed_span {
+            let sum = remux_mp4_with_audio(&req.input_path, &req.output_path, orig_s, orig_e, &[])
+                .map_err(|err| err.to_string())?;
+            (sum.bytes_written, sum.duration_secs)
+        } else {
+            let sum = rewrite_mp4_with_new_audio_tracks(&req.input_path, &req.output_path, &[])
+                .map_err(|err| err.to_string())?;
+            (sum.bytes_written, sum.duration_secs())
+        };
         return Ok(ClipRemixSummary {
             output_path: req.output_path.clone(),
-            bytes_written: summary.bytes_written,
-            duration_secs: summary.duration_secs(),
+            bytes_written,
+            duration_secs,
             audio_tracks_written: 0,
             silent_export: true,
             mixed_sources: Vec::new(),
@@ -410,7 +953,44 @@ pub fn export_remixed_clip(req: &ClipRemixRequest) -> Result<ClipRemixSummary, S
         });
     }
 
-    // 4. Streaming O(1)-RAM decode -> linear f32 sum -> soft-knee limit -> AAC-LC encode.
+    let resolved_master =
+        resolve_master_settings_for_export(&req.input_path, &req.tracks, &req.master);
+    let mix_cfg = RemixMixConfig {
+        tracks: req.tracks.clone(),
+        master: resolved_master,
+    };
+    let mut stems = StreamingLiveMixStems::open(&req.input_path)?;
+    let (start_frame, end_frame) = if let Some((_, _, actual_s, actual_e)) = trimmed_span {
+        let sf = (actual_s.max(0.0) * SAMPLE_RATE_F64).round() as usize;
+        let ef =
+            ((actual_e.max(actual_s) * SAMPLE_RATE_F64).round() as usize).min(stems.total_frames);
+        (sf.min(ef), ef)
+    } else {
+        (0, stems.total_frames)
+    };
+    let total_export_frames = end_frame.saturating_sub(start_frame);
+    if total_export_frames == 0 {
+        let (bytes_written, duration_secs) = if let Some((orig_s, orig_e, _, _)) = trimmed_span {
+            let sum = remux_mp4_with_audio(&req.input_path, &req.output_path, orig_s, orig_e, &[])
+                .map_err(|err| err.to_string())?;
+            (sum.bytes_written, sum.duration_secs)
+        } else {
+            let sum = rewrite_mp4_with_new_audio_tracks(&req.input_path, &req.output_path, &[])
+                .map_err(|err| err.to_string())?;
+            (sum.bytes_written, sum.duration_secs())
+        };
+        return Ok(ClipRemixSummary {
+            output_path: req.output_path.clone(),
+            bytes_written,
+            duration_secs,
+            audio_tracks_written: 0,
+            silent_export: true,
+            mixed_sources: Vec::new(),
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+    let estimated_packets = total_export_frames.div_ceil(AAC_FRAME_SAMPLES);
+
     let bitrate_kbps = clamp_aac_bitrate_kbps(if req.bitrate_kbps == 0 {
         192
     } else {
@@ -424,24 +1004,23 @@ pub fn export_remixed_clip(req: &ClipRemixRequest) -> Result<ClipRemixSummary, S
     let mut mix_block = [[0.0_f32; 2]; AAC_FRAME_SAMPLES];
     let mut pcm_bytes: Vec<u8> = Vec::with_capacity(AAC_FRAME_SAMPLES * 4);
     let mut chunk_idx = 0_i64;
+    let mut cursor = start_frame;
 
-    loop {
-        mix_block.fill([0.0, 0.0]);
-        let mut block_frames = 0_usize;
-        for (decoder, gain) in &mut active_decoders {
-            let n = decoder.mix_next_frames(*gain, &mut mix_block)?;
-            block_frames = block_frames.max(n);
-        }
-        if block_frames == 0 {
-            break;
-        }
-
+    while cursor < end_frame {
+        let block_frames = (end_frame - cursor).min(AAC_FRAME_SAMPLES);
+        let _ = stems.render_span_block(
+            cursor,
+            start_frame,
+            total_export_frames,
+            &mix_cfg,
+            1.0,
+            false,
+            &mut mix_block[..block_frames],
+        );
         pcm_bytes.clear();
         for &[l, r] in &mix_block[..block_frames] {
-            let li = (soft_limit_sample(l, REMIX_LIMITER_CEILING).clamp(-1.0, 1.0) * 32767.0)
-                .round() as i16;
-            let ri = (soft_limit_sample(r, REMIX_LIMITER_CEILING).clamp(-1.0, 1.0) * 32767.0)
-                .round() as i16;
+            let li = (l.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            let ri = (r.clamp(-1.0, 1.0) * 32767.0).round() as i16;
             pcm_bytes.extend_from_slice(&li.to_le_bytes());
             pcm_bytes.extend_from_slice(&ri.to_le_bytes());
         }
@@ -454,35 +1033,297 @@ pub fn export_remixed_clip(req: &ClipRemixRequest) -> Result<ClipRemixSummary, S
             .encode_pcm(&pcm_bytes, pts, AAC_FRAME_DURATION_HNS, &mut aac_packets)
             .map_err(|e| format!("NativeAacEncoder::encode_pcm: {e}"))?;
         chunk_idx += 1;
+        cursor += block_frames;
     }
     encoder
         .finish(&mut aac_packets)
         .map_err(|e| format!("NativeAacEncoder::finish: {e}"))?;
 
-    // 6. Lossless video rewrite with 1 flattened `"Remix"` audio track (original MP4 untouched).
-    let summary = rewrite_mp4_with_new_audio_tracks(
-        &req.input_path,
-        &req.output_path,
-        &[NamedAudioTrackInput {
-            label: "Remix",
-            config: &aac_cfg,
-            packets: &aac_packets,
-        }],
-    )
-    .map_err(|e| e.to_string())?;
+    let has_audio_out = !aac_packets.is_empty();
+    let (bytes_written, duration_secs) = if let Some((orig_s, orig_e, _, _)) = trimmed_span {
+        if has_audio_out {
+            let prepared = PreparedAudioTrack::from_encoded_packets("Remix", aac_cfg, &aac_packets)
+                .map_err(|err| format!("PreparedAudioTrack build failed: {err}"))?;
+            let sum = remux_mp4_with_audio(
+                &req.input_path,
+                &req.output_path,
+                orig_s,
+                orig_e,
+                &[prepared],
+            )
+            .map_err(|err| err.to_string())?;
+            (sum.bytes_written, sum.duration_secs)
+        } else {
+            let sum = remux_mp4_with_audio(&req.input_path, &req.output_path, orig_s, orig_e, &[])
+                .map_err(|err| err.to_string())?;
+            (sum.bytes_written, sum.duration_secs)
+        }
+    } else if has_audio_out {
+        let sum = rewrite_mp4_with_new_audio_tracks(
+            &req.input_path,
+            &req.output_path,
+            &[NamedAudioTrackInput {
+                label: "Remix",
+                config: &aac_cfg,
+                packets: &aac_packets,
+            }],
+        )
+        .map_err(|err| err.to_string())?;
+        (sum.bytes_written, sum.duration_secs())
+    } else {
+        let sum = rewrite_mp4_with_new_audio_tracks(&req.input_path, &req.output_path, &[])
+            .map_err(|err| err.to_string())?;
+        (sum.bytes_written, sum.duration_secs())
+    };
 
     Ok(ClipRemixSummary {
         output_path: req.output_path.clone(),
-        bytes_written: summary.bytes_written,
-        duration_secs: summary.duration_secs(),
-        audio_tracks_written: 1,
-        silent_export: false,
+        bytes_written,
+        duration_secs,
+        audio_tracks_written: usize::from(has_audio_out),
+        silent_export: !has_audio_out,
+        mixed_sources: if has_audio_out {
+            mixed_sources
+        } else {
+            Vec::new()
+        },
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Export the current multi-track audio mix as a standalone 48 kHz 16-bit stereo RIFF `.wav`
+/// audio mixdown (streaming O(1) RAM, identical DSP & master bus to live audition and MP4 export).
+pub fn export_remixed_wav(req: &ClipRemixRequest) -> Result<ClipRemixSummary, String> {
+    let start = Instant::now();
+    if paths_refer_to_same_file(&req.input_path, &req.output_path) {
+        return Err("output path must differ from input path".to_string());
+    }
+
+    let streams = open_mp4_audio_track_streams(&req.input_path).map_err(|e| e.to_string())?;
+    let has_isolated_app_stems = streams.iter().any(|t| {
+        AudioTrackCategory::from_handler_name(t.label())
+            .is_some_and(AudioTrackCategory::is_isolated_app)
+    });
+    validate_remix_request_invariants(
+        &req.input_path,
+        &req.tracks,
+        req.uncategorized_loss_acknowledged,
+        has_isolated_app_stems,
+    )?;
+
+    let any_solo = req.tracks.iter().any(|t| !t.muted && t.solo);
+    let mut mixed_sources = Vec::new();
+    for stream in &streams {
+        if is_aggregate_track_label(stream.label(), has_isolated_app_stems) {
+            continue;
+        }
+        if req
+            .tracks
+            .iter()
+            .find(|g| g.label.trim().eq_ignore_ascii_case(stream.label().trim()))
+            .is_some_and(|g| g.effective_gain(any_solo) > 0.0)
+        {
+            mixed_sources.push(stream.label().to_string());
+        }
+    }
+    drop(streams);
+
+    let resolved_master =
+        resolve_master_settings_for_export(&req.input_path, &req.tracks, &req.master);
+    let mix_cfg = RemixMixConfig {
+        tracks: req.tracks.clone(),
+        master: resolved_master,
+    };
+    let mut stems = StreamingLiveMixStems::open(&req.input_path)?;
+    let (start_frame, end_frame) = if let Some((s, e)) = req.range_secs {
+        if !s.is_finite() || !e.is_finite() || e <= s {
+            return Err("invalid trim range: end must be greater than start".to_string());
+        }
+        let sf = (s.max(0.0) * SAMPLE_RATE_F64).round() as usize;
+        let ef = ((e.max(s) * SAMPLE_RATE_F64).round() as usize).min(stems.total_frames);
+        (sf.min(ef), ef)
+    } else {
+        (0, stems.total_frames)
+    };
+    let total_export_frames = end_frame.saturating_sub(start_frame);
+
+    let file = File::create(&req.output_path).map_err(|e| {
+        format!(
+            "failed creating WAV output '{}': {e}",
+            req.output_path.display()
+        )
+    })?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    // Write 44-byte placeholder RIFF/WAVE header (patched on completion).
+    let header_placeholder = [0_u8; 44];
+    writer
+        .write_all(&header_placeholder)
+        .map_err(|e| format!("failed writing WAV header: {e}"))?;
+
+    let mut mix_block = [[0.0_f32; 2]; AAC_FRAME_SAMPLES];
+    let mut pcm_bytes: Vec<u8> = Vec::with_capacity(AAC_FRAME_SAMPLES * 4);
+    let mut data_bytes: u64 = 0;
+    let mut cursor = start_frame;
+    while cursor < end_frame {
+        let n = (end_frame - cursor).min(AAC_FRAME_SAMPLES);
+        let _ = stems.render_span_block(
+            cursor,
+            start_frame,
+            total_export_frames,
+            &mix_cfg,
+            1.0,
+            false,
+            &mut mix_block[..n],
+        );
+        pcm_bytes.clear();
+        for &[l, r] in &mix_block[..n] {
+            let li = (l.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            let ri = (r.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            pcm_bytes.extend_from_slice(&li.to_le_bytes());
+            pcm_bytes.extend_from_slice(&ri.to_le_bytes());
+        }
+        writer
+            .write_all(&pcm_bytes)
+            .map_err(|e| format!("failed writing WAV samples: {e}"))?;
+        data_bytes = data_bytes.saturating_add(pcm_bytes.len() as u64);
+        cursor += n;
+    }
+
+    writer
+        .flush()
+        .map_err(|e| format!("WAV flush error: {e}"))?;
+    let mut file = writer
+        .into_inner()
+        .map_err(|e| format!("WAV finalize error: {}", e.error()))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("WAV header seek error: {e}"))?;
+
+    let data_u32 = data_bytes.min(u64::from(u32::MAX - 36)) as u32;
+    let riff_u32 = data_u32.saturating_add(36);
+    let byte_rate = AUDIO_SAMPLE_RATE * u32::from(AUDIO_CHANNELS) * 2;
+    let block_align = AUDIO_CHANNELS * 2;
+    let mut hdr = [0_u8; 44];
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[4..8].copy_from_slice(&riff_u32.to_le_bytes());
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16_u32.to_le_bytes());
+    hdr[20..22].copy_from_slice(&1_u16.to_le_bytes()); // PCM
+    hdr[22..24].copy_from_slice(&AUDIO_CHANNELS.to_le_bytes());
+    hdr[24..28].copy_from_slice(&AUDIO_SAMPLE_RATE.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+    hdr[34..36].copy_from_slice(&16_u16.to_le_bytes());
+    hdr[36..40].copy_from_slice(b"data");
+    hdr[40..44].copy_from_slice(&data_u32.to_le_bytes());
+    file.write_all(&hdr)
+        .map_err(|e| format!("WAV header patch error: {e}"))?;
+    file.flush().map_err(|e| format!("WAV flush error: {e}"))?;
+
+    Ok(ClipRemixSummary {
+        output_path: req.output_path.clone(),
+        bytes_written: 44 + data_bytes,
+        duration_secs: total_export_frames as f64 / SAMPLE_RATE_F64,
+        audio_tracks_written: usize::from(!mixed_sources.is_empty()),
+        silent_export: mixed_sources.is_empty(),
         mixed_sources,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
 }
 
-// ── Live Real-Time Multi-Track Stem Mixer (used by inline clip player) ──────────────────────
+/// Streaming [`PcmSource`] adapter plugging our live multi-track DSP remixer directly into
+/// `replay-export`'s Discord Share (`AudioExportPlan::Pcm`) pipeline.
+pub struct RemixPcmSource {
+    stems: StreamingLiveMixStems,
+    config: RemixMixConfig,
+    start_frame: usize,
+    end_frame: usize,
+    cursor_frame: usize,
+    block_buf: Vec<[f32; 2]>,
+}
+
+impl RemixPcmSource {
+    pub fn open(
+        input_path: &Path,
+        config: RemixMixConfig,
+        uncategorized_loss_acknowledged: bool,
+        range_secs: Option<(f64, f64)>,
+    ) -> Result<Self, String> {
+        let streams = open_mp4_audio_track_streams(input_path).map_err(|e| e.to_string())?;
+        let has_isolated_app_stems = streams.iter().any(|t| {
+            AudioTrackCategory::from_handler_name(t.label())
+                .is_some_and(AudioTrackCategory::is_isolated_app)
+        });
+        drop(streams);
+        validate_remix_request_invariants(
+            input_path,
+            &config.tracks,
+            uncategorized_loss_acknowledged,
+            has_isolated_app_stems,
+        )?;
+        let resolved_master =
+            resolve_master_settings_for_export(input_path, &config.tracks, &config.master);
+        let stems = StreamingLiveMixStems::open(input_path)?;
+        let (start_frame, end_frame) = if let Some((s, e)) = range_secs {
+            if !s.is_finite() || !e.is_finite() || e <= s {
+                return Err("invalid trim range: end must be greater than start".to_string());
+            }
+            let sf = (s.max(0.0) * SAMPLE_RATE_F64).round() as usize;
+            let ef = ((e.max(s) * SAMPLE_RATE_F64).round() as usize).min(stems.total_frames);
+            (sf.min(ef), ef)
+        } else {
+            (0, stems.total_frames)
+        };
+        Ok(Self {
+            stems,
+            config: RemixMixConfig {
+                tracks: config.tracks,
+                master: resolved_master,
+            },
+            start_frame,
+            end_frame,
+            cursor_frame: start_frame,
+            block_buf: Vec::with_capacity(AAC_FRAME_SAMPLES),
+        })
+    }
+}
+
+impl PcmSource for RemixPcmSource {
+    fn sample_rate(&self) -> u32 {
+        AUDIO_SAMPLE_RATE
+    }
+
+    fn channels(&self) -> u16 {
+        AUDIO_CHANNELS
+    }
+
+    fn read_interleaved_f32(&mut self, out: &mut [f32]) -> Result<usize, String> {
+        let max_frames = out.len() / 2;
+        if max_frames == 0 || self.cursor_frame >= self.end_frame {
+            return Ok(0);
+        }
+        let take = max_frames.min(self.end_frame - self.cursor_frame);
+        self.block_buf.resize(take, [0.0, 0.0]);
+        let total_span = self.end_frame.saturating_sub(self.start_frame);
+        let _ = self.stems.render_span_block(
+            self.cursor_frame,
+            self.start_frame,
+            total_span,
+            &self.config,
+            1.0,
+            false,
+            &mut self.block_buf,
+        );
+        for (i, &[l, r]) in self.block_buf.iter().enumerate() {
+            out[i * 2] = l;
+            out[i * 2 + 1] = r;
+        }
+        self.cursor_frame += take;
+        Ok(take * 2)
+    }
+}
+
+// ── Live Real-Time Multi-Track Stem Mixer (used by inline clip player & exports) ────────────
 
 enum LiveMixTrackSource {
     StreamingAac(Box<StreamingAacTrackDecoder>),
@@ -490,14 +1331,68 @@ enum LiveMixTrackSource {
     RawPcm(Vec<[f32; 2]>),
 }
 
+struct LiveMixTrackSlot {
+    label: String,
+    label_low: String,
+    is_voice_sidechain: bool,
+    source: LiveMixTrackSource,
+    dsp: TrackDspState,
+}
+
+impl LiveMixTrackSlot {
+    fn read_block_with_delay(
+        &mut self,
+        start_frame: usize,
+        delay_ms: i16,
+        scratch: &mut [[f32; 2]],
+    ) {
+        scratch.fill([0.0, 0.0]);
+        let delay_samples =
+            (i64::from(delay_ms.clamp(-250, 250)) * i64::from(AUDIO_SAMPLE_RATE)) / 1000;
+        let src_start = start_frame as i64 - delay_samples;
+        let (dst_offset, read_start) = if src_start < 0 {
+            let lead = (-src_start) as usize;
+            if lead >= scratch.len() {
+                return;
+            }
+            (lead, 0_usize)
+        } else {
+            (0_usize, src_start as usize)
+        };
+        let target = &mut scratch[dst_offset..];
+        match &mut self.source {
+            LiveMixTrackSource::StreamingAac(dec) => {
+                if dec.seek_to_48k_frame(read_start).is_ok() {
+                    let _ = dec.read_raw_frames(target);
+                }
+            }
+            #[cfg(test)]
+            LiveMixTrackSource::RawPcm(pcm) => {
+                if read_start >= pcm.len() {
+                    return;
+                }
+                let slice_end = (read_start + target.len()).min(pcm.len());
+                let n = slice_end - read_start;
+                target[..n].copy_from_slice(&pcm[read_start..slice_end]);
+            }
+        }
+    }
+}
+
 /// Bounded-memory (`O(1)` decoded PCM RAM) multi-track 48 kHz stereo stem mixer for real-time
-/// synced clip playback and WASAPI audition.
+/// synced clip playback, WASAPI audition, MP4/WAV export, and Discord Share.
 ///
-/// Decodes only unmuted non-aggregate stems on demand in rolling `~24 KiB` windows per track and
-/// supports sample-accurate random-access seeking with 2-frame AAC MDCT overlap-add preroll.
+/// Decodes only unmuted non-aggregate stems on demand in rolling `~24 KiB` windows per track,
+/// runs per-track channel-strip DSP + cut/duck regions + sidechain auto-ducking + master bus
+/// processing, and emits real-time per-track and master L/R VU meter telemetry.
 pub struct StreamingLiveMixStems {
-    tracks: Vec<(String, LiveMixTrackSource)>,
+    tracks: Vec<LiveMixTrackSlot>,
     total_frames: usize,
+    ducker: RemixAutoDucker,
+    track_scratch: Vec<[f32; 2]>,
+    voice_key_buf: Vec<f32>,
+    duck_gain_buf: Vec<f32>,
+    last_rendered_end_frame: Option<usize>,
 }
 
 impl StreamingLiveMixStems {
@@ -515,13 +1410,18 @@ impl StreamingLiveMixStems {
             if is_aggregate_track_label(stream.label(), has_isolated_app_stems) {
                 continue;
             }
-            let label_low = stream.label().trim().to_ascii_lowercase();
+            let label = stream.label().trim().to_string();
+            let label_low = label.to_ascii_lowercase();
+            let is_voice_sidechain = is_voice_sidechain_label(&label);
             let decoder = StreamingAacTrackDecoder::new(stream)?;
             total_frames = total_frames.max(decoder.estimated_total_48k_frames());
-            tracks.push((
+            tracks.push(LiveMixTrackSlot {
+                label,
                 label_low,
-                LiveMixTrackSource::StreamingAac(Box::new(decoder)),
-            ));
+                is_voice_sidechain,
+                source: LiveMixTrackSource::StreamingAac(Box::new(decoder)),
+                dsp: TrackDspState::default(),
+            });
         }
         if tracks.is_empty() || total_frames == 0 {
             return Err("no remixable audio tracks found in clip".to_string());
@@ -529,14 +1429,16 @@ impl StreamingLiveMixStems {
         Ok(Self {
             tracks,
             total_frames,
+            ducker: RemixAutoDucker::default(),
+            track_scratch: Vec::with_capacity(AAC_FRAME_SAMPLES),
+            voice_key_buf: Vec::with_capacity(AAC_FRAME_SAMPLES),
+            duck_gain_buf: Vec::with_capacity(AAC_FRAME_SAMPLES),
+            last_rendered_end_frame: None,
         })
     }
 
-    /// Mix `out_buf.len()` stereo frames starting at `start_frame` using live track `gains`
-    /// (respecting Mute, Solo, and `0%..=200%` sliders) and player master `volume`/`muted`.
-    ///
-    /// Muted tracks perform zero AAC decoding and zero disk I/O; unmuting or seeking any track
-    /// transparently seeks its streaming decoder with MDCT preroll to stay frame-locked.
+    /// Mix `out_buf.len()` stereo frames starting at `start_frame` using simple track `gains`.
+    #[cfg(test)]
     pub fn render_block(
         &mut self,
         start_frame: usize,
@@ -545,44 +1447,256 @@ impl StreamingLiveMixStems {
         master_muted: bool,
         out_buf: &mut [[f32; 2]],
     ) {
+        let cfg = RemixMixConfig {
+            tracks: gains.to_vec(),
+            master: RemixMasterSettings::default(),
+        };
+        let _ =
+            self.render_block_with_config(start_frame, &cfg, master_volume, master_muted, out_buf);
+    }
+
+    /// Mix `out_buf.len()` stereo frames starting at `start_frame` using full [`RemixMixConfig`]
+    /// (channel-strip DSP, cut/duck regions, sidechain auto-ducking, master fades, normalization,
+    /// and soft-knee limiter) and return live per-track + master VU meter telemetry.
+    pub fn render_block_with_config(
+        &mut self,
+        start_frame: usize,
+        config: &RemixMixConfig,
+        master_volume: f32,
+        master_muted: bool,
+        out_buf: &mut [[f32; 2]],
+    ) -> LiveMixMeterSnapshot {
+        self.render_span_block(
+            start_frame,
+            0,
+            self.total_frames,
+            config,
+            master_volume,
+            master_muted,
+            out_buf,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_span_block(
+        &mut self,
+        start_frame: usize,
+        span_start_frame: usize,
+        span_total_frames: usize,
+        config: &RemixMixConfig,
+        master_volume: f32,
+        master_muted: bool,
+        out_buf: &mut [[f32; 2]],
+    ) -> LiveMixMeterSnapshot {
         for slot in out_buf.iter_mut() {
             *slot = [0.0, 0.0];
         }
-        if master_muted || master_volume <= 0.001 || start_frame >= self.total_frames {
-            return;
+        let n = out_buf.len();
+        if n == 0 || start_frame >= self.total_frames {
+            return LiveMixMeterSnapshot {
+                tracks: self
+                    .tracks
+                    .iter()
+                    .map(|t| TrackMeterLevel {
+                        label: t.label.clone(),
+                        peak_db: -120.0,
+                        rms_db: -120.0,
+                    })
+                    .collect(),
+                ..LiveMixMeterSnapshot::default()
+            };
         }
-        let any_solo = gains.iter().any(|g| !g.muted && g.solo);
-        for (label_low, source) in &mut self.tracks {
-            let gain = gains
+
+        // Reset filter & envelope state on discontinuous random-access seeks so no stale tails leak.
+        if self.last_rendered_end_frame != Some(start_frame) {
+            for t in &mut self.tracks {
+                t.dsp.reset();
+            }
+            self.ducker.reset();
+        }
+        self.last_rendered_end_frame = Some(start_frame + n);
+
+        let any_solo = config.tracks.iter().any(|g| !g.muted && g.solo);
+        let auto_duck = config.master.auto_duck_enabled;
+        self.track_scratch.resize(n, [0.0, 0.0]);
+        if auto_duck {
+            self.voice_key_buf.resize(n, 0.0);
+            self.voice_key_buf.fill(0.0);
+            self.duck_gain_buf.resize(n, 1.0);
+            self.duck_gain_buf.fill(1.0);
+        }
+
+        let mut track_meters: Vec<TrackMeterLevel> = self
+            .tracks
+            .iter()
+            .map(|t| TrackMeterLevel {
+                label: t.label.clone(),
+                peak_db: -120.0,
+                rms_db: -120.0,
+            })
+            .collect();
+
+        // Helper closure processing one track index with optional duck gain curve.
+        let process_track_idx = |idx: usize,
+                                 apply_duck: bool,
+                                 record_voice_key: bool,
+                                 tracks: &mut [LiveMixTrackSlot],
+                                 scratch: &mut [[f32; 2]],
+                                 voice_key: &mut [f32],
+                                 duck_gains: &[f32],
+                                 meters: &mut [TrackMeterLevel],
+                                 out: &mut [[f32; 2]]| {
+            let track = &mut tracks[idx];
+            let Some(cfg) = config
+                .tracks
                 .iter()
-                .find(|g| g.label.trim().eq_ignore_ascii_case(label_low))
-                .map_or(0.0, |g| g.effective_gain(any_solo));
-            if gain <= 0.0 {
-                continue;
+                .find(|g| g.label.trim().eq_ignore_ascii_case(&track.label_low))
+            else {
+                return;
+            };
+            let eff = cfg.effective_gain(any_solo);
+            if eff <= 0.0 {
+                return;
             }
-            match source {
-                LiveMixTrackSource::StreamingAac(dec) => {
-                    if dec.seek_to_48k_frame(start_frame).is_ok() {
-                        let _ = dec.mix_next_frames(gain, out_buf);
-                    }
+            track.read_block_with_delay(start_frame, cfg.delay_ms, scratch);
+            track.dsp.process_block(cfg, scratch);
+
+            let has_regions = !cfg.regions.is_empty();
+            let mut pk = 0.0_f32;
+            let mut sq_sum = 0.0_f64;
+            for (i, (&[sl, sr], dst)) in scratch.iter().zip(out.iter_mut()).enumerate() {
+                let mut g = eff;
+                if has_regions {
+                    let t_secs = (start_frame + i) as f64 / SAMPLE_RATE_F64;
+                    g *= cfg.region_gain_at(t_secs);
                 }
-                #[cfg(test)]
-                LiveMixTrackSource::RawPcm(pcm) => {
-                    if start_frame >= pcm.len() {
-                        continue;
-                    }
-                    let slice_end = (start_frame + out_buf.len()).min(pcm.len());
-                    for (dst, &[l, r]) in out_buf.iter_mut().zip(&pcm[start_frame..slice_end]) {
-                        dst[0] += l * gain;
-                        dst[1] += r * gain;
-                    }
+                if apply_duck {
+                    g *= duck_gains[i];
                 }
+                let l = sl * g;
+                let r = sr * g;
+                let a = l.abs().max(r.abs());
+                pk = pk.max(a);
+                sq_sum += 0.5 * (f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r));
+                if record_voice_key && a > voice_key[i] {
+                    voice_key[i] = a;
+                }
+                dst[0] += l;
+                dst[1] += r;
+            }
+            let rms = (sq_sum / n as f64).sqrt() as f32;
+            meters[idx].peak_db = linear_to_db(pk);
+            meters[idx].rms_db = linear_to_db(rms);
+        };
+
+        let mut duck_atten_db = 0.0_f32;
+        if auto_duck {
+            // Pass 1: voice & mic stems drive the sidechain detector.
+            for idx in 0..self.tracks.len() {
+                if self.tracks[idx].is_voice_sidechain {
+                    process_track_idx(
+                        idx,
+                        false,
+                        true,
+                        &mut self.tracks,
+                        &mut self.track_scratch,
+                        &mut self.voice_key_buf,
+                        &self.duck_gain_buf,
+                        &mut track_meters,
+                        out_buf,
+                    );
+                }
+            }
+            duck_atten_db = self.ducker.compute_gains(
+                &self.voice_key_buf,
+                config.master.auto_duck_db,
+                &mut self.duck_gain_buf,
+            );
+            // Pass 2: game, music, browser, and desktop stems receive smooth ducking attenuation.
+            for idx in 0..self.tracks.len() {
+                if !self.tracks[idx].is_voice_sidechain {
+                    process_track_idx(
+                        idx,
+                        true,
+                        false,
+                        &mut self.tracks,
+                        &mut self.track_scratch,
+                        &mut self.voice_key_buf,
+                        &self.duck_gain_buf,
+                        &mut track_meters,
+                        out_buf,
+                    );
+                }
+            }
+        } else {
+            for idx in 0..self.tracks.len() {
+                process_track_idx(
+                    idx,
+                    false,
+                    false,
+                    &mut self.tracks,
+                    &mut self.track_scratch,
+                    &mut self.voice_key_buf,
+                    &self.duck_gain_buf,
+                    &mut track_meters,
+                    out_buf,
+                );
             }
         }
-        let vol = master_volume.clamp(0.0, 1.0);
-        for slot in out_buf.iter_mut() {
-            slot[0] = soft_limit_sample(slot[0], REMIX_LIMITER_CEILING).clamp(-1.0, 1.0) * vol;
-            slot[1] = soft_limit_sample(slot[1], REMIX_LIMITER_CEILING).clamp(-1.0, 1.0) * vol;
+
+        // Master bus: trim + normalize makeup + raised-cosine fades + transparent soft-knee limiter.
+        let master_gain = config.master.effective_master_gain();
+        let has_fades = config.master.fade_in_tenths > 0 || config.master.fade_out_tenths > 0;
+        let span_secs = span_total_frames as f64 / SAMPLE_RATE_F64;
+        let player_vol = if master_muted || master_volume <= 0.001 {
+            0.0
+        } else {
+            master_volume.clamp(0.0, 1.0)
+        };
+
+        let mut master_peak_l = 0.0_f32;
+        let mut master_peak_r = 0.0_f32;
+        let mut min_lim_ratio = 1.0_f32;
+
+        for (i, slot) in out_buf.iter_mut().enumerate() {
+            let fade = if has_fades {
+                let rel_secs =
+                    (start_frame + i).saturating_sub(span_start_frame) as f64 / SAMPLE_RATE_F64;
+                config.master.fade_multiplier(rel_secs, span_secs)
+            } else {
+                1.0
+            };
+            let scale = master_gain * fade;
+            let pre_l = slot[0] * scale;
+            let pre_r = slot[1] * scale;
+            let lim_l = soft_limit_sample(pre_l, REMIX_LIMITER_CEILING).clamp(-1.0, 1.0);
+            let lim_r = soft_limit_sample(pre_r, REMIX_LIMITER_CEILING).clamp(-1.0, 1.0);
+
+            let pre_abs = pre_l.abs().max(pre_r.abs());
+            if pre_abs > 0.85 {
+                let lim_abs = lim_l.abs().max(lim_r.abs());
+                min_lim_ratio = min_lim_ratio.min((lim_abs / pre_abs).clamp(0.01, 1.0));
+            }
+            master_peak_l = master_peak_l.max(lim_l.abs());
+            master_peak_r = master_peak_r.max(lim_r.abs());
+
+            slot[0] = lim_l * player_vol;
+            slot[1] = lim_r * player_vol;
+        }
+
+        let limiter_gr_db = if min_lim_ratio >= 0.995 {
+            0.0
+        } else {
+            linear_to_db(min_lim_ratio).min(0.0)
+        };
+
+        LiveMixMeterSnapshot {
+            tracks: track_meters,
+            master_left_db: linear_to_db(master_peak_l),
+            master_right_db: linear_to_db(master_peak_r),
+            limiter_gr_db,
+            duck_atten_db,
+            loading: false,
         }
     }
 
@@ -592,9 +1706,24 @@ impl StreamingLiveMixStems {
         Self {
             tracks: tracks
                 .into_iter()
-                .map(|(lbl, pcm)| (lbl, LiveMixTrackSource::RawPcm(pcm)))
+                .map(|(lbl, pcm)| {
+                    let low = lbl.to_ascii_lowercase();
+                    let voice = is_voice_sidechain_label(&lbl);
+                    LiveMixTrackSlot {
+                        label: lbl,
+                        label_low: low,
+                        is_voice_sidechain: voice,
+                        source: LiveMixTrackSource::RawPcm(pcm),
+                        dsp: TrackDspState::default(),
+                    }
+                })
                 .collect(),
             total_frames,
+            ducker: RemixAutoDucker::default(),
+            track_scratch: Vec::with_capacity(AAC_FRAME_SAMPLES),
+            voice_key_buf: Vec::with_capacity(AAC_FRAME_SAMPLES),
+            duck_gain_buf: Vec::with_capacity(AAC_FRAME_SAMPLES),
+            last_rendered_end_frame: None,
         }
     }
 
@@ -602,7 +1731,7 @@ impl StreamingLiveMixStems {
     fn max_fifo_len(&self) -> usize {
         self.tracks
             .iter()
-            .map(|(_, src)| match src {
+            .map(|slot| match &slot.source {
                 LiveMixTrackSource::StreamingAac(dec) => dec.fifo_len(),
                 LiveMixTrackSource::RawPcm(_) => 0,
             })
@@ -728,6 +1857,8 @@ pub fn run_remix_clip_cli(args: RemixClipCliArgs) -> Result<(), Box<dyn std::err
         tracks: gains,
         uncategorized_loss_acknowledged: args.ack_uncategorized_loss,
         bitrate_kbps: args.bitrate_kbps,
+        master: RemixMasterSettings::default(),
+        range_secs: None,
     })?;
 
     if args.json {
@@ -996,6 +2127,8 @@ mod tests {
             ],
             uncategorized_loss_acknowledged: true,
             bitrate_kbps: 256,
+            master: RemixMasterSettings::default(),
+            range_secs: None,
         })
         .expect_err("must reject aggregate DesktopAll");
         assert!(agg_err.contains("aggregate track"), "err={agg_err}");
@@ -1007,6 +2140,8 @@ mod tests {
             tracks: vec![RemixTrackGain::unity("Game")],
             uncategorized_loss_acknowledged: false,
             bitrate_kbps: 256,
+            master: RemixMasterSettings::default(),
+            range_secs: None,
         })
         .expect_err("must require uncategorized disclosure");
         assert!(disc_err.contains("uncategorized"), "err={disc_err}");
@@ -1030,6 +2165,8 @@ mod tests {
             ],
             uncategorized_loss_acknowledged: true,
             bitrate_kbps: 256,
+            master: RemixMasterSettings::default(),
+            range_secs: None,
         })
         .expect("export remix");
 
@@ -1087,6 +2224,8 @@ mod tests {
             tracks: vec![game_muted],
             uncategorized_loss_acknowledged: true,
             bitrate_kbps: 192,
+            master: RemixMasterSettings::default(),
+            range_secs: None,
         })
         .expect("silent export");
         assert!(silent_sum.silent_export);
@@ -1151,6 +2290,8 @@ mod tests {
             tracks: vec![RemixTrackGain::unity("SystemSound"), mic_muted],
             uncategorized_loss_acknowledged: false,
             bitrate_kbps: 192,
+            master: RemixMasterSettings::default(),
+            range_secs: None,
         })
         .expect("export 2t remix");
         assert_eq!(sum.audio_tracks_written, 1);
@@ -1402,6 +2543,321 @@ mod tests {
         );
         let dst_loaded = load_audio_manifest(&dst).expect("load copied canonical manifest");
         assert_eq!(dst_loaded.uncategorized_processes, vec!["legacy_app.exe"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waveform_scanner_detects_active_and_silent_stems() {
+        let dir = std::env::temp_dir().join(format!("wisp_p303_wave_scan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("clip_wf.mp4");
+
+        let total_frames = AUDIO_SAMPLE_RATE as usize; // 1.0 s
+        let game = sine_pcm_f32(500.0, 0.4, total_frames);
+        let silence = vec![[0.0_f32; 2]; total_frames];
+        let (acfg, p_game) = encode_stereo_aac(&game, 192);
+        let (_, p_silent) = encode_stereo_aac(&silence, 192);
+        let (vcfg, v_pkts) = make_synthetic_video_packets(60);
+
+        write_av_mp4_tracks_file(
+            &src,
+            &vcfg,
+            &v_pkts,
+            &[
+                NamedAudioTrackInput {
+                    label: "MasterMix",
+                    config: &acfg,
+                    packets: &p_game,
+                },
+                NamedAudioTrackInput {
+                    label: "DesktopAll",
+                    config: &acfg,
+                    packets: &p_game,
+                },
+                NamedAudioTrackInput {
+                    label: "Game",
+                    config: &acfg,
+                    packets: &p_game,
+                },
+                NamedAudioTrackInput {
+                    label: "Music",
+                    config: &acfg,
+                    packets: &p_silent,
+                },
+            ],
+        )
+        .expect("write mp4");
+
+        let wf = scan_clip_audio_waveforms(&src, 128).expect("scan waveforms");
+        // Aggregates excluded: only Game and Music scanned.
+        assert_eq!(wf.tracks.len(), 2);
+        let wf_game = wf
+            .tracks
+            .iter()
+            .find(|t| t.label == "Game")
+            .expect("Game wf");
+        let wf_music = wf
+            .tracks
+            .iter()
+            .find(|t| t.label == "Music")
+            .expect("Music wf");
+        assert_eq!(wf_game.peaks.len(), 128);
+        assert!(!wf_game.is_silent);
+        assert!(wf_game.peak_db > -12.0 && wf_game.peak_db < -4.0);
+        assert!(wf_music.is_silent);
+        assert!(wf_music.peak_db < -65.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn channel_strip_dsp_regions_auto_duck_delay_and_live_meters_work() {
+        let sr = AUDIO_SAMPLE_RATE as usize;
+        let total = sr * 2; // 2.0 s
+
+        // 1. Mono sum + hard-right pan + 85 Hz HPF + mid EQ + cut region [0.4..0.8]
+        let mut left_only_rumble_and_voice = Vec::with_capacity(total);
+        for i in 0..total {
+            let t = i as f64 / SAMPLE_RATE_F64;
+            let s = (2.0 * PI * 40.0 * t).sin() as f32 * 0.25
+                + (2.0 * PI * 1800.0 * t).sin() as f32 * 0.12;
+            left_only_rumble_and_voice.push([s, 0.0]);
+        }
+        let game_bed = sine_pcm_f32(1000.0, 0.35, total);
+
+        let mut stems = StreamingLiveMixStems::from_raw_pcm_for_test(vec![
+            ("Game".to_string(), game_bed),
+            ("Microphone".to_string(), left_only_rumble_and_voice),
+        ]);
+
+        let mut mic_cfg = RemixTrackGain::unity("Microphone");
+        mic_cfg.mono = true;
+        mic_cfg.pan = 100; // hard right -> L must be ~0, R carries centered signal
+        mic_cfg.hpf_enabled = true;
+        mic_cfg.eq_mid_db = 6;
+        mic_cfg
+            .regions
+            .push(replay_core::RemixMuteRegion::mute(0.4, 0.8));
+
+        let mut game_cfg = RemixTrackGain::unity("Game");
+        game_cfg.muted = true; // isolate Microphone first
+
+        let mix_cfg = RemixMixConfig {
+            tracks: vec![game_cfg, mic_cfg],
+            master: RemixMasterSettings::default(),
+        };
+
+        let mut out = Vec::with_capacity(total);
+        let mut block = vec![[0.0_f32; 2]; AUDITION_BLOCK_FRAMES];
+        let mut last_meters = LiveMixMeterSnapshot::default();
+        let mut cur = 0;
+        while cur + AUDITION_BLOCK_FRAMES <= total {
+            last_meters = stems.render_block_with_config(cur, &mix_cfg, 1.0, false, &mut block);
+            out.extend_from_slice(&block);
+            cur += AUDITION_BLOCK_FRAMES;
+        }
+
+        // Active meters populated cleanly for Mic (and muted for Game)
+        let mic_m = last_meters
+            .tracks
+            .iter()
+            .find(|m| m.label == "Microphone")
+            .expect("mic meter");
+        let game_m = last_meters
+            .tracks
+            .iter()
+            .find(|m| m.label == "Game")
+            .expect("game meter");
+        assert!(mic_m.peak_db > -25.0);
+        assert!(game_m.peak_db <= -119.0);
+        assert!(last_meters.master_right_db > -25.0);
+        assert!(last_meters.master_left_db <= -80.0);
+
+        // Inside the cut region [0.45..0.75], audio must be silenced (< -60 dB)
+        let cut_slice = &out[(sr * 45) / 100..(sr * 75) / 100];
+        let cut_peak = cut_slice
+            .iter()
+            .fold(0.0_f32, |acc, &[l, r]| acc.max(l.abs()).max(r.abs()));
+        assert!(
+            cut_peak < 1e-4,
+            "expected silence inside cut region, got {cut_peak}"
+        );
+
+        // Outside the cut region [1.0..1.8], 40 Hz rumble must be strongly attenuated vs boosted 1.8 kHz
+        let post_slice = &out[sr..(sr * 18) / 10];
+        let r_only: Vec<[f32; 2]> = post_slice.iter().map(|&[_, r]| [r, r]).collect();
+        let rumble_rms = goertzel_rms(&r_only, 40.0);
+        let voice_rms = goertzel_rms(&r_only, 1800.0);
+        assert!(
+            ratio_db(voice_rms, rumble_rms) > 12.0,
+            "HPF + mid boost should strongly favor 1.8 kHz over 40 Hz rumble"
+        );
+
+        // 2. Sidechain Auto-Duck: Game attenuated while Mic speaks
+        let mut duck_stems = StreamingLiveMixStems::from_raw_pcm_for_test(vec![
+            ("Game".to_string(), sine_pcm_f32(1000.0, 0.35, sr)),
+            ("Microphone".to_string(), sine_pcm_f32(400.0, 0.25, sr)),
+        ]);
+        let duck_cfg = RemixMixConfig {
+            tracks: vec![
+                RemixTrackGain::unity("Game"),
+                RemixTrackGain::unity("Microphone"),
+            ],
+            master: RemixMasterSettings {
+                auto_duck_enabled: true,
+                auto_duck_db: 12,
+                ..RemixMasterSettings::default()
+            },
+        };
+        let mut duck_out = Vec::with_capacity(sr);
+        let mut min_duck_atten = 0.0_f32;
+        for step in 0..(sr / AUDITION_BLOCK_FRAMES) {
+            let m = duck_stems.render_block_with_config(
+                step * AUDITION_BLOCK_FRAMES,
+                &duck_cfg,
+                1.0,
+                false,
+                &mut block,
+            );
+            min_duck_atten = min_duck_atten.min(m.duck_atten_db);
+            duck_out.extend_from_slice(&block);
+        }
+        assert!(
+            min_duck_atten < -9.0,
+            "expected >9 dB sidechain duck attenuation, got {min_duck_atten:.2} dB"
+        );
+        let steady = &duck_out[sr / 3..(sr * 9) / 10];
+        let game_ref = 0.35_f64 / std::f64::consts::SQRT_2;
+        assert!(
+            ratio_db(goertzel_rms(steady, 1000.0), game_ref) < -9.0,
+            "Game tone must be ducked while Microphone speaks"
+        );
+
+        // 3. Per-track positive delay_ms shifts an impulse forward cleanly
+        let mut impulse = vec![[0.0_f32; 2]; sr];
+        impulse[1000] = [0.8, 0.8];
+        let mut delay_stems =
+            StreamingLiveMixStems::from_raw_pcm_for_test(vec![("Game".to_string(), impulse)]);
+        let mut delayed_track = RemixTrackGain::unity("Game");
+        delayed_track.delay_ms = 50; // +2400 samples -> lands at frame 3400
+        let delay_cfg = RemixMixConfig {
+            tracks: vec![delayed_track],
+            master: RemixMasterSettings::default(),
+        };
+        let mut delay_out = vec![[0.0_f32; 2]; 4800];
+        let _ = delay_stems.render_block_with_config(0, &delay_cfg, 1.0, false, &mut delay_out);
+        assert!(delay_out[1000][0].abs() < 1e-5);
+        assert!((delay_out[3400][0] - 0.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wav_mixdown_trimmed_remix_and_discord_pcm_source_export_cleanly() {
+        let dir = std::env::temp_dir().join(format!("wisp_p303_wav_pcm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("clip_src.mp4");
+        let wav_out = dir.join("clip_src_remix.wav");
+        let trimmed_mp4 = dir.join("clip_src_trim_remix.mp4");
+
+        let total_frames = AUDIO_SAMPLE_RATE as usize * 2; // 2.0 s
+        let amp = 0.2_f32;
+        let game = sine_pcm_f32(520.0, amp, total_frames);
+        let voice = sine_pcm_f32(1480.0, amp, total_frames);
+        let (acfg, p_game) = encode_stereo_aac(&game, 192);
+        let (_, p_voice) = encode_stereo_aac(&voice, 192);
+        let (vcfg, v_pkts) = make_synthetic_video_packets(120);
+
+        write_av_mp4_tracks_file(
+            &src,
+            &vcfg,
+            &v_pkts,
+            &[
+                NamedAudioTrackInput {
+                    label: "MasterMix",
+                    config: &acfg,
+                    packets: &p_game,
+                },
+                NamedAudioTrackInput {
+                    label: "Game",
+                    config: &acfg,
+                    packets: &p_game,
+                },
+                NamedAudioTrackInput {
+                    label: "VoiceChat",
+                    config: &acfg,
+                    packets: &p_voice,
+                },
+            ],
+        )
+        .expect("write src mp4");
+
+        let orig_sha = sha256_file(&src);
+        let mut voice_muted = RemixTrackGain::unity("VoiceChat");
+        voice_muted.muted = true;
+        let tracks = vec![RemixTrackGain::unity("Game"), voice_muted];
+
+        // 1. Standalone 48 kHz 16-bit stereo WAV mixdown
+        let wav_sum = export_remixed_wav(&ClipRemixRequest {
+            input_path: src.clone(),
+            output_path: wav_out.clone(),
+            tracks: tracks.clone(),
+            uncategorized_loss_acknowledged: true,
+            bitrate_kbps: 192,
+            master: RemixMasterSettings::default(),
+            range_secs: None,
+        })
+        .expect("export wav");
+        assert_eq!(wav_sum.audio_tracks_written, 1);
+        let wav_bytes = fs::read(&wav_out).expect("read wav");
+        assert!(wav_bytes.len() > 44);
+        assert_eq!(&wav_bytes[0..4], b"RIFF");
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+        assert_eq!(&wav_bytes[36..40], b"data");
+        let ch = u16::from_le_bytes([wav_bytes[22], wav_bytes[23]]);
+        let sr = u32::from_le_bytes([wav_bytes[24], wav_bytes[25], wav_bytes[26], wav_bytes[27]]);
+        assert_eq!(ch, 2);
+        assert_eq!(sr, 48_000);
+
+        // 2. Trimmed + remixed lossless-video MP4 export [1.0..2.0]
+        let trim_sum = export_remixed_clip(&ClipRemixRequest {
+            input_path: src.clone(),
+            output_path: trimmed_mp4.clone(),
+            tracks: tracks.clone(),
+            uncategorized_loss_acknowledged: true,
+            bitrate_kbps: 192,
+            master: RemixMasterSettings::default(),
+            range_secs: Some((1.0, 2.0)),
+        })
+        .expect("export trimmed remix");
+        assert_eq!(trim_sum.audio_tracks_written, 1);
+        assert!(trim_sum.duration_secs <= 1.25 && trim_sum.duration_secs >= 0.8);
+        assert_eq!(sha256_file(&src), orig_sha);
+
+        // 3. Streaming Discord PcmSource adapter
+        let mut pcm_src = RemixPcmSource::open(
+            &src,
+            RemixMixConfig {
+                tracks,
+                master: RemixMasterSettings::default(),
+            },
+            true,
+            Some((0.5, 1.5)),
+        )
+        .expect("open RemixPcmSource");
+        assert_eq!(pcm_src.sample_rate(), 48_000);
+        assert_eq!(pcm_src.channels(), 2);
+        let mut total_scalars = 0_usize;
+        let mut buf = vec![0.0_f32; 2048];
+        loop {
+            let n = pcm_src.read_interleaved_f32(&mut buf).expect("read pcm");
+            if n == 0 {
+                break;
+            }
+            total_scalars += n;
+        }
+        assert_eq!(total_scalars, AUDIO_SAMPLE_RATE as usize * 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

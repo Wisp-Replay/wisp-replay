@@ -32,12 +32,14 @@ pub const APP_VERSION: &str = env!("WISP_APP_VERSION");
 pub use adapter::{AdapterCandidate, AdapterSelectionError, select_hardware_adapter};
 pub use audio_routing::{
     AudioSessionRecord, AudioSessionState, AudioTrackCategory, CaptureManifest,
-    CategoryManifestEntry, CategoryPolicy, CategoryTargetPlan, ClipAudioTrackInfo, ClipRemixProbe,
-    ClipRemixRequest, ClipRemixSummary, EndpointMetadata, LifecycleTelemetry, LoopbackMode,
-    ObservedInterval, OsEvidence, ProcessIdentity, ProcessKey, RemixPlanError, RemixTrackGain,
-    RoutingPlan, SelectiveRemixAudit, SelectiveRemixRequest, SourceConfidence, StemFrame,
-    StemFrameFlags, audio_manifest_sidecar_path, find_audio_manifest_sidecar_path,
-    is_valid_direct_parent, legacy_audio_manifest_sidecar_path,
+    CategoryManifestEntry, CategoryPolicy, CategoryTargetPlan, ClipAudioTrackInfo,
+    ClipAudioWaveforms, ClipRemixProbe, ClipRemixRequest, ClipRemixSummary, EndpointMetadata,
+    LifecycleTelemetry, LiveMixMeterSnapshot, LoopbackMode, ObservedInterval, OsEvidence,
+    ProcessIdentity, ProcessKey, RemixMasterSettings, RemixMixConfig, RemixMuteRegion,
+    RemixNormalizeMode, RemixPlanError, RemixTrackGain, RoutingPlan, SelectiveRemixAudit,
+    SelectiveRemixRequest, SourceConfidence, StemFrame, StemFrameFlags, TrackMeterLevel,
+    TrackWaveformData, audio_manifest_sidecar_path, compute_remix_normalize_gain,
+    find_audio_manifest_sidecar_path, is_valid_direct_parent, legacy_audio_manifest_sidecar_path,
     legacy_stem_audio_manifest_sidecar_path, normalize_exe_name, resolve_category_plan,
     validate_selective_remix_plan,
 };
@@ -77,7 +79,7 @@ pub use library::{
     find_bookmarks_sidecar_path, legacy_bookmarks_sidecar_path, library_meta_path,
     migrate_clips_directory, preview_clips_directory_migration, preview_storage_retention,
     prune_orphaned_sidecars, remove_clip_sidecars, run_storage_retention, unique_derived_clip_path,
-    wisp_metadata_dir,
+    unique_derived_path_with_ext, wisp_metadata_dir,
 };
 pub use pacer::{FramePacer, PaceDecision};
 pub use packet::{

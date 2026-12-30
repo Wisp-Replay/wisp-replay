@@ -63,8 +63,8 @@ use crate::audio_isolation_cli::{
     AudioIsolationMode, run_audio_emit_fixture, run_audio_isolation_test, run_audio_probe,
 };
 use crate::clip_remix::{
-    RemixClipCliArgs, copy_audio_manifest_sidecar, export_remixed_clip, probe_clip_audio,
-    run_remix_clip_cli,
+    RemixClipCliArgs, RemixPcmSource, copy_audio_manifest_sidecar, export_remixed_clip,
+    export_remixed_wav, probe_clip_audio, run_remix_clip_cli, scan_clip_audio_waveforms,
 };
 use crate::config_io::{default_config_path, load_or_default};
 use crate::engine::{
@@ -1615,8 +1615,28 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(|e| e.to_string())
             }),
             on_probe_clip_audio: Arc::new(probe_clip_audio),
+            on_scan_clip_waveforms: Arc::new(scan_clip_audio_waveforms),
             on_export_clip_remix: Arc::new(|req| export_remixed_clip(&req)),
+            on_export_clip_wav: Arc::new(|req| export_remixed_wav(&req)),
             on_copy_for_discord: Arc::new(move |req, progress_pct, cancel_flag| {
+                let (audio_plan, cache_key_salt) = if let Some(mix_cfg) = req.remix_config {
+                    let salt = format!("remix_{:016x}", mix_cfg.cache_fingerprint());
+                    let pcm = RemixPcmSource::open(
+                        &req.clip_path,
+                        mix_cfg,
+                        req.remix_uncategorized_ack,
+                        req.range_secs,
+                    )?;
+                    (
+                        replay_export::AudioExportPlan::Pcm {
+                            source: Box::new(pcm),
+                            bitrate_kbps: 128,
+                        },
+                        Some(salt),
+                    )
+                } else {
+                    (replay_export::AudioExportPlan::Auto, None)
+                };
                 let outcome = replay_export::copy_clip_for_discord(
                     replay_export::DiscordShareOptions {
                         clip_path: req.clip_path,
@@ -1624,10 +1644,10 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
                         max_mb: req.max_mb,
                         keep_original_codec: req.keep_original_codec,
                         allow_keyframe_snap: false,
-                        audio_plan: replay_export::AudioExportPlan::Auto,
+                        audio_plan,
                         copy_to_clipboard: true,
                         cache_dir: None,
-                        cache_key_salt: None,
+                        cache_key_salt,
                     },
                     &progress_pct,
                     &cancel_flag,

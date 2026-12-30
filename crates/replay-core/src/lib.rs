@@ -88,11 +88,12 @@ pub use h264::{
 pub use library::{
     AUDIO_MANIFESTS_SUBDIR, BOOKMARKS_SUBDIR, ClipEventMeta, ClipsLayoutMigrationReport,
     CustomFolder, LEGACY_WISP_LIBRARY_META_FILENAME, LIBRARY_META_FILENAME, LibraryMetadata,
-    RetentionReport, WISP_METADATA_DIR, bookmarks_sidecar_path, compute_clips_folder_usage,
-    find_bookmarks_sidecar_path, legacy_bookmarks_sidecar_path, library_meta_path,
-    migrate_clips_directory, preview_clips_directory_migration, preview_storage_retention,
-    prune_orphaned_sidecars, remove_clip_sidecars, run_storage_retention, unique_derived_clip_path,
-    unique_derived_path_with_ext, wisp_metadata_dir,
+    RetentionReport, WISP_LAYOUT_MARKER_FILENAME, WISP_METADATA_DIR, bookmarks_sidecar_path,
+    compute_clips_folder_usage, find_bookmarks_sidecar_path, legacy_bookmarks_sidecar_path,
+    library_meta_path, migrate_clips_directory, organize_clips_directory_if_needed,
+    preview_clips_directory_migration, preview_storage_retention, prune_orphaned_sidecars,
+    remove_clip_sidecars, run_storage_retention, unique_derived_clip_path,
+    unique_derived_path_with_ext, wisp_layout_marker_path, wisp_metadata_dir,
 };
 pub use pacer::{FramePacer, PaceDecision};
 pub use packet::{

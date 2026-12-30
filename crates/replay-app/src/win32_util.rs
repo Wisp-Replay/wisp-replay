@@ -8,32 +8,40 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{COLORREF, CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FillRect, FrameRect, GdiFlush, HBITMAP, HDC,
-    HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetTextColor,
+    DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FillRect, FrameRect, GdiFlush, GetMonitorInfoW,
+    HBITMAP, HDC, HFONT, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
-    GetCurrentThread, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+    GetCurrentProcessId, GetCurrentThread, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, ProcessPowerThrottling,
     QueryFullProcessImageNameW, SetProcessInformation, SetThreadPriority, SetWaitableTimer,
     THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST,
-    PostMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos,
-    WINDOW_EX_STYLE, WNDCLASSW, WNDPROC, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, GW_HWNDPREV, GWL_STYLE, GetClassNameW, GetClientRect, GetDesktopWindow,
+    GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, PostMessageW,
+    RegisterClassW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowDisplayAffinity,
+    SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WINDOWPOS, WNDCLASSW, WNDPROC,
+    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZE, WS_POPUP,
 };
-use windows_core::{PCWSTR, PWSTR};
+use windows_core::{BOOL, PCWSTR, PWSTR};
 
 /// Convert a UTF-8 string into a NUL-terminated UTF-16 buffer for Win32 `W` APIs.
 pub(crate) fn to_wide_z(s: &str) -> Vec<u16> {
@@ -50,6 +58,17 @@ pub(crate) const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
+/// Enable Per-Monitor DPI v2 awareness for the current process so DirectComposition overlays
+/// (`hud.rs`, `toast.rs`, `tray_menu.rs`) render at native physical pixels instead of being
+/// DPI-virtualized by DWM (which disqualifies hardware MPO promotion over fullscreen games).
+pub(crate) fn enable_per_monitor_dpi_awareness() {
+    // SAFETY: Standard Win32 DPI-awareness opt-in for our own process; safely ignored if the
+    // embedded application manifest already declared `PerMonitorV2`.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 /// Return the DPI scale factor (`dpi / 96.0`) for `hwnd`, falling back to `1.0`.
 pub(crate) fn dpi_scale(hwnd: HWND) -> f32 {
     // SAFETY: Read-only DPI query for our own HWND.
@@ -57,11 +76,190 @@ pub(crate) fn dpi_scale(hwnd: HWND) -> f32 {
     if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
 }
 
-/// Returns `true` when Windows reports an exclusive Direct3D fullscreen surface is active.
-pub(crate) fn is_exclusive_d3d_fullscreen() -> bool {
-    // SAFETY: Standard read-only Shell notification state query (zero process inspection).
+/// Return the effective DPI scale factor (`dpi_x / 96.0`) for `hmon`, falling back to
+/// `fallback_hwnd`'s DPI or `1.0`.
+pub(crate) fn monitor_dpi_scale(hmon: HMONITOR, fallback_hwnd: Option<HWND>) -> f32 {
+    let mut dpi_x = 0_u32;
+    let mut dpi_y = 0_u32;
+    // SAFETY: Standard read-only per-monitor DPI query.
+    if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+        && dpi_x > 0
+    {
+        dpi_x as f32 / 96.0
+    } else {
+        fallback_hwnd.map_or(1.0, dpi_scale)
+    }
+}
+
+/// Return the `HMONITOR` currently containing `hwnd`, if valid.
+pub(crate) fn window_monitor(hwnd: HWND) -> Option<HMONITOR> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // SAFETY: Read-only monitor lookup for `hwnd`.
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    (!hmon.0.is_null()).then_some(hmon)
+}
+
+/// Returns `true` iff `overlay_hwnd` sits strictly above `target_hwnd` in the Win32 top-level
+/// Z-order (walking `GW_HWNDPREV` upward from `target_hwnd`).
+///
+/// Used by floating overlays to avoid gratuitously hammering `SetWindowPos(HWND_TOPMOST)` when
+/// already above the active game window, while recovering immediately if a Borderless/FSO window
+/// slips above the overlay.
+pub(crate) fn is_window_above(overlay_hwnd: HWND, target_hwnd: HWND) -> bool {
+    if overlay_hwnd.0.is_null() || target_hwnd.0.is_null() || overlay_hwnd == target_hwnd {
+        return true;
+    }
+    let mut cur = target_hwnd;
+    // Bounded walk guards against concurrent Win32 Z-order mutations.
+    for _ in 0..256 {
+        // SAFETY: Read-only top-level Z-order traversal.
+        let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
+            return false;
+        };
+        if prev.0.is_null() {
+            return false;
+        }
+        if prev == overlay_hwnd {
+            return true;
+        }
+        cur = prev;
+    }
+    false
+}
+
+/// Disable DWM show/hide transition animations on an overlay HWND so revealing or hiding it over
+/// a fullscreen/borderless game never triggers a DWM fade animation that demotes Independent Flip.
+pub(crate) fn disable_dwm_transitions(hwnd: HWND) {
+    let disable = BOOL(1);
+    // SAFETY: Sets `DWMWA_TRANSITIONS_FORCEDISABLED` strictly on our own overlay HWND.
     unsafe {
-        SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disable).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+/// Enforce `SWP_NOACTIVATE` inside `WM_WINDOWPOSCHANGING` so Win32/DWM window-position transitions
+/// can never activate a non-activating overlay HWND or steal foreground focus from a game.
+///
+/// # Safety
+/// Must only be called from a `WM_WINDOWPOSCHANGING` handler with the message's `lparam`.
+pub(crate) unsafe fn enforce_noactivate_windowpos(lparam: LPARAM) {
+    if lparam.0 != 0 {
+        // SAFETY: Caller guarantees `lparam` is the valid `WINDOWPOS` pointer from `WM_WINDOWPOSCHANGING`.
+        let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+        wp.flags |= SWP_NOACTIVATE;
+    }
+}
+
+/// Apply `SetWindowDisplayAffinity` only when `desired_excluded` differs from `applied_excluded`,
+/// avoiding redundant DWM surface rebuilds on every overlay show/toggle.
+pub(crate) fn sync_capture_exclusion_cached(
+    hwnd: HWND,
+    applied_excluded: &mut bool,
+    desired_excluded: bool,
+) {
+    if *applied_excluded == desired_excluded {
+        return;
+    }
+    // SAFETY: Updates display affinity strictly on our own top-level overlay HWND.
+    unsafe {
+        let _ = SetWindowDisplayAffinity(
+            hwnd,
+            if desired_excluded {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            },
+        );
+    }
+    *applied_excluded = desired_excluded;
+}
+
+/// Pure geometry/style check used by [`is_exclusive_d3d_fullscreen`] to guard against Windows
+/// leaving `SHQueryUserNotificationState()` stuck at `QUNS_RUNNING_D3D_FULL_SCREEN` while a game
+/// is minimized in the background and a normal desktop window is in the foreground.
+pub(crate) fn is_foreground_fullscreen_surface(
+    fg_rect: RECT,
+    mon_rect: RECT,
+    style: u32,
+    class_name: &str,
+    is_visible: bool,
+    is_iconic: bool,
+    is_own_process: bool,
+) -> bool {
+    if !is_visible || is_iconic || is_own_process {
+        return false;
+    }
+    if matches!(
+        class_name,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return false;
+    }
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    let is_maximized = (style & WS_MAXIMIZE.0) != 0;
+    if has_caption && is_maximized {
+        return false;
+    }
+    fg_rect.left <= mon_rect.left
+        && fg_rect.top <= mon_rect.top
+        && fg_rect.right >= mon_rect.right
+        && fg_rect.bottom >= mon_rect.bottom
+}
+
+/// Returns `true` when Windows reports an exclusive Direct3D fullscreen surface is active AND the
+/// current foreground window actually occupies a full monitor as a non-desktop fullscreen surface.
+///
+/// Cross-checking the foreground window prevents false positives when a minimized D3D game in the
+/// background leaves `SHQueryUserNotificationState()` stuck at `QUNS_RUNNING_D3D_FULL_SCREEN`
+/// while the user is interacting with the Windows desktop or a normal maximized app.
+pub(crate) fn is_exclusive_d3d_fullscreen() -> bool {
+    // SAFETY: Standard read-only Shell & Win32 foreground/monitor queries (zero process inspection).
+    unsafe {
+        if !SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+        {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg == GetDesktopWindow() || fg == GetShellWindow() {
+            return false;
+        }
+        let mut fg_pid = 0_u32;
+        let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        let is_own_process = fg_pid != 0 && fg_pid == GetCurrentProcessId();
+        let is_visible = IsWindowVisible(fg).as_bool();
+        let is_iconic = IsIconic(fg).as_bool();
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+
+        let mut cls_buf = [0_u16; 64];
+        let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
+        let class_name = String::from_utf16_lossy(&cls_buf[..cls_len.min(cls_buf.len())]);
+
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut fg_rect = RECT::default();
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() || GetWindowRect(fg, &mut fg_rect).is_err() {
+            return false;
+        }
+
+        is_foreground_fullscreen_surface(
+            fg_rect,
+            mi.rcMonitor,
+            style,
+            &class_name,
+            is_visible,
+            is_iconic,
+            is_own_process,
+        )
     }
 }
 
@@ -196,7 +394,7 @@ pub(crate) unsafe fn create_dcomp_popup_window_with_ex(
             | WS_EX_NOACTIVATE
             | WS_EX_NOREDIRECTIONBITMAP
             | extra_ex_style;
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             ex_style,
             PCWSTR(class_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
@@ -209,7 +407,9 @@ pub(crate) unsafe fn create_dcomp_popup_window_with_ex(
             None,
             hinstance,
             None,
-        )
+        )?;
+        disable_dwm_transitions(hwnd);
+        Ok(hwnd)
     }
 }
 
@@ -399,7 +599,6 @@ impl Drop for TopDownDib {
 pub(crate) struct DCompPaintGuard {
     hwnd: HWND,
     ps: PAINTSTRUCT,
-    client_rect: RECT,
     dib: Option<TopDownDib>,
 }
 
@@ -420,7 +619,6 @@ impl DCompPaintGuard {
             Some(Self {
                 hwnd,
                 ps,
-                client_rect,
                 dib: Some(dib),
             })
         }
@@ -428,10 +626,6 @@ impl DCompPaintGuard {
 
     pub(crate) fn dc(&self) -> HDC {
         self.dib.as_ref().expect("paint DIB alive").dc()
-    }
-
-    pub(crate) fn client_rect(&self) -> RECT {
-        self.client_rect
     }
 
     pub(crate) fn width(&self) -> i32 {
@@ -597,5 +791,91 @@ impl Drop for HighResWaitableTimer {
                 let _ = CloseHandle(handle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn foreground_fullscreen_surface_rejects_desktop_and_maximized_apps_but_matches_games() {
+        let mon = rect(0, 0, 1920, 1080);
+
+        // Maximized desktop app (taskbar visible) while an FSE game is minimized in background.
+        assert!(!is_foreground_fullscreen_surface(
+            rect(-8, -8, 1928, 1040),
+            mon,
+            WS_CAPTION.0 | WS_MAXIMIZE.0,
+            "Chrome_WidgetWin_1",
+            true,
+            false,
+            false,
+        ));
+
+        // Maximized desktop app even with auto-hide taskbar covering full monitor height.
+        assert!(!is_foreground_fullscreen_surface(
+            rect(-8, -8, 1928, 1088),
+            mon,
+            WS_CAPTION.0 | WS_MAXIMIZE.0,
+            "Chrome_WidgetWin_1",
+            true,
+            false,
+            false,
+        ));
+
+        // Desktop shell and taskbar never count as an exclusive D3D game.
+        assert!(!is_foreground_fullscreen_surface(
+            mon, mon, 0, "Progman", true, false, false,
+        ));
+        assert!(!is_foreground_fullscreen_surface(
+            mon,
+            mon,
+            0,
+            "Shell_TrayWnd",
+            true,
+            false,
+            false,
+        ));
+
+        // Minimized game or own Wisp window never suppresses the HUD.
+        assert!(!is_foreground_fullscreen_surface(
+            mon,
+            mon,
+            0,
+            "VALORANTUnrealWindow",
+            true,
+            true,
+            false,
+        ));
+        assert!(!is_foreground_fullscreen_surface(
+            mon,
+            mon,
+            0,
+            "WispAppWindow",
+            true,
+            false,
+            true,
+        ));
+
+        // Active foreground borderless/FSE game covering full monitor matches cleanly.
+        assert!(is_foreground_fullscreen_surface(
+            mon,
+            mon,
+            0x1400_0000,
+            "VALORANTUnrealWindow",
+            true,
+            false,
+            false,
+        ));
     }
 }

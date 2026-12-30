@@ -1851,6 +1851,11 @@ fn collect_full_system_report_with_snapshot(
         &cfg.overlay_hotkey,
         status.overlay_hotkey_registered,
     ));
+    out.push_str(&format!(
+        "  Overlay Exclusive Fullscreen Opens: {} (notice_active={})\n",
+        status.overlay_exclusive_fs_events,
+        yes_no(status.overlay_opened_over_exclusive_fullscreen)
+    ));
     out.push_str(&format_hotkey_report_line(
         "Short Clip:",
         &cfg.short_clip_hotkey,

@@ -902,22 +902,43 @@ fn handle_client_connection(
     stop: &AtomicBool,
     upgraded_to_sub: &AtomicBool,
     finished: Arc<AtomicBool>,
+    idle_read_timeout: Duration,
 ) {
-    struct ConnFinishGuard(Arc<AtomicBool>);
-    impl Drop for ConnFinishGuard {
+    struct ConnGuard<'a> {
+        reader: Option<BufReader<TcpStream>>,
+        upgraded_to_sub: &'a AtomicBool,
+        finished: Arc<AtomicBool>,
+    }
+
+    impl Drop for ConnGuard<'_> {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
+            if let Some(reader) = self.reader.take() {
+                if !self.upgraded_to_sub.load(Ordering::Acquire) {
+                    // Deliver TCP FIN immediately even while `ActiveConn.shutdown_stream`
+                    // still holds a duplicated OS socket handle awaiting `reap_finished_conns`.
+                    let _ = reader.get_ref().shutdown(Shutdown::Both);
+                }
+                drop(reader);
+            }
+            self.finished.store(true, Ordering::Release);
         }
     }
-    let _finish_guard = ConnFinishGuard(finished);
 
-    let mut reader = BufReader::with_capacity(RPC_READ_BUF_BYTES, stream);
+    let mut conn = ConnGuard {
+        reader: Some(BufReader::with_capacity(RPC_READ_BUF_BYTES, stream)),
+        upgraded_to_sub,
+        finished,
+    };
+
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        // Wait for the next frame up to `RPC_IDLE_READ_TIMEOUT`, re-checking `stop` every
-        // `RPC_IDLE_READ_SLICE` so graceful shutdown never stalls on idle persistent sessions.
+        let Some(reader) = conn.reader.as_mut() else {
+            break;
+        };
+        // Wait for the next frame up to `idle_read_timeout`, re-checking `stop` every
+        // read slice so graceful shutdown never stalls on idle persistent sessions.
         let idle_start = Instant::now();
         let has_frame = loop {
             match reader.fill_buf() {
@@ -927,8 +948,7 @@ fn handle_client_connection(
                 Err(ref err)
                     if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
                 {
-                    if stop.load(Ordering::Acquire) || idle_start.elapsed() >= RPC_IDLE_READ_TIMEOUT
-                    {
+                    if stop.load(Ordering::Acquire) || idle_start.elapsed() >= idle_read_timeout {
                         break false;
                     }
                 }
@@ -938,7 +958,7 @@ fn handle_client_connection(
         if !has_frame || stop.load(Ordering::Acquire) {
             break;
         }
-        let req: CompanionEnvelopeReq = match read_json_frame(&mut reader) {
+        let req: CompanionEnvelopeReq = match read_json_frame(reader) {
             Ok(r) => r,
             Err(IpcError::Io(ref err))
                 if matches!(
@@ -969,12 +989,14 @@ fn handle_client_connection(
         }
 
         if let CompanionRequest::SubscribeEvents { filter } = req.request {
-            upgraded_to_sub.store(true, Ordering::Release);
             if let Ok(ack_frame) = encode_json_frame(&CompanionResponse::Subscribed {
                 protocol_version: PROTOCOL_VERSION,
             }) {
-                let raw_stream = reader.into_inner();
-                bus.add_subscriber(filter, raw_stream, ack_frame);
+                upgraded_to_sub.store(true, Ordering::Release);
+                if let Some(owned_reader) = conn.reader.take() {
+                    let raw_stream = owned_reader.into_inner();
+                    bus.add_subscriber(filter, raw_stream, ack_frame);
+                }
             }
             break;
         }
@@ -1004,6 +1026,27 @@ impl CompanionServerGuard {
         bus: CompanionEventBus,
         on_open_clip: Option<CompanionOpenClipFn>,
     ) -> Result<Self, String> {
+        Self::start_with_idle_timeout(
+            token,
+            install_flavor,
+            handle,
+            bus,
+            on_open_clip,
+            RPC_IDLE_READ_TIMEOUT,
+            RPC_IDLE_READ_SLICE,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_idle_timeout(
+        token: String,
+        install_flavor: InstallFlavor,
+        handle: EngineHandle,
+        bus: CompanionEventBus,
+        on_open_clip: Option<CompanionOpenClipFn>,
+        idle_read_timeout: Duration,
+        idle_read_slice: Duration,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("companion IPC bind failed: {e}"))?;
         let addr = listener
@@ -1016,6 +1059,9 @@ impl CompanionServerGuard {
         let active_conns_bg = Arc::clone(&active_conns);
         let bus_bg = bus.clone();
         let token_arc: Arc<str> = Arc::from(token);
+        let read_slice = idle_read_slice
+            .min(idle_read_timeout)
+            .max(Duration::from_millis(1));
 
         let join = thread::Builder::new()
             .name("wisp-companion-ipc".into())
@@ -1029,7 +1075,7 @@ impl CompanionServerGuard {
                         continue;
                     };
                     let _ = stream.set_nodelay(true);
-                    let _ = stream.set_read_timeout(Some(RPC_IDLE_READ_SLICE));
+                    let _ = stream.set_read_timeout(Some(read_slice));
                     let _ = stream.set_write_timeout(Some(RPC_WRITE_TIMEOUT));
 
                     let active_count = reap_finished_conns(&active_conns_bg);
@@ -1075,6 +1121,7 @@ impl CompanionServerGuard {
                                 &stop_conn,
                                 &upgraded_conn,
                                 finished_conn,
+                                idle_read_timeout,
                             );
                         }) {
                         Ok(conn_join) => {
@@ -1104,6 +1151,20 @@ impl CompanionServerGuard {
             active_conns,
             join: Some(join),
         })
+    }
+
+    #[cfg(test)]
+    fn active_conn_counts(&self) -> (usize, usize) {
+        let guard = self
+            .active_conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total = guard.len();
+        let finished = guard
+            .iter()
+            .filter(|c| c.finished.load(Ordering::Acquire))
+            .count();
+        (total, finished)
     }
 
     #[must_use]
@@ -1573,15 +1634,19 @@ mod tests {
     use std::time::SystemTime;
     use wisp_ipc::{CompanionClient, write_sidecar_atomic};
 
-    fn test_handle(clips_dir: PathBuf) -> EngineHandle {
+    fn test_handle_with_rx(clips_dir: PathBuf) -> (EngineHandle, mpsc::Receiver<EngineCommand>) {
         let cfg = AppConfig {
             clips_dir,
             ..AppConfig::default()
         };
-        let (tx, _rx) = mpsc::sync_channel(8);
+        let (tx, rx) = mpsc::sync_channel(8);
         let status = Arc::new(Mutex::new(EngineStatus::default()));
         let config = Arc::new(Mutex::new(cfg));
-        EngineHandle::new(tx, status, config)
+        (EngineHandle::new(tx, status, config), rx)
+    }
+
+    fn test_handle(clips_dir: PathBuf) -> EngineHandle {
+        test_handle_with_rx(clips_dir).0
     }
 
     fn unique_tmp_dir(tag: &str) -> PathBuf {
@@ -2106,6 +2171,217 @@ mod tests {
             .expect("subscribe idle");
         assert_eq!(bus.subscriber_count(), 1);
         drop(idle_sub);
+
+        let t_stop = Instant::now();
+        server.stop();
+        assert!(t_stop.elapsed() < Duration::from_secs(2));
+        assert_eq!(bus.subscriber_count(), 0);
+        assert_eq!(bus.retired_writer_count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_timeout_delivers_fin_without_reap_so_ping_and_trigger_reconnect_promptly() {
+        let idle_timeout = Duration::from_millis(50);
+        let idle_slice = Duration::from_millis(15);
+
+        // 1. Idempotent `ping()` after server idle exit with ZERO intervening connections.
+        {
+            let dir = unique_tmp_dir("idle_fin_ping");
+            let bus = CompanionEventBus::new();
+            let handle = test_handle(dir.clone());
+            let token = "10101010101010101010101010101010".to_string();
+            let mut server = CompanionServerGuard::start_with_idle_timeout(
+                token.clone(),
+                InstallFlavor::Oss,
+                handle,
+                bus,
+                None,
+                idle_timeout,
+                idle_slice,
+            )
+            .expect("start server");
+
+            let client =
+                CompanionClient::new(server.port(), token).with_timeout(Duration::from_secs(3));
+            let mut session = client.connect_session().expect("connect session");
+            assert_eq!(
+                session.ping().expect("initial ping"),
+                (std::process::id(), PROTOCOL_VERSION)
+            );
+
+            // Wait deterministically until the handler exits due to idle timeout while its
+            // `ActiveConn` entry (and cloned `shutdown_stream`) is still unreaped.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while server.active_conn_counts() != (1, 1) && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            assert_eq!(
+                server.active_conn_counts(),
+                (1, 1),
+                "handler must finish via idle timeout with ActiveConn still unreaped"
+            );
+
+            let t0 = Instant::now();
+            let (pid, proto) = session
+                .ping()
+                .expect("ping must observe FIN and reconnect immediately instead of timing out");
+            let elapsed = t0.elapsed();
+            assert_eq!(pid, std::process::id());
+            assert_eq!(proto, PROTOCOL_VERSION);
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "post-idle ping should reconnect in milliseconds, not stall 3s (took {elapsed:?})"
+            );
+
+            server.stop();
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Non-idempotent `trigger_manual_clip()` after server idle exit with ZERO intervening
+        //    connections: must observe TCP FIN in its pre-write probe and reconnect cleanly.
+        {
+            let dir = unique_tmp_dir("idle_fin_trigger");
+            let bus = CompanionEventBus::new();
+            let (handle, rx) = test_handle_with_rx(dir.clone());
+            let token = "20202020202020202020202020202020".to_string();
+            let mut server = CompanionServerGuard::start_with_idle_timeout(
+                token.clone(),
+                InstallFlavor::Oss,
+                handle,
+                bus,
+                None,
+                idle_timeout,
+                idle_slice,
+            )
+            .expect("start server");
+
+            let client =
+                CompanionClient::new(server.port(), token).with_timeout(Duration::from_secs(3));
+            let mut session = client.connect_session().expect("connect session");
+            assert_eq!(
+                session.ping().expect("initial ping"),
+                (std::process::id(), PROTOCOL_VERSION)
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while server.active_conn_counts() != (1, 1) && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            assert_eq!(
+                server.active_conn_counts(),
+                (1, 1),
+                "handler must finish via idle timeout with ActiveConn still unreaped"
+            );
+
+            let t0 = Instant::now();
+            let queued = session
+                .trigger_manual_clip(Some(30), Some("idle-fin".into()))
+                .expect("trigger_manual_clip must observe FIN pre-write and reconnect cleanly");
+            let elapsed = t0.elapsed();
+            assert!(queued);
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "post-idle trigger_manual_clip should reconnect in milliseconds (took {elapsed:?})"
+            );
+            assert!(matches!(rx.try_recv(), Ok(EngineCommand::TriggerSave(_))));
+            assert!(
+                rx.try_recv().is_err(),
+                "trigger_manual_clip must be delivered exactly once"
+            );
+
+            server.stop();
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. Unauthorized exit must still deliver the Unauthorized error frame cleanly AND send FIN.
+        {
+            let dir = unique_tmp_dir("unauth_fin");
+            let bus = CompanionEventBus::new();
+            let handle = test_handle(dir.clone());
+            let token = "30303030303030303030303030303030".to_string();
+            let mut server =
+                CompanionServerGuard::start(token, InstallFlavor::Oss, handle, bus, None)
+                    .expect("start server");
+
+            let bad_client = CompanionClient::new(server.port(), "wrong-token".into())
+                .with_timeout(Duration::from_secs(2));
+            let mut bad_session = bad_client.connect_session().expect("connect bad session");
+            assert!(matches!(
+                bad_session.ping(),
+                Err(IpcError::Protocol {
+                    code: ErrorCode::Unauthorized,
+                    ..
+                })
+            ));
+
+            server.stop();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn session_request_subscribe_events_does_not_poison_subsequent_rpcs() {
+        let dir = unique_tmp_dir("session_subscribe");
+        let bus = CompanionEventBus::new();
+        let (handle, rx) = test_handle_with_rx(dir.clone());
+        let token = "40404040404040404040404040404040".to_string();
+        let mut server = CompanionServerGuard::start(
+            token.clone(),
+            InstallFlavor::Oss,
+            handle,
+            bus.clone(),
+            None,
+        )
+        .expect("start server");
+
+        let client =
+            CompanionClient::new(server.port(), token).with_timeout(Duration::from_secs(3));
+        let mut session = client.connect_session().expect("connect session");
+        assert_eq!(
+            session.ping().expect("pre-subscribe ping"),
+            (std::process::id(), PROTOCOL_VERSION)
+        );
+
+        let resp = session
+            .request(CompanionRequest::SubscribeEvents {
+                filter: vec!["playhead-tick".into()],
+            })
+            .expect("subscribe-events via raw session.request");
+        assert_eq!(
+            resp,
+            CompanionResponse::Subscribed {
+                protocol_version: PROTOCOL_VERSION,
+            }
+        );
+
+        // Publish an event to ensure any frame pushed onto the upgraded socket cannot leak into
+        // subsequent RPC calls on `session`.
+        bus.publish(CompanionEvent::PlayheadTick {
+            clip_id: "clip-sub".into(),
+            clip_path: PathBuf::from("C:\\Clips\\clip-sub.mp4"),
+            position_ms: 1_234,
+            playing: true,
+        });
+
+        let t0 = Instant::now();
+        assert_eq!(
+            session
+                .ping()
+                .expect("ping after SubscribeEvents must open a fresh RPC stream"),
+            (std::process::id(), PROTOCOL_VERSION)
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "post-subscribe ping must not stall"
+        );
+        assert!(
+            session
+                .trigger_manual_clip(Some(15), None)
+                .expect("trigger_manual_clip after SubscribeEvents must succeed")
+        );
+        assert!(matches!(rx.try_recv(), Ok(EngineCommand::TriggerSave(_))));
 
         let t_stop = Instant::now();
         server.stop();

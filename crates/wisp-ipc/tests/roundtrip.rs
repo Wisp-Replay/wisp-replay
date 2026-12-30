@@ -728,3 +728,103 @@ fn companion_session_retries_idempotent_rpcs_on_post_write_disconnect() {
 
     server.join().expect("server thread finished");
 }
+
+#[test]
+fn companion_session_drops_upgraded_stream_after_subscribe_events_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let token = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
+
+    let server = thread::spawn(move || {
+        // Connection 1: serve Ping, then upgrade to a one-way event stream and immediately push
+        // an Event frame without ever reading another RPC from this socket.
+        let (mut s1, _) = listener.accept().unwrap();
+        accepts_bg.fetch_add(1, Ordering::SeqCst);
+        let ping_env: CompanionEnvelopeReq = read_json_frame(&mut s1).unwrap();
+        assert_eq!(ping_env.request, CompanionRequest::Ping);
+        write_json_frame(
+            &mut s1,
+            &CompanionResponse::Pong {
+                pid: 10,
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+
+        let sub_env: CompanionEnvelopeReq = read_json_frame(&mut s1).unwrap();
+        assert!(matches!(
+            sub_env.request,
+            CompanionRequest::SubscribeEvents { .. }
+        ));
+        write_json_frame(
+            &mut s1,
+            &CompanionResponse::Subscribed {
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        let _ = write_json_frame(
+            &mut s1,
+            &CompanionResponse::Event {
+                seq: 1,
+                event: CompanionEvent::PlayheadTick {
+                    clip_id: "upgrade-test".into(),
+                    clip_path: PathBuf::from("C:\\Clips\\upgrade-test.mp4"),
+                    position_ms: 500,
+                    playing: true,
+                },
+            },
+        );
+
+        // Connection 2: subsequent RPCs on the same CompanionSession must open a fresh stream.
+        let (mut s2, _) = listener.accept().unwrap();
+        accepts_bg.fetch_add(1, Ordering::SeqCst);
+        let ping2: CompanionEnvelopeReq = read_json_frame(&mut s2).unwrap();
+        assert_eq!(ping2.request, CompanionRequest::Ping);
+        write_json_frame(
+            &mut s2,
+            &CompanionResponse::Pong {
+                pid: 20,
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+
+        let trigger: CompanionEnvelopeReq = read_json_frame(&mut s2).unwrap();
+        assert!(matches!(
+            trigger.request,
+            CompanionRequest::TriggerManualClip { .. }
+        ));
+        write_json_frame(&mut s2, &CompanionResponse::ClipTriggered { queued: true }).unwrap();
+        drop(s1);
+    });
+
+    let client = CompanionClient::new(port, token).with_timeout(Duration::from_secs(2));
+    let mut session = client.connect_session().expect("connect session");
+
+    assert_eq!(session.ping().expect("ping 1"), (10, PROTOCOL_VERSION));
+    assert_eq!(
+        session
+            .request(CompanionRequest::SubscribeEvents { filter: vec![] })
+            .expect("subscribe request"),
+        CompanionResponse::Subscribed {
+            protocol_version: PROTOCOL_VERSION,
+        }
+    );
+    assert_eq!(
+        session
+            .ping()
+            .expect("subsequent ping must not reuse upgraded event stream"),
+        (20, PROTOCOL_VERSION)
+    );
+    assert!(
+        session
+            .trigger_manual_clip(Some(10), None)
+            .expect("subsequent trigger_manual_clip reuses fresh RPC stream")
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+    server.join().expect("server thread finished");
+}

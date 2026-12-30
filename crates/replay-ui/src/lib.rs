@@ -7378,4 +7378,66 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn clips_dir_migration_worker_drops_cleanly_suppressing_late_wake_and_pending_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "wisp_ui_bg_migrate_drop_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("folder_a");
+        let dir_b = base.join("folder_b");
+        fs::create_dir_all(&dir_a).expect("create dir_a");
+        fs::create_dir_all(&dir_b).expect("create dir_b");
+        fs::write(dir_b.join("clip_b.mp4"), b"mp4-b").expect("clip b");
+        fs::write(
+            dir_b.join("clip_b.bookmarks.toml"),
+            "[[bookmark]]\noffset_secs = 2.0\nlabel = \"PENDING\"\n",
+        )
+        .expect("bm b");
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let (finished_tx, finished_rx) = mpsc::sync_channel::<()>(1);
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(4);
+        let wake: UiWakeFn = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+
+        let mut worker = ClipsDirMigrationWorker::new();
+        assert!(
+            worker.request_with_runner(dir_a.clone(), Arc::clone(&wake), move |dir| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let res = organize_clips_directory_if_needed(&dir);
+                let _ = finished_tx.send(());
+                res
+            })
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker started");
+
+        // Queue a pending folder switch, then drop the worker mid-flight (simulating UI close).
+        assert!(!worker.request(dir_b.clone(), Arc::clone(&wake)));
+        drop(worker);
+
+        // Release the in-flight worker and confirm it exits cleanly without waking the closed UI
+        // or starting the dropped pending folder migration.
+        release_tx.send(()).expect("release worker");
+        finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("in-flight thread finished cleanly");
+        assert!(
+            wake_rx.try_recv().is_err(),
+            "dropping ClipsDirMigrationWorker must suppress late UI wakeups"
+        );
+        assert!(
+            dir_b.join("clip_b.bookmarks.toml").is_file(),
+            "queued pending_dir must not launch after worker teardown"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

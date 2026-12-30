@@ -17,8 +17,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,7 @@ pub const WISP_METADATA_DIR: &str = wisp_ipc::WISP_METADATA_DIR_NAME;
 pub const WISP_LAYOUT_MARKER_FILENAME: &str = ".layout-v1";
 const SAME_FILE_FIRST_PROBE_BYTES: usize = 4 * 1024;
 const SAME_FILE_CHUNK_BYTES: usize = 64 * 1024;
+static MIGRATION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Library metadata filename stored inside `<clips_dir>/.wisp/`.
 pub const LIBRARY_META_FILENAME: &str = "library.toml";
 /// Previous root-level library metadata filename (transparently read and migrated).
@@ -1141,6 +1143,167 @@ impl PreparedWispDirs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirMtimeStamp {
+    secs: u64,
+    nanos: u32,
+}
+
+impl DirMtimeStamp {
+    const fn is_coarse(self) -> bool {
+        // Whole-second (e.g. FAT32/ext3/1s-granularity) or epoch-zero timestamps cannot reliably
+        // distinguish same-second drops into `<clips_dir>`, so fall back to a full scan.
+        self.secs == 0 || self.nanos == 0
+    }
+}
+
+fn dir_mtime_stamp_from_meta(meta: &fs::Metadata) -> Option<DirMtimeStamp> {
+    if !meta.is_dir() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let since_epoch = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some(DirMtimeStamp {
+        secs: since_epoch.as_secs(),
+        nanos: since_epoch.subsec_nanos(),
+    })
+}
+
+fn clips_dir_mtime_stamp(clips_dir: &Path) -> Option<DirMtimeStamp> {
+    let meta = fs::metadata(clips_dir).ok()?;
+    dir_mtime_stamp_from_meta(&meta)
+}
+
+fn format_layout_marker(stamp: DirMtimeStamp) -> String {
+    format!(
+        "v1\ndir_mtime_secs={}\ndir_mtime_nanos={}\n",
+        stamp.secs, stamp.nanos
+    )
+}
+
+fn parse_layout_marker_mtime(raw: &str) -> Option<DirMtimeStamp> {
+    let mut lines = raw.lines();
+    if lines.next()?.trim() != "v1" {
+        return None;
+    }
+    let mut secs: Option<u64> = None;
+    let mut nanos: Option<u32> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (key, value) = trimmed.split_once('=')?;
+        match key {
+            "dir_mtime_secs" => secs = value.parse::<u64>().ok(),
+            "dir_mtime_nanos" => {
+                let parsed = value.parse::<u32>().ok()?;
+                if parsed >= 1_000_000_000 {
+                    return None;
+                }
+                nanos = Some(parsed);
+            }
+            _ => return None,
+        }
+    }
+    Some(DirMtimeStamp {
+        secs: secs?,
+        nanos: nanos?,
+    })
+}
+
+fn layout_marker_is_fresh_for_meta(clips_dir: &Path, clips_dir_meta: &fs::Metadata) -> bool {
+    let Some(current) = dir_mtime_stamp_from_meta(clips_dir_meta) else {
+        return false;
+    };
+    if current.is_coarse() {
+        return false;
+    }
+    let marker = wisp_layout_marker_path(clips_dir);
+    let Ok(raw) = fs::read_to_string(marker) else {
+        return false;
+    };
+    let Some(recorded) = parse_layout_marker_mtime(&raw) else {
+        return false;
+    };
+    if recorded.is_coarse() {
+        return false;
+    }
+    current == recorded
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoveOutcome {
+    Removed,
+    AlreadyGone,
+    Failed,
+}
+
+fn remove_file_benign_not_found(path: &Path) -> RemoveOutcome {
+    match fs::remove_file(path) {
+        Ok(()) => RemoveOutcome::Removed,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => RemoveOutcome::AlreadyGone,
+        Err(_) => RemoveOutcome::Failed,
+    }
+}
+
+fn write_bytes_create_new(dst: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("wisp");
+    let pid = std::process::id();
+    let mut tmp_path = None;
+    for _ in 0..8 {
+        let seq = MIGRATION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base}.{pid}.{seq}.migtmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                tmp_path = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    if let Some(tmp) = tmp_path {
+        let link_res = fs::hard_link(&tmp, dst);
+        let _ = fs::remove_file(&tmp);
+        match link_res {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
+            Err(_) => {
+                // Target filesystem does not support hard links (e.g. FAT32/exFAT); fall through
+                // to kernel-enforced `create_new(true)` so an existing `dst` is never overwritten.
+            }
+        }
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(dst);
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn move_file_preserving_dst_in_prepared_dir(src: &Path, dst: &Path) -> io::Result<()> {
     if dst.exists() {
         return Err(io::Error::new(
@@ -1148,30 +1311,89 @@ fn move_file_preserving_dst_in_prepared_dir(src: &Path, dst: &Path) -> io::Resul
             format!("refusing to overwrite existing {}", dst.display()),
         ));
     }
-    let mut last_rename_err = None;
-    for attempt in 0..3 {
-        match fs::rename(src, dst) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                if dst.exists() {
-                    return Err(err);
+
+    // Primary same-volume path: `hard_link` is kernel-atomic and refuses to overwrite an existing
+    // `dst` (unlike `fs::rename`, which passes `MOVEFILE_REPLACE_EXISTING` on Windows).
+    match fs::hard_link(src, dst) {
+        Ok(()) => {
+            let mut last_remove_err = None;
+            for attempt in 0..3 {
+                match fs::remove_file(src) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(err) => {
+                        let retryable =
+                            cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied;
+                        last_remove_err = Some(err);
+                        if retryable && attempt < 2 {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        break;
+                    }
                 }
-                let retryable = cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied;
-                last_rename_err = Some(err);
-                if retryable && attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                break;
             }
+            // `src` could not be unlinked (e.g. exclusively locked by another process); roll back
+            // the new hard link so we do not leave duplicates or mark migration clean.
+            let _ = fs::remove_file(dst);
+            return Err(last_remove_err.unwrap_or_else(|| {
+                io::Error::other(format!(
+                    "failed to remove migrated source {}",
+                    src.display()
+                ))
+            }));
+        }
+        Err(err)
+            if err.kind() == io::ErrorKind::AlreadyExists
+                || err.kind() == io::ErrorKind::NotFound =>
+        {
+            return Err(err);
+        }
+        Err(_) => {
+            // Fallback for cross-volume `.wisp` junctions or filesystems without hard links.
         }
     }
-    let _ = last_rename_err;
-    // Fallback for junctions / cross-volume `.wisp` mounts: atomic write to `dst`, then remove `src`.
+
     let bytes = fs::read(src)?;
-    crate::write_bytes_atomic(dst, "migtmp", &bytes)?;
-    let _ = fs::remove_file(src);
-    Ok(())
+    write_bytes_create_new(dst, &bytes)?;
+    match fs::remove_file(src) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(dst);
+            Err(err)
+        }
+    }
+}
+
+fn resolve_existing_legacy_duplicate_or_conflict(
+    legacy_path: &Path,
+    existing_canonical: &Path,
+    dry_run: bool,
+    scratch: &mut SameFileScratch,
+    report: &mut ClipsLayoutMigrationReport,
+    mutated_root: &mut bool,
+) {
+    if same_file_bytes_with_scratch(legacy_path, existing_canonical, scratch) {
+        if dry_run {
+            report.removed_duplicate_legacy += 1;
+        } else {
+            match remove_file_benign_not_found(legacy_path) {
+                RemoveOutcome::Removed => {
+                    *mutated_root = true;
+                    report.removed_duplicate_legacy += 1;
+                }
+                RemoveOutcome::AlreadyGone => {}
+                RemoveOutcome::Failed => {
+                    report.failed_ops += 1;
+                }
+            }
+        }
+    } else if !legacy_path.exists() {
+        // User or concurrent process already moved or deleted this legacy file.
+    } else {
+        report.skipped_conflicts += 1;
+    }
 }
 
 fn collect_active_clip_stems(clips_dir: &Path) -> io::Result<HashSet<String>> {
@@ -1262,10 +1484,20 @@ fn organize_clips_directory(
     clips_dir: &Path,
     dry_run: bool,
 ) -> io::Result<ClipsLayoutMigrationReport> {
+    organize_clips_directory_with_hook(clips_dir, dry_run, || {})
+}
+
+fn organize_clips_directory_with_hook(
+    clips_dir: &Path,
+    dry_run: bool,
+    after_scan: impl FnOnce(),
+) -> io::Result<ClipsLayoutMigrationReport> {
     let mut report = ClipsLayoutMigrationReport::default();
     if !clips_dir.is_dir() {
         return Ok(report);
     }
+    let pre_mtime = clips_dir_mtime_stamp(clips_dir);
+    let mut mutated_root = false;
 
     let mut active_stems: HashSet<String> = HashSet::new();
     let mut legacy_wisp_lib: Option<PathBuf> = None;
@@ -1333,18 +1565,47 @@ fn organize_clips_directory(
     let canonical_lib = prepared.wisp_dir.join(LIBRARY_META_FILENAME);
     let mut canonical_lib_ref: Option<PathBuf> =
         (wisp_existed && canonical_lib.is_file()).then(|| canonical_lib.clone());
+
+    // Test hook placed right after scanning the directory and snapshotting pre-existing `.wisp/`
+    // state so tests can deterministically exercise concurrent mid-migration deletes and edits.
+    after_scan();
+
     for legacy_path in [legacy_wisp_lib, legacy_replay_lib].into_iter().flatten() {
         if canonical_lib_ref.is_none() {
             if !dry_run {
+                let created_wisp = !prepared.wisp_ready;
                 match prepared.ensure_wisp_dir().and_then(|()| {
+                    if created_wisp {
+                        mutated_root = true;
+                    }
                     move_file_preserving_dst_in_prepared_dir(&legacy_path, &canonical_lib)
                 }) {
                     Ok(()) => {
+                        mutated_root = true;
                         canonical_lib_ref = Some(canonical_lib.clone());
                         report.migrated_library_meta = true;
                     }
-                    Err(_) if !legacy_path.exists() && canonical_lib.is_file() => {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound && !legacy_path.exists() => {
+                        // User or concurrent process deleted/moved this legacy file mid-migration.
+                        if canonical_lib.is_file() {
+                            canonical_lib_ref = Some(canonical_lib.clone());
+                        }
+                    }
+                    Err(err)
+                        if err.kind() == io::ErrorKind::AlreadyExists
+                            || canonical_lib.is_file() =>
+                    {
+                        // Concurrent live UI/daemon write created `.wisp/library.toml`; never
+                        // overwrite it. Resolve the legacy file as duplicate or conflict.
                         canonical_lib_ref = Some(canonical_lib.clone());
+                        resolve_existing_legacy_duplicate_or_conflict(
+                            &legacy_path,
+                            &canonical_lib,
+                            dry_run,
+                            &mut scratch,
+                            &mut report,
+                            &mut mutated_root,
+                        );
                     }
                     Err(_) => {
                         report.failed_ops += 1;
@@ -1354,18 +1615,15 @@ fn organize_clips_directory(
                 canonical_lib_ref = Some(legacy_path);
                 report.migrated_library_meta = true;
             }
-        } else if let Some(ref existing) = canonical_lib_ref
-            && same_file_bytes_with_scratch(&legacy_path, existing, &mut scratch)
-        {
-            if dry_run || fs::remove_file(&legacy_path).is_ok() {
-                report.removed_duplicate_legacy += 1;
-            } else {
-                report.failed_ops += 1;
-            }
-        } else if !legacy_path.exists() {
-            // Concurrent process already moved or removed this legacy file.
-        } else {
-            report.skipped_conflicts += 1;
+        } else if let Some(ref existing) = canonical_lib_ref {
+            resolve_existing_legacy_duplicate_or_conflict(
+                &legacy_path,
+                existing,
+                dry_run,
+                &mut scratch,
+                &mut report,
+                &mut mutated_root,
+            );
         }
     }
 
@@ -1395,10 +1653,19 @@ fn organize_clips_directory(
                 LegacySidecarKind::AudioManifest { unambiguously_wisp } => unambiguously_wisp,
             };
             if prune {
-                if dry_run || fs::remove_file(&src_path).is_ok() {
+                if dry_run {
                     report.removed_orphan_sidecars += 1;
                 } else {
-                    report.failed_ops += 1;
+                    match remove_file_benign_not_found(&src_path) {
+                        RemoveOutcome::Removed => {
+                            mutated_root = true;
+                            report.removed_orphan_sidecars += 1;
+                        }
+                        RemoveOutcome::AlreadyGone => {}
+                        RemoveOutcome::Failed => {
+                            report.failed_ops += 1;
+                        }
+                    }
                 }
             }
             continue;
@@ -1433,16 +1700,39 @@ fn organize_clips_directory(
 
         if existing_target.is_none() {
             let moved_ok = if !dry_run {
-                match prepared
-                    .ensure_subdir(kind)
-                    .and_then(|()| move_file_preserving_dst_in_prepared_dir(&src_path, &dst_path))
-                {
+                let created_wisp = !prepared.wisp_ready;
+                match prepared.ensure_subdir(kind).and_then(|()| {
+                    if created_wisp {
+                        mutated_root = true;
+                    }
+                    move_file_preserving_dst_in_prepared_dir(&src_path, &dst_path)
+                }) {
                     Ok(()) => {
+                        mutated_root = true;
                         planned_dsts.insert(dst_key, dst_path);
                         true
                     }
-                    Err(_) if !src_path.exists() && dst_path.is_file() => {
-                        planned_dsts.insert(dst_key, dst_path);
+                    Err(err) if err.kind() == io::ErrorKind::NotFound && !src_path.exists() => {
+                        // User or concurrent process deleted/moved this sidecar mid-migration.
+                        if dst_path.is_file() {
+                            planned_dsts.insert(dst_key, dst_path);
+                        }
+                        false
+                    }
+                    Err(err)
+                        if err.kind() == io::ErrorKind::AlreadyExists || dst_path.is_file() =>
+                    {
+                        // Concurrent live UI/daemon write created the canonical `.wisp/` sidecar;
+                        // never overwrite it. Resolve the legacy file as duplicate or conflict.
+                        planned_dsts.insert(dst_key, dst_path.clone());
+                        resolve_existing_legacy_duplicate_or_conflict(
+                            &src_path,
+                            &dst_path,
+                            dry_run,
+                            &mut scratch,
+                            &mut report,
+                            &mut mutated_root,
+                        );
                         false
                     }
                     Err(_) => {
@@ -1461,18 +1751,15 @@ fn organize_clips_directory(
                     LegacySidecarKind::AudioManifest { .. } => report.moved_audio_manifests += 1,
                 }
             }
-        } else if let Some(ref existing) = existing_target
-            && same_file_bytes_with_scratch(&src_path, existing, &mut scratch)
-        {
-            if dry_run || fs::remove_file(&src_path).is_ok() {
-                report.removed_duplicate_legacy += 1;
-            } else {
-                report.failed_ops += 1;
-            }
-        } else if !src_path.exists() {
-            // Concurrent process already moved or removed this legacy file.
-        } else {
-            report.skipped_conflicts += 1;
+        } else if let Some(ref existing) = existing_target {
+            resolve_existing_legacy_duplicate_or_conflict(
+                &src_path,
+                existing,
+                dry_run,
+                &mut scratch,
+                &mut report,
+                &mut mutated_root,
+            );
         }
     }
 
@@ -1496,8 +1783,31 @@ fn organize_clips_directory(
     if !dry_run {
         let marker = wisp_layout_marker_path(clips_dir);
         if report.skipped_conflicts == 0 && report.failed_ops == 0 {
-            if !marker.is_file() && prepared.ensure_wisp_dir().is_ok() {
-                let _ = fs::write(&marker, b"1\n");
+            let created_wisp = !prepared.wisp_ready;
+            if prepared.ensure_wisp_dir().is_ok() {
+                if created_wisp {
+                    mutated_root = true;
+                }
+                let post_mtime = clips_dir_mtime_stamp(clips_dir);
+                let concurrent_root_change = !mutated_root && pre_mtime != post_mtime;
+                match post_mtime {
+                    Some(stamp) if !stamp.is_coarse() && !concurrent_root_change => {
+                        let already_current = fs::read_to_string(&marker)
+                            .ok()
+                            .and_then(|raw| parse_layout_marker_mtime(&raw))
+                            == Some(stamp);
+                        if !already_current {
+                            let payload = format_layout_marker(stamp);
+                            let _ =
+                                crate::write_bytes_atomic(&marker, "mkrtmp", payload.as_bytes());
+                        }
+                    }
+                    _ => {
+                        // Coarse/unavailable mtime or a concurrent root change during a read-only
+                        // scan: remove any stale marker so the next check safely rescans.
+                        let _ = fs::remove_file(&marker);
+                    }
+                }
             }
         } else {
             let _ = fs::remove_file(&marker);
@@ -1515,14 +1825,22 @@ pub fn preview_clips_directory_migration(
 }
 
 /// Fast startup migration entry point that skips full directory-wide scans when
-/// `<clips_dir>/.wisp/.layout-v1` is already present.
+/// `<clips_dir>/.wisp/.layout-v1` is present and matches `<clips_dir>`'s current modification
+/// timestamp.
+///
+/// If legacy files are dropped into `<clips_dir>` later (bumping its directory `mtime` on NTFS),
+/// or if the marker is missing, unparseable, or backed by a coarse-granularity timestamp, this
+/// automatically falls back to a full migration scan.
 ///
 /// Explicit user commands (`wisp.exe organize-clips`) should call [`migrate_clips_directory`]
-/// instead so newly dropped legacy files and external `.mp4` deletions are always scanned.
+/// instead so an unconditional scan always runs regardless of the marker.
 pub fn organize_clips_directory_if_needed(
     clips_dir: &Path,
 ) -> io::Result<ClipsLayoutMigrationReport> {
-    if !clips_dir.is_dir() || wisp_layout_marker_path(clips_dir).is_file() {
+    let Ok(meta) = fs::metadata(clips_dir) else {
+        return Ok(ClipsLayoutMigrationReport::default());
+    };
+    if !meta.is_dir() || layout_marker_is_fresh_for_meta(clips_dir, &meta) {
         return Ok(ClipsLayoutMigrationReport::default());
     }
     organize_clips_directory(clips_dir, false)
@@ -1875,6 +2193,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn ensure_dir_mtime_changed(dir: &Path, previous: Option<DirMtimeStamp>) {
+        // On NTFS directory mtime ticks at ~0.5 ms; creating multiple files usually advances it
+        // immediately. If all writes landed in the exact same tick, touch & remove a probe file
+        // until the OS clock tick advances (bounded, zero fixed sleeps).
+        let probe = dir.join(".mtime_tick_probe");
+        let start = std::time::Instant::now();
+        while clips_dir_mtime_stamp(dir) == previous && start.elapsed() < Duration::from_secs(1) {
+            let _ = fs::write(&probe, b"");
+            let _ = fs::remove_file(&probe);
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn library_metadata_index_stays_synced_across_deser_mutations_and_bulk_remove() {
         let raw_toml = r#"
@@ -1998,7 +2329,7 @@ game = "CS2"
     }
 
     #[test]
-    fn layout_marker_enables_fast_path_skip_while_explicit_migrate_still_scans_new_legacy_files() {
+    fn layout_marker_fast_path_skips_when_unchanged_and_auto_migrates_dropped_legacy_files() {
         let dir = temp_dir("layout_marker_fast_path");
         let clip_a = dir.join("clip_a.mp4");
         fs::write(&clip_a, b"mp4-a").expect("clip a");
@@ -2019,56 +2350,297 @@ game = "CS2"
         assert!(preview.migrated_library_meta);
         assert!(!wisp_layout_marker_path(&dir).exists());
 
-        // First startup migration moves legacy files and writes `.wisp/.layout-v1`.
+        // First startup migration moves legacy files and writes `.wisp/.layout-v1` with root mtime.
         let first = organize_clips_directory_if_needed(&dir).expect("first startup migrate");
         assert_eq!(first.moved_bookmarks, 1);
         assert!(first.migrated_library_meta);
+        let marker = wisp_layout_marker_path(&dir);
         assert!(
-            wisp_layout_marker_path(&dir).is_file(),
+            marker.is_file(),
             "clean migration must write .wisp/.layout-v1 marker"
         );
+        let first_stamp = clips_dir_mtime_stamp(&dir);
+        let recorded_stamp =
+            parse_layout_marker_mtime(&fs::read_to_string(&marker).expect("read marker"));
+        assert_eq!(recorded_stamp, first_stamp);
 
-        // Drop a new legacy sidecar into the already-migrated folder.
+        // Prove the O(1) fast path skips scanning when `<clips_dir>` is unchanged: adding a
+        // synthetic orphan inside `.wisp/bookmarks/` does not bump `<clips_dir>` root mtime.
+        let synthetic_orphan = wisp_metadata_dir(&dir)
+            .join(BOOKMARKS_SUBDIR)
+            .join("synthetic_orphan.bookmarks.toml");
+        fs::write(&synthetic_orphan, "bookmark = []").expect("write synthetic orphan");
+        let skipped = organize_clips_directory_if_needed(&dir).expect("fast-path skip");
+        assert!(skipped.is_clean());
+        assert!(
+            synthetic_orphan.is_file(),
+            "fast-path startup check must skip full scan when root dir mtime matches marker"
+        );
+
+        // Explicit CLI `organize-clips` (`migrate_clips_directory`) still scans unconditionally.
+        let explicit = migrate_clips_directory(&dir).expect("explicit CLI migrate");
+        assert_eq!(explicit.removed_orphan_sidecars, 1);
+        assert!(!synthetic_orphan.exists());
+
+        // Drop new legacy sidecars into the already-migrated folder (bumping `<clips_dir>` mtime).
+        let stamp_before_drop = clips_dir_mtime_stamp(&dir);
         let clip_b = dir.join("clip_b.mp4");
         fs::write(&clip_b, b"mp4-b").expect("clip b");
         let legacy_bm_b = dir.join("clip_b.bookmarks.toml");
         let legacy_sc_b = dir.join("clip_b.wisp.json");
+        let legacy_au_b = dir.join("clip_b.mp4.audio.json");
         fs::write(
             &legacy_bm_b,
             "[[bookmark]]\noffset_secs = 5.0\nlabel = \"ACE\"\n",
         )
         .expect("bm b");
         fs::write(&legacy_sc_b, r#"{"clip_id":"clip_b"}"#).expect("sc b");
+        fs::write(&legacy_au_b, r#"{"categories":{}}"#).expect("audio b");
+        ensure_dir_mtime_changed(&dir, stamp_before_drop);
 
-        // Fast startup path skips scanning when `.wisp/.layout-v1` is present; legacy fallbacks
-        // continue reading the dropped files transparently.
-        let skipped = organize_clips_directory_if_needed(&dir).expect("fast-path skip");
-        assert!(skipped.is_clean());
-        assert!(
-            legacy_bm_b.is_file(),
-            "fast-path startup check must skip directory-wide migration scan when marker exists"
-        );
-        assert_eq!(
-            find_bookmarks_sidecar_path(&clip_b),
-            Some(legacy_bm_b.clone())
-        );
-        assert_eq!(
-            wisp_ipc::find_clip_sidecar_path(&clip_b),
-            Some(legacy_sc_b.clone())
-        );
-
-        // Explicit CLI `organize-clips` (`migrate_clips_directory`) always scans thoroughly and
-        // migrates newly dropped legacy files.
-        let explicit = migrate_clips_directory(&dir).expect("explicit CLI migrate");
-        assert_eq!(explicit.moved_bookmarks, 1);
-        assert_eq!(explicit.moved_sidecars, 1);
+        // Startup fast-path MUST detect the changed root mtime and auto-migrate the dropped files.
+        let auto_migrated =
+            organize_clips_directory_if_needed(&dir).expect("auto-detect dropped legacy files");
+        assert_eq!(auto_migrated.moved_bookmarks, 1);
+        assert_eq!(auto_migrated.moved_sidecars, 1);
+        assert_eq!(auto_migrated.moved_audio_manifests, 1);
+        assert_eq!(auto_migrated.failed_ops, 0);
         assert!(!legacy_bm_b.exists());
         assert!(!legacy_sc_b.exists());
+        assert!(!legacy_au_b.exists());
         assert!(bookmarks_sidecar_path(&clip_b).is_file());
         assert!(wisp_ipc::clip_sidecar_path(&clip_b).is_file());
-        assert!(wisp_layout_marker_path(&dir).is_file());
+        assert!(crate::audio_manifest_sidecar_path(&clip_b).is_file());
+        assert_eq!(
+            parse_layout_marker_mtime(&fs::read_to_string(&marker).expect("read updated marker")),
+            clips_dir_mtime_stamp(&dir),
+            "marker must update to the new post-migration root dir mtime"
+        );
+
+        // Unparseable, legacy `"1\n"`, coarse (`nanos=0`), and missing markers must all fall back
+        // to scanning cleanly and rewrite a valid marker.
+        for bad_marker in [
+            Some("1\n"),
+            Some("not-a-valid-marker"),
+            Some("v1\ndir_mtime_secs=1700000000\ndir_mtime_nanos=0\n"),
+            None,
+        ] {
+            match bad_marker {
+                Some(contents) => fs::write(&marker, contents).expect("write bad marker"),
+                None => {
+                    let _ = fs::remove_file(&marker);
+                }
+            }
+            fs::write(&synthetic_orphan, "bookmark = []").expect("seed fallback check orphan");
+            let fallback = organize_clips_directory_if_needed(&dir).expect("fallback scan");
+            assert_eq!(
+                fallback.removed_orphan_sidecars, 1,
+                "invalid/coarse/missing marker ({bad_marker:?}) must trigger fallback scan"
+            );
+            assert!(!synthetic_orphan.exists());
+            assert_eq!(
+                parse_layout_marker_mtime(&fs::read_to_string(&marker).expect("read repaired")),
+                clips_dir_mtime_stamp(&dir)
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_mid_migration_not_found_deletions_are_handled_benignly() {
+        let dir = temp_dir("concurrent_not_found");
+        let wisp_bookmarks = wisp_metadata_dir(&dir).join(BOOKMARKS_SUBDIR);
+        fs::create_dir_all(&wisp_bookmarks).expect("create wisp bookmarks");
+
+        // Surviving clip + legacy sidecar that must still migrate cleanly.
+        let clip_keep = dir.join("keep.mp4");
+        fs::write(&clip_keep, b"mp4-keep").expect("keep mp4");
+        fs::write(
+            dir.join("keep.bookmarks.toml"),
+            "[[bookmark]]\noffset_secs = 1.0\nlabel = \"KEEP\"\n",
+        )
+        .expect("keep bm");
+
+        // Active clip + sidecars that the user deletes mid-migration.
+        let clip_gone = dir.join("gone.mp4");
+        let gone_bm = dir.join("gone.bookmarks.toml");
+        let gone_sc = dir.join("gone.wisp.json");
+        fs::write(&clip_gone, b"mp4-gone").expect("gone mp4");
+        fs::write(
+            &gone_bm,
+            "[[bookmark]]\noffset_secs = 2.0\nlabel = \"GONE\"\n",
+        )
+        .expect("gone bm");
+        fs::write(&gone_sc, r#"{"clip_id":"gone"}"#).expect("gone sc");
+
+        // Duplicate legacy sidecar + orphan legacy sidecar + legacy library meta deleted mid-flight.
+        let clip_dup = dir.join("dup.mp4");
+        let dup_legacy_bm = dir.join("dup.bookmarks.toml");
+        let dup_content = "[[bookmark]]\noffset_secs = 3.0\nlabel = \"DUP\"\n";
+        fs::write(&clip_dup, b"mp4-dup").expect("dup mp4");
+        fs::write(wisp_bookmarks.join("dup.bookmarks.toml"), dup_content).expect("dup canon");
+        fs::write(&dup_legacy_bm, dup_content).expect("dup legacy");
+
+        let orphan_gone = dir.join("orphan_gone.bookmarks.toml");
+        fs::write(&orphan_gone, "bookmark = []").expect("orphan gone");
+
+        let legacy_lib = dir.join(LEGACY_WISP_LIBRARY_META_FILENAME);
+        fs::write(&legacy_lib, "favourites = [\"gone.mp4\"]\nfolders = []\n").expect("legacy lib");
+
+        let report = organize_clips_directory_with_hook(&dir, false, || {
+            // Simulate concurrent user/UI deletion after `read_dir` discovered these files.
+            fs::remove_file(&clip_gone).expect("delete gone mp4");
+            fs::remove_file(&gone_bm).expect("delete gone bm");
+            fs::remove_file(&gone_sc).expect("delete gone sc");
+            fs::remove_file(&dup_legacy_bm).expect("delete dup legacy");
+            fs::remove_file(&orphan_gone).expect("delete orphan");
+            fs::remove_file(&legacy_lib).expect("delete legacy lib");
+        })
+        .expect("mid-migration deletions must not error");
+
+        assert_eq!(
+            report.failed_ops, 0,
+            "ErrorKind::NotFound on deleted legacy sources must be benign, not failed_ops"
+        );
+        assert_eq!(report.skipped_conflicts, 0);
+        assert_eq!(report.moved_bookmarks, 1);
+        assert!(bookmarks_sidecar_path(&clip_keep).is_file());
+        assert!(!bookmarks_sidecar_path(&clip_gone).exists());
+        assert!(!wisp_ipc::clip_sidecar_path(&clip_gone).exists());
+        assert!(wisp_bookmarks.join("dup.bookmarks.toml").is_file());
+
+        // Direct helper check: missing source returns NotFound and leaves destination untouched.
+        let missing_err = move_file_preserving_dst_in_prepared_dir(
+            &dir.join("does_not_exist.bookmarks.toml"),
+            &wisp_bookmarks.join("does_not_exist.bookmarks.toml"),
+        )
+        .expect_err("missing src must return NotFound");
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            !wisp_bookmarks
+                .join("does_not_exist.bookmarks.toml")
+                .exists()
+        );
+        assert_eq!(
+            remove_file_benign_not_found(&dir.join("already_deleted.toml")),
+            RemoveOutcome::AlreadyGone
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_live_ui_wisp_edits_are_never_overwritten_during_migration() {
+        let dir = temp_dir("concurrent_no_overwrite");
+        let clip_a = dir.join("clip_a.mp4");
+        fs::write(&clip_a, b"mp4-a").expect("clip a");
+
+        // Legacy root files present when background migration starts (no `.wisp/` yet).
+        let legacy_lib = dir.join(LEGACY_WISP_LIBRARY_META_FILENAME);
+        let legacy_bm = dir.join("clip_a.bookmarks.toml");
+        let legacy_sc = dir.join("clip_a.wisp.json");
+        let legacy_au = dir.join("clip_a.mp4.audio.json");
+        fs::write(&legacy_lib, "favourites = []\nfolders = []\n").expect("legacy lib");
+        fs::write(
+            &legacy_bm,
+            "[[bookmark]]\noffset_secs = 1.0\nlabel = \"OLD\"\n",
+        )
+        .expect("legacy bm");
+        fs::write(&legacy_sc, r#"{"clip_id":"clip_a","ver":"old"}"#).expect("legacy sc");
+        fs::write(&legacy_au, r#"{"source":"old_legacy"}"#).expect("legacy au");
+
+        let newer_lib = "favourites = [\"clip_a.mp4\"]\nfolders = []\n";
+        let newer_bm = "[[bookmark]]\noffset_secs = 9.5\nlabel = \"LIVE_UI_EDIT\"\n";
+        let newer_sc = r#"{"clip_id":"clip_a","ver":"newer_live_ui"}"#;
+        let newer_au = r#"{"source":"newer_live_ui"}"#;
+
+        let report = organize_clips_directory_with_hook(&dir, false, || {
+            // Simulate live UI writing newer canonical `.wisp/` files mid-migration, after the
+            // initial `read_dir` and `.wisp/` existence snapshot saw none of them.
+            crate::write_bytes_atomic(&library_meta_path(&dir), "tmp", newer_lib.as_bytes())
+                .expect("live UI library.toml");
+            crate::write_bytes_atomic(&bookmarks_sidecar_path(&clip_a), "tmp", newer_bm.as_bytes())
+                .expect("live UI bookmarks");
+            crate::write_bytes_atomic(
+                &wisp_ipc::clip_sidecar_path(&clip_a),
+                "tmp",
+                newer_sc.as_bytes(),
+            )
+            .expect("live UI sidecar");
+            crate::write_bytes_atomic(
+                &crate::audio_manifest_sidecar_path(&clip_a),
+                "tmp",
+                newer_au.as_bytes(),
+            )
+            .expect("live UI audio manifest");
+        })
+        .expect("migration must succeed without overwriting live UI edits");
+
+        assert_eq!(report.failed_ops, 0);
+        assert_eq!(report.skipped_conflicts, 4);
+        assert!(!report.migrated_library_meta);
+        assert_eq!(report.moved_bookmarks, 0);
+        assert_eq!(report.moved_sidecars, 0);
+        assert_eq!(report.moved_audio_manifests, 0);
+
+        // Every newer `.wisp/` file MUST retain its exact live UI content.
+        assert_eq!(
+            fs::read_to_string(library_meta_path(&dir)).expect("read newer lib"),
+            newer_lib
+        );
+        assert_eq!(
+            fs::read_to_string(bookmarks_sidecar_path(&clip_a)).expect("read newer bm"),
+            newer_bm
+        );
+        assert_eq!(
+            fs::read_to_string(wisp_ipc::clip_sidecar_path(&clip_a)).expect("read newer sc"),
+            newer_sc
+        );
+        assert_eq!(
+            fs::read_to_string(crate::audio_manifest_sidecar_path(&clip_a)).expect("read newer au"),
+            newer_au
+        );
+        // Differing legacy copies are spared rather than silently deleted, and marker stays absent.
+        assert!(legacy_lib.is_file());
+        assert!(legacy_bm.is_file());
+        assert!(legacy_sc.is_file());
+        assert!(legacy_au.is_file());
+        assert!(!wisp_layout_marker_path(&dir).exists());
+
+        // Direct non-overwrite contract check on `move_file_preserving_dst_in_prepared_dir`.
+        let err =
+            move_file_preserving_dst_in_prepared_dir(&legacy_bm, &bookmarks_sidecar_path(&clip_a))
+                .expect_err("must refuse to overwrite existing canonical file");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read_to_string(bookmarks_sidecar_path(&clip_a)).expect("read after refusal"),
+            newer_bm
+        );
+
+        // Sub-case: simulate `LibraryMetadata::save` concurrently creating `.wisp/library.toml`
+        // AND removing legacy `.wisp-library.toml` mid-migration (benign, zero conflicts/failures).
+        let dir2 = temp_dir("concurrent_lib_save");
+        fs::write(
+            dir2.join(LEGACY_WISP_LIBRARY_META_FILENAME),
+            "favourites = []\nfolders = []\n",
+        )
+        .expect("legacy lib 2");
+        let mut live_meta = LibraryMetadata::default();
+        live_meta.toggle_favourite("starred_live.mp4");
+        let report2 = organize_clips_directory_with_hook(&dir2, false, || {
+            live_meta
+                .save(&dir2)
+                .expect("concurrent LibraryMetadata::save");
+        })
+        .expect("concurrent LibraryMetadata::save must complete cleanly");
+        assert_eq!(report2.failed_ops, 0);
+        assert_eq!(report2.skipped_conflicts, 0);
+        let reloaded = LibraryMetadata::try_load(&dir2).expect("reload live meta");
+        assert!(reloaded.is_favourite("starred_live.mp4"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 
     #[test]

@@ -1,5 +1,8 @@
+use std::io::Cursor;
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -8,8 +11,8 @@ use wisp_ipc::{
     CompanionClient, CompanionEnvelopeReq, CompanionEvent, CompanionRequest, CompanionResponse,
     DaemonEndpointFile, ExtensionManifest, InstallFlavor, PROTOCOL_VERSION, SIDECARS_SUBDIR_NAME,
     WISP_METADATA_DIR_NAME, clip_sidecar_path, constant_time_eq, detect_vfr_drop_flag,
-    discover_extensions, find_clip_sidecar_path, legacy_clip_sidecar_path, read_json_frame,
-    read_sidecar, write_json_frame, write_sidecar_atomic,
+    discover_extensions, encode_json_frame, find_clip_sidecar_path, legacy_clip_sidecar_path,
+    read_json_frame, read_sidecar, write_json_frame, write_sidecar_atomic,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -339,4 +342,140 @@ fn companion_client_roundtrip_rpc_and_event_stream() {
     assert_eq!(ev2.topic_name(), "shutdown-requested");
 
     handle.join().expect("server thread finished");
+}
+
+#[test]
+fn encode_json_frame_preserves_length_prefixed_wire_format() {
+    let req = CompanionEnvelopeReq {
+        token: "abcd".into(),
+        request: CompanionRequest::Ping,
+    };
+    let encoded = encode_json_frame(&req).expect("encode frame");
+    assert!(encoded.len() > 4);
+    let declared_len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
+    assert_eq!(declared_len, encoded.len() - 4);
+
+    let mut cursor = Cursor::new(encoded);
+    let decoded: CompanionEnvelopeReq = read_json_frame(&mut cursor).expect("decode frame");
+    assert_eq!(decoded, req);
+}
+
+#[test]
+fn companion_session_reuses_connection_and_reconnects_after_server_eof() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let token = "0123456789abcdef0123456789abcdef".to_string();
+    let server_token = token.clone();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
+
+    let server = thread::spawn(move || {
+        // Connection 1: serve 3 sequential RPCs on the same TCP stream, then close (EOF).
+        let (mut s1, _) = listener.accept().unwrap();
+        accepts_bg.fetch_add(1, Ordering::SeqCst);
+        for _ in 0..3 {
+            let env: CompanionEnvelopeReq = read_json_frame(&mut s1).unwrap();
+            assert!(constant_time_eq(
+                env.token.as_bytes(),
+                server_token.as_bytes()
+            ));
+            let resp = match env.request {
+                CompanionRequest::Hello { .. } => CompanionResponse::HelloAck {
+                    protocol_version: PROTOCOL_VERSION,
+                    app_version: "0.1.0".into(),
+                    install_flavor: InstallFlavor::Oss,
+                    pid: 101,
+                    capabilities: vec!["clips".into()],
+                },
+                CompanionRequest::Ping => CompanionResponse::Pong {
+                    pid: 101,
+                    protocol_version: PROTOCOL_VERSION,
+                },
+                other => panic!("unexpected request: {other:?}"),
+            };
+            write_json_frame(&mut s1, &resp).unwrap();
+        }
+        drop(s1);
+
+        // Connection 2: accept transparent reconnect after EOF and serve 2 more pings.
+        let (mut s2, _) = listener.accept().unwrap();
+        accepts_bg.fetch_add(1, Ordering::SeqCst);
+        for _ in 0..2 {
+            let env: CompanionEnvelopeReq = read_json_frame(&mut s2).unwrap();
+            assert!(constant_time_eq(
+                env.token.as_bytes(),
+                server_token.as_bytes()
+            ));
+            assert_eq!(env.request, CompanionRequest::Ping);
+            write_json_frame(
+                &mut s2,
+                &CompanionResponse::Pong {
+                    pid: 202,
+                    protocol_version: PROTOCOL_VERSION,
+                },
+            )
+            .unwrap();
+        }
+    });
+
+    let client = CompanionClient::new(port, token).with_timeout(Duration::from_secs(2));
+    let mut session = client.connect_session().expect("connect session");
+
+    let hello = session.hello("bench-companion", "0.1.0").expect("hello");
+    assert_eq!(hello.pid, 101);
+    assert_eq!(session.ping().expect("ping 1"), (101, PROTOCOL_VERSION));
+    assert_eq!(session.ping().expect("ping 2"), (101, PROTOCOL_VERSION));
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "all 3 RPCs must reuse one TCP connection"
+    );
+
+    // Server closed connection 1; session must transparently reconnect and succeed.
+    assert_eq!(
+        session.ping().expect("ping after eof reconnect"),
+        (202, PROTOCOL_VERSION)
+    );
+    assert_eq!(
+        session.ping().expect("second ping on reconnected stream"),
+        (202, PROTOCOL_VERSION)
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+    server.join().expect("server thread finished");
+}
+
+#[test]
+fn companion_session_interoperates_with_legacy_single_request_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+
+    let server = thread::spawn(move || {
+        // Legacy daemon closes the TCP stream after every single request.
+        for i in 1..=3_u32 {
+            let (mut s, _) = listener.accept().unwrap();
+            let env: CompanionEnvelopeReq = read_json_frame(&mut s).unwrap();
+            assert_eq!(env.request, CompanionRequest::Ping);
+            write_json_frame(
+                &mut s,
+                &CompanionResponse::Pong {
+                    pid: i,
+                    protocol_version: PROTOCOL_VERSION,
+                },
+            )
+            .unwrap();
+        }
+    });
+
+    let client = CompanionClient::new(port, token).with_timeout(Duration::from_secs(2));
+    let mut session = client.connect_session().expect("connect session");
+    for expected_pid in 1..=3_u32 {
+        assert_eq!(
+            session.ping().expect("legacy fallback ping"),
+            (expected_pid, PROTOCOL_VERSION)
+        );
+    }
+
+    server.join().expect("server thread finished");
 }

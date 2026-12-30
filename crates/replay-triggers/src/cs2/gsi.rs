@@ -27,6 +27,7 @@ pub struct Cs2LiveContext {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GsiPayload {
     pub provider_steamid: Option<String>,
+    pub provider_timestamp: Option<u64>,
     pub map_name_raw: String,
     pub map_mode_raw: String,
     pub map_phase: String,
@@ -55,6 +56,10 @@ impl GsiPayload {
             .and_then(|p| p.get("steamid"))
             .and_then(Value::as_str)
             .map(str::to_string);
+        let provider_timestamp = obj
+            .get("provider")
+            .and_then(|p| p.get("timestamp"))
+            .and_then(Value::as_u64);
 
         let map = obj.get("map");
         let map_name_raw = map
@@ -146,6 +151,7 @@ impl GsiPayload {
 
         Some(Self {
             provider_steamid,
+            provider_timestamp,
             map_name_raw,
             map_mode_raw,
             map_phase,

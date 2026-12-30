@@ -801,7 +801,14 @@ fn decode_and_mix_audio_tracks_mf(
         frame_cursor: 0,
     };
 
+    let mix_window = MixWindow {
+        start_frame_abs,
+        buf_start_abs,
+        total_buf_frames,
+        ch,
+    };
     let mut blocks: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+    let mut block_pool: Vec<Vec<f32>> = Vec::new();
     let mut in_range_frames_per_stream: HashMap<u32, usize> = HashMap::new();
     let mut logged_skew_flush = false;
 
@@ -874,40 +881,13 @@ fn decode_and_mix_audio_tracks_mf(
                 if let Some(f) = stream_frontier.get_mut(&actual_stream) {
                     *f = (*f).max(sample_end_rel);
                 }
-                const INV_I16: f32 = 1.0 / 32768.0;
-                let mut stream_in_range_written = 0_usize;
-                for f_i in 0..sample_frames {
-                    let abs_f = sample_start_abs + f_i as i64;
-                    // Strictly exclude any source audio sample before `start_secs` so zero
-                    // excluded lead-in audio ever enters the AAC encoder on strict cuts.
-                    if abs_f < start_frame_abs {
-                        continue;
-                    }
-                    let dst_u = (abs_f - buf_start_abs) as usize;
-                    if dst_u >= total_buf_frames {
-                        break;
-                    }
-                    let blk_idx = dst_u / MIX_BLOCK_FRAMES;
-                    if blk_idx < flusher.next_flush_block {
-                        // Late out-of-order sample already behind flushed frontier.
-                        continue;
-                    }
-                    let blk_len_frames =
-                        (total_buf_frames - blk_idx * MIX_BLOCK_FRAMES).min(MIX_BLOCK_FRAMES);
-                    let blk = blocks
-                        .entry(blk_idx)
-                        .or_insert_with(|| vec![0.0_f32; blk_len_frames * ch]);
-                    let in_blk = dst_u - blk_idx * MIX_BLOCK_FRAMES;
-                    let s_off = f_i * ch * 2;
-                    let d_off = in_blk * ch;
-                    for c in 0..ch {
-                        let lo = bytes[s_off + c * 2];
-                        let hi = bytes[s_off + c * 2 + 1];
-                        let v = f32::from(i16::from_le_bytes([lo, hi])) * INV_I16;
-                        blk[d_off + c] += v;
-                    }
-                    stream_in_range_written += 1;
-                }
+                let stream_in_range_written = mix_window.mix_pcm_i16_packet(
+                    bytes,
+                    sample_start_abs,
+                    flusher.next_flush_block,
+                    &mut blocks,
+                    &mut block_pool,
+                );
                 if stream_in_range_written > 0 {
                     *in_range_frames_per_stream.entry(actual_stream).or_insert(0) +=
                         stream_in_range_written;
@@ -944,7 +924,11 @@ fn decode_and_mix_audio_tracks_mf(
                 "audio stream skew exceeded bounded mix window; force-flushing oldest PCM scratch blocks"
             );
         }
-        flusher.flush_blocks(&mut blocks, Some((min_frontier, forced_flush_target)))?;
+        flusher.flush_blocks(
+            &mut blocks,
+            &mut block_pool,
+            Some((min_frontier, forced_flush_target)),
+        )?;
     }
 
     let dropped_audio_tracks = audit_expected_audio_streams(
@@ -954,7 +938,7 @@ fn decode_and_mix_audio_tracks_mf(
     )?;
 
     // Flush remaining blocks up to `total_buf_frames`.
-    flusher.flush_blocks(&mut blocks, None)?;
+    flusher.flush_blocks(&mut blocks, &mut block_pool, None)?;
 
     let track = finish_streaming_aac_track(
         flusher.enc,
@@ -966,6 +950,92 @@ fn decode_and_mix_audio_tracks_mf(
         flusher.packets,
     )?;
     Ok((track, dropped_audio_tracks))
+}
+
+struct MixWindow {
+    start_frame_abs: i64,
+    buf_start_abs: i64,
+    total_buf_frames: usize,
+    ch: usize,
+}
+
+fn take_mix_block(pool: &mut Vec<Vec<f32>>, needed_samples: usize) -> Vec<f32> {
+    if let Some(mut buf) = pool.pop() {
+        buf.clear();
+        buf.resize(needed_samples, 0.0);
+        buf
+    } else {
+        vec![0.0_f32; needed_samples]
+    }
+}
+
+fn recycle_mix_block(pool: &mut Vec<Vec<f32>>, buf: Vec<f32>) {
+    if pool.len() < MAX_BUFFERED_MIX_BLOCKS {
+        pool.push(buf);
+    }
+}
+
+impl MixWindow {
+    /// Accumulate one decoded interleaved `i16` PCM packet into `MIX_BLOCK_FRAMES`-sized scratch
+    /// blocks using one `BTreeMap::entry` lookup per contiguous block run.
+    fn mix_pcm_i16_packet(
+        &self,
+        bytes: &[u8],
+        sample_start_abs: i64,
+        next_flush_block: usize,
+        blocks: &mut BTreeMap<usize, Vec<f32>>,
+        block_pool: &mut Vec<Vec<f32>>,
+    ) -> usize {
+        const INV_I16: f32 = 1.0 / 32768.0;
+        let frame_bytes = self.ch * 2;
+        let sample_frames = bytes.len() / frame_bytes;
+        if sample_frames == 0 || self.total_buf_frames == 0 {
+            return 0;
+        }
+
+        // Strictly exclude any source audio sample before `start_secs` as well as late samples
+        // behind the already-flushed block frontier, and stop at `total_buf_frames`.
+        let min_abs = self
+            .start_frame_abs
+            .max(self.buf_start_abs + (next_flush_block * MIX_BLOCK_FRAMES) as i64);
+        let max_abs = self.buf_start_abs + self.total_buf_frames as i64;
+        let pkt_end = sample_start_abs + sample_frames as i64;
+        let clamped_start = sample_start_abs.max(min_abs);
+        let clamped_end = pkt_end.min(max_abs);
+        if clamped_start >= clamped_end {
+            return 0;
+        }
+
+        let mut f_i = (clamped_start - sample_start_abs) as usize;
+        let mut dst_u = (clamped_start - self.buf_start_abs) as usize;
+        let mut rem = (clamped_end - clamped_start) as usize;
+        let written = rem;
+
+        while rem > 0 {
+            let blk_idx = dst_u / MIX_BLOCK_FRAMES;
+            let in_blk = dst_u - blk_idx * MIX_BLOCK_FRAMES;
+            let run_frames = rem.min(MIX_BLOCK_FRAMES - in_blk);
+            let blk_len_frames =
+                (self.total_buf_frames - blk_idx * MIX_BLOCK_FRAMES).min(MIX_BLOCK_FRAMES);
+            let needed_samples = blk_len_frames * self.ch;
+            let blk = blocks
+                .entry(blk_idx)
+                .or_insert_with(|| take_mix_block(block_pool, needed_samples));
+
+            let src_bytes = &bytes[f_i * frame_bytes..(f_i + run_frames) * frame_bytes];
+            let (src_chunks, _) = src_bytes.as_chunks::<2>();
+            let dst_samples = &mut blk[in_blk * self.ch..(in_blk + run_frames) * self.ch];
+            for (dst, &src) in dst_samples.iter_mut().zip(src_chunks) {
+                let v = f32::from(i16::from_le_bytes(src)) * INV_I16;
+                *dst += v;
+            }
+
+            f_i += run_frames;
+            dst_u += run_frames;
+            rem -= run_frames;
+        }
+        written
+    }
 }
 
 struct AacMixFlusher {
@@ -984,6 +1054,7 @@ impl AacMixFlusher {
     fn flush_blocks(
         &mut self,
         blocks: &mut BTreeMap<usize, Vec<f32>>,
+        block_pool: &mut Vec<Vec<f32>>,
         stop_gate: Option<(usize, usize)>,
     ) -> Result<(), String> {
         while self.next_flush_block < self.total_blocks {
@@ -998,7 +1069,7 @@ impl AacMixFlusher {
             let blk_frames = block_end_frame - self.next_flush_block * MIX_BLOCK_FRAMES;
             let popped = blocks.remove(&self.next_flush_block);
             let samples = popped.as_deref().unwrap_or(&self.silence_block);
-            encode_f32_chunk_into_aac(
+            let enc_res = encode_f32_chunk_into_aac(
                 &mut self.enc,
                 &samples[..blk_frames * self.ch],
                 EXPORT_AUDIO_SR,
@@ -1006,7 +1077,11 @@ impl AacMixFlusher {
                 &mut self.frame_cursor,
                 &mut self.pcm_i16_bytes,
                 &mut self.packets,
-            )?;
+            );
+            if let Some(buf) = popped {
+                recycle_mix_block(block_pool, buf);
+            }
+            enc_res?;
             self.next_flush_block += 1;
         }
         Ok(())
@@ -1565,5 +1640,145 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mix_window_block_run_hoist_and_pool_match_per_sample_reference_bit_exact() {
+        let ch = 2_usize;
+        let start_frame_abs = 1_500_i64;
+        let buf_start_abs = start_frame_abs;
+        // 2 full blocks + 777-frame partial final block.
+        let total_buf_frames = MIX_BLOCK_FRAMES * 2 + 777;
+        let total_blocks = total_buf_frames.div_ceil(MIX_BLOCK_FRAMES);
+
+        let window = MixWindow {
+            start_frame_abs,
+            buf_start_abs,
+            total_buf_frames,
+            ch,
+        };
+
+        // Construct multi-track packets covering lead-in, block boundaries, late behind flush,
+        // and tail overflow past `total_buf_frames`.
+        let make_pkt = |seed: usize, frames: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(frames * ch * 2);
+            for i in 0..frames {
+                let l = (((seed * 97 + i * 31) % 30_000) as i32 - 15_000) as i16;
+                let r = (((seed * 53 + i * 19) % 30_000) as i32 - 15_000) as i16;
+                out.extend_from_slice(&l.to_le_bytes());
+                out.extend_from_slice(&r.to_le_bytes());
+            }
+            out
+        };
+
+        let events: Vec<(usize, i64, Vec<u8>)> = vec![
+            // Lead-in straddling `start_frame_abs` (300 frames before, 724 frames in-range)
+            (0, start_frame_abs - 300, make_pkt(1, 1024)),
+            // Straddling block 0 -> block 1 boundary (4096)
+            (0, start_frame_abs + 3_700, make_pkt(2, 1024)),
+            // Second track overlapping same boundary at different phase
+            (0, start_frame_abs + 3_950, make_pkt(3, 1500)),
+            // Flush block 0 before next events (`next_flush_block = 1`):
+            // Late packet straddling flushed block 0 -> live block 1
+            (1, start_frame_abs + 3_800, make_pkt(4, 1024)),
+            // Completely late packet behind block 1
+            (1, start_frame_abs + 100, make_pkt(5, 512)),
+            // Straddling block 1 -> partial block 2 and overflowing past `total_buf_frames`
+            (
+                1,
+                start_frame_abs + (MIX_BLOCK_FRAMES * 2 - 200) as i64,
+                make_pkt(6, 1500),
+            ),
+        ];
+
+        let mut fast_blocks: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        let mut ref_blocks: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        let mut pool: Vec<Vec<f32>> = Vec::new();
+        let mut flushed_fast: Vec<Vec<f32>> = Vec::new();
+        let mut flushed_ref: Vec<Vec<f32>> = Vec::new();
+        let mut flushed_up_to = 0_usize;
+
+        for (next_flush, sample_start_abs, bytes) in &events {
+            while flushed_up_to < *next_flush {
+                if let Some(buf) = fast_blocks.remove(&flushed_up_to) {
+                    flushed_fast.push(buf.clone());
+                    recycle_mix_block(&mut pool, buf);
+                }
+                if let Some(buf) = ref_blocks.remove(&flushed_up_to) {
+                    flushed_ref.push(buf);
+                }
+                flushed_up_to += 1;
+            }
+
+            let fast_written = window.mix_pcm_i16_packet(
+                bytes,
+                *sample_start_abs,
+                *next_flush,
+                &mut fast_blocks,
+                &mut pool,
+            );
+
+            // Reference per-sample accumulation matching original implementation.
+            const INV_I16: f32 = 1.0 / 32768.0;
+            let sample_frames = bytes.len() / (ch * 2);
+            let mut ref_written = 0_usize;
+            for f_i in 0..sample_frames {
+                let abs_f = *sample_start_abs + f_i as i64;
+                if abs_f < start_frame_abs {
+                    continue;
+                }
+                let dst_u = (abs_f - buf_start_abs) as usize;
+                if dst_u >= total_buf_frames {
+                    break;
+                }
+                let blk_idx = dst_u / MIX_BLOCK_FRAMES;
+                if blk_idx < *next_flush {
+                    continue;
+                }
+                let blk_len_frames =
+                    (total_buf_frames - blk_idx * MIX_BLOCK_FRAMES).min(MIX_BLOCK_FRAMES);
+                let blk = ref_blocks
+                    .entry(blk_idx)
+                    .or_insert_with(|| vec![0.0_f32; blk_len_frames * ch]);
+                let in_blk = dst_u - blk_idx * MIX_BLOCK_FRAMES;
+                let s_off = f_i * ch * 2;
+                let d_off = in_blk * ch;
+                for c in 0..ch {
+                    let v = f32::from(i16::from_le_bytes([
+                        bytes[s_off + c * 2],
+                        bytes[s_off + c * 2 + 1],
+                    ])) * INV_I16;
+                    blk[d_off + c] += v;
+                }
+                ref_written += 1;
+            }
+            assert_eq!(fast_written, ref_written);
+        }
+
+        // Pool must have been reused when block 2 was allocated after block 0 was recycled.
+        assert!(
+            pool.is_empty(),
+            "recycled block 0 should have been reused by block 2"
+        );
+
+        for blk_idx in flushed_up_to..total_blocks {
+            if let Some(buf) = fast_blocks.remove(&blk_idx) {
+                flushed_fast.push(buf);
+            }
+            if let Some(buf) = ref_blocks.remove(&blk_idx) {
+                flushed_ref.push(buf);
+            }
+        }
+        assert_eq!(flushed_fast.len(), flushed_ref.len());
+        for (idx, (fast, reference)) in flushed_fast.iter().zip(&flushed_ref).enumerate() {
+            assert_eq!(fast.len(), reference.len(), "block {idx} length mismatch");
+            for (s_i, (&a, &b)) in fast.iter().zip(reference).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "bit-exact mismatch at block {idx} sample {s_i}: {a} vs {b}"
+                );
+            }
+        }
     }
 }

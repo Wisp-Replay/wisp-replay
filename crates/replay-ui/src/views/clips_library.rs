@@ -198,14 +198,10 @@ impl ControlApp {
             if let Some(p) = reveal_discord_path {
                 (self.callbacks.on_reveal_in_explorer)(&p);
             }
-            // Pre-compute visible clips so the pinned In-App Player can also step Prev/Next clip.
+            // Reuse cached filtered clip list and match groups across playback repaints so
+            // 60-144 Hz video frames do not re-clone/re-group the entire clip library.
             let now = SystemTime::now();
-            let visible_clips: Vec<ClipEntry> = self
-                .clips
-                .iter()
-                .filter(|c| self.library_filter.matches(c, now, &self.library_meta))
-                .cloned()
-                .collect();
+            let cached_view = self.clip_library_view(now);
 
             let total_w = ui.available_width();
             let total_h = ui.available_height().max(360.0);
@@ -232,7 +228,7 @@ impl ControlApp {
                                     .show(ui, |ui| {
                                         self.render_pinned_clip_player(
                                             ui,
-                                            &visible_clips,
+                                            &cached_view,
                                             total_h,
                                             true,
                                         );
@@ -243,7 +239,10 @@ impl ControlApp {
                             vec2(rail_w, total_h),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                self.render_clips_gallery(ui, &visible_clips, &dir, true);
+                                // Re-fetch after pinned player actions (O(1) Arc hit on steady frames,
+                                // immediate rebuild if player mutated favourites/trim this frame).
+                                let gallery_view = self.clip_library_view(now);
+                                self.render_clips_gallery(ui, gallery_view, now, &dir, true);
                             },
                         );
                     },
@@ -254,14 +253,17 @@ impl ControlApp {
                     .id_salt("pinned_player_theater_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.render_pinned_clip_player(ui, &visible_clips, total_h, true);
+                        self.render_pinned_clip_player(ui, &cached_view, total_h, true);
                     });
             } else {
-                if has_preview {
-                    self.render_pinned_clip_player(ui, &visible_clips, total_h, false);
+                let gallery_view = if has_preview {
+                    self.render_pinned_clip_player(ui, &cached_view, total_h, false);
                     ui.add_space(10.0);
-                }
-                self.render_clips_gallery(ui, &visible_clips, &dir, false);
+                    self.clip_library_view(now)
+                } else {
+                    cached_view
+                };
+                self.render_clips_gallery(ui, gallery_view, now, &dir, false);
             }
         });
     }
@@ -269,7 +271,8 @@ impl ControlApp {
     pub(crate) fn render_clips_gallery(
         &mut self,
         ui: &mut egui::Ui,
-        visible_clips: &[ClipEntry],
+        mut cached_view: Arc<CachedClipLibraryView>,
+        now: SystemTime,
         dir: &Path,
         compact_rail: bool,
     ) {
@@ -295,11 +298,11 @@ impl ControlApp {
         let mut clear_selected_all = false;
         let mut toggle_group_collapse: Option<String> = None;
 
-        // Prune selection entries for clips that are no longer visible.
-        let visible_path_set: HashSet<&PathBuf> = visible_clips.iter().map(|c| &c.path).collect();
-        self.selected_clips.retain(|p| visible_path_set.contains(p));
-
-        let clip_groups = build_clip_groups(visible_clips, &self.library_meta);
+        // Prune selection entries for clips that are no longer visible (O(1) when nothing is selected).
+        if !self.selected_clips.is_empty() {
+            self.selected_clips
+                .retain(|p| cached_view.visible_index_by_path.contains_key(p));
+        }
 
         // Pinned toolbar strip directly above the scrollable clip list: Grouping + Select/Bulk bar
         if compact_rail {
@@ -318,7 +321,10 @@ impl ControlApp {
                     22.0,
                 ) {
                     self.library_group_by_match = g_idx == 0;
+                    cached_view = self.clip_library_view(now);
                 }
+                let visible_clips = cached_view.visible_clips.as_slice();
+                let clip_groups = cached_view.clip_groups.as_slice();
                 if !visible_clips.is_empty() {
                     let all_selected = self.selected_clips.len() == visible_clips.len();
                     let sel_lbl = if all_selected { "Deselect" } else { "Select" };
@@ -347,7 +353,7 @@ impl ControlApp {
                     .clicked()
                     {
                         if any_expanded {
-                            for g in &clip_groups {
+                            for g in clip_groups {
                                 self.collapsed_clip_groups.insert(g.key.clone());
                             }
                         } else {
@@ -384,7 +390,10 @@ impl ControlApp {
                     24.0,
                 ) {
                     self.library_group_by_match = g_idx == 0;
+                    cached_view = self.clip_library_view(now);
                 }
+                let visible_clips = cached_view.visible_clips.as_slice();
+                let clip_groups = cached_view.clip_groups.as_slice();
                 ui.add_space(4.0);
                 let clip_word = if visible_clips.len() == 1 {
                     "clip"
@@ -443,7 +452,7 @@ impl ControlApp {
                             .clicked()
                         {
                             if any_expanded {
-                                for g in &clip_groups {
+                                for g in clip_groups {
                                     self.collapsed_clip_groups.insert(g.key.clone());
                                 }
                             } else {
@@ -480,6 +489,8 @@ impl ControlApp {
                 });
             });
         }
+        let visible_clips = cached_view.visible_clips.as_slice();
+        let clip_groups = cached_view.clip_groups.as_slice();
         ui.add_space(6.0);
 
         // Pinned Multi-Select Bulk Action Bar (appears whenever >= 1 clip is selected).
@@ -625,8 +636,9 @@ impl ControlApp {
                             .on_hover_text("Deletes folder tag only (keeps all MP4 files on disk)")
                             .clicked()
                         {
-                            self.library_meta.delete_folder(fid);
-                            self.save_library_meta();
+                            self.mutate_and_save_library_meta(|m| {
+                                m.delete_folder(fid);
+                            });
                             self.library_filter = LibraryFilter::All;
                             self.renaming_folder = None;
                             self.show_info_toast("Folder Deleted", &cur_name);
@@ -658,7 +670,7 @@ impl ControlApp {
                     }
                 });
                 if save_rename {
-                    if self.library_meta.rename_folder(&fid, &name_buf) {
+                    if self.mutate_library_meta(|m| m.rename_folder(&fid, &name_buf)) {
                         self.save_library_meta();
                         self.show_info_toast("Folder Renamed", name_buf.trim());
                     } else {
@@ -858,7 +870,7 @@ impl ControlApp {
                     };
 
                     if self.library_group_by_match {
-                        for group in &clip_groups {
+                        for group in clip_groups {
                             let collapsed = self.collapsed_clip_groups.contains(&group.key);
                             let contains_playing = active_playing_path
                                 .as_ref()
@@ -1180,7 +1192,9 @@ impl ControlApp {
             for c in visible_clips {
                 if self.selected_clips.contains(&c.path) && !self.library_meta.is_favourite(&c.name)
                 {
-                    self.library_meta.toggle_favourite(&c.name);
+                    self.mutate_library_meta(|m| {
+                        m.toggle_favourite(&c.name);
+                    });
                     starred += 1;
                 }
             }
@@ -1217,8 +1231,7 @@ impl ControlApp {
             self.open_discord_share_modal_for_clip(path, None);
         }
         if let Some(fname) = toggle_fav {
-            let now_fav = self.library_meta.toggle_favourite(&fname);
-            self.save_library_meta();
+            let now_fav = self.mutate_and_save_library_meta(|m| m.toggle_favourite(&fname));
             self.show_info_toast(
                 if now_fav {
                     "Added to Favourites"
@@ -1229,8 +1242,9 @@ impl ControlApp {
             );
         }
         if let Some((fname, fid)) = assign_folder {
-            self.library_meta.set_clip_folder(&fname, fid.as_deref());
-            self.save_library_meta();
+            self.mutate_and_save_library_meta(|m| {
+                m.set_clip_folder(&fname, fid.as_deref());
+            });
             let label = fid
                 .as_deref()
                 .and_then(|id| self.library_meta.folders.iter().find(|f| f.id == id))
@@ -1288,8 +1302,9 @@ impl ControlApp {
             match fs::remove_file(&path) {
                 Ok(()) => {
                     remove_clip_sidecars(&path);
-                    self.library_meta.remove_clip(&name);
-                    self.save_library_meta();
+                    self.mutate_and_save_library_meta(|m| {
+                        m.remove_clip(&name);
+                    });
                     self.clip_textures.remove(&path);
                     self.clip_thumb_last_used.remove(&path);
                     self.clip_thumb_pending.remove(&path);
@@ -2185,6 +2200,133 @@ pub(crate) fn timeline_marker_chip_style(
     }
 }
 
+/// Cache key for normalized, sorted timeline event markers on an active clip preview.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TimelineMarkerCacheKey {
+    pub(crate) clip_path: PathBuf,
+    pub(crate) bookmarks_rev: u64,
+    pub(crate) bookmarks_fp: BookmarksFingerprint,
+    pub(crate) duration_bits: u32,
+}
+
+/// Pre-normalized, pre-classified timeline marker entry cached across playback repaints.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CachedTimelineMarker {
+    /// Original index inside `ActiveClipPreview::bookmarks`, preserved for stable click IDs.
+    pub(crate) orig_idx: usize,
+    /// Bookmark timestamp in seconds (passed to `session.seek` when clicked).
+    pub(crate) offset_secs: f64,
+    /// Clamped normalized horizontal position in `[0.0, 1.0]`.
+    pub(crate) norm_x: f32,
+    /// Pre-classified semantic marker type (avoids per-frame ASCII uppercasing).
+    pub(crate) kind: TimelineMarkerKind,
+    /// Pre-formatted tooltip string (`"MM:SS.t · <label> (click to jump)"`).
+    pub(crate) hover_text: String,
+}
+
+/// Per-preview cache of normalized, sorted timeline markers.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CachedTimelineMarkers {
+    pub(crate) key: Option<TimelineMarkerCacheKey>,
+    pub(crate) markers: Vec<CachedTimelineMarker>,
+    pub(crate) rebuilds: u64,
+}
+
+impl CachedTimelineMarkers {
+    pub(crate) fn get_or_build(
+        &mut self,
+        clip_path: &Path,
+        bookmarks: &[ClipBookmark],
+        bookmarks_rev: u64,
+        dur: f32,
+    ) -> &[CachedTimelineMarker] {
+        if bookmarks.is_empty() || !dur.is_finite() || dur <= 0.0 {
+            if self.key.is_some() || !self.markers.is_empty() {
+                self.key = None;
+                self.markers.clear();
+            }
+            return &[];
+        }
+        let duration_bits = dur.to_bits();
+        let bookmarks_fp = bookmarks_fingerprint(bookmarks);
+        let hit = self.key.as_ref().is_some_and(|k| {
+            k.bookmarks_rev == bookmarks_rev
+                && k.bookmarks_fp == bookmarks_fp
+                && k.duration_bits == duration_bits
+                && k.clip_path == clip_path
+        });
+        if !hit {
+            self.markers = build_cached_timeline_markers(bookmarks, dur);
+            self.key = Some(TimelineMarkerCacheKey {
+                clip_path: clip_path.to_path_buf(),
+                bookmarks_rev,
+                bookmarks_fp,
+                duration_bits,
+            });
+            self.rebuilds = self.rebuilds.wrapping_add(1);
+        }
+        &self.markers
+    }
+}
+
+/// Build the normalized, stably sorted timeline marker layout for `bookmarks` over `dur` seconds.
+/// Preserves original bookmark indices (`orig_idx`) and deterministic order for duplicate timestamps.
+pub(crate) fn build_cached_timeline_markers(
+    bookmarks: &[ClipBookmark],
+    dur: f32,
+) -> Vec<CachedTimelineMarker> {
+    if bookmarks.is_empty() || !dur.is_finite() || dur <= 0.0 {
+        return Vec::new();
+    }
+    let mut markers: Vec<CachedTimelineMarker> = bookmarks
+        .iter()
+        .enumerate()
+        .map(|(orig_idx, bm)| {
+            let raw_norm = bm.offset_secs as f32 / dur;
+            let norm_x = if raw_norm.is_finite() {
+                raw_norm.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let kind = classify_timeline_marker(&bm.label);
+            let hover_text = format!(
+                "{} · {} (click to jump)",
+                format_mm_ss_tenths(bm.offset_secs as f32),
+                bm.label
+            );
+            CachedTimelineMarker {
+                orig_idx,
+                offset_secs: bm.offset_secs,
+                norm_x,
+                kind,
+                hover_text,
+            }
+        })
+        .collect();
+    markers.sort_by(|a, b| {
+        a.norm_x
+            .total_cmp(&b.norm_x)
+            .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+    });
+    markers
+}
+
+/// Choose between row 0 (lower) and row 1 (upper) when staggering closely spaced timeline markers.
+/// Returns `true` when the marker should be placed on row 1.
+pub(crate) fn timeline_marker_row_stagger(
+    bx: f32,
+    last_row0_x: &mut f32,
+    last_row1_x: &mut f32,
+) -> bool {
+    let use_row1 = (bx - *last_row0_x).abs() < 16.0 && (bx - *last_row1_x).abs() >= 12.0;
+    if use_row1 {
+        *last_row1_x = bx;
+    } else {
+        *last_row0_x = bx;
+    }
+    use_row1
+}
+
 /// Paint EVERY individual bookmark on the timeline with exact kill-by-kill stems and
 /// stroke-matched Rune Icons / custom icons (Skull for kills, Crosshair for headshot kills,
 /// CircleX for deaths, Zap for assists, AlertTriangle/ShieldCheck for Spike, Sparkles for Ult,
@@ -2195,59 +2337,38 @@ pub(crate) fn paint_timeline_event_markers(
     ui: &mut egui::Ui,
     bar_rect: Rect,
     track_rect: Rect,
-    dur: f32,
-    bookmarks: &[ClipBookmark],
+    markers: &[CachedTimelineMarker],
     id_prefix: &str,
 ) -> Option<f64> {
-    if bookmarks.is_empty() || dur <= 0.0 {
+    if markers.is_empty() {
         return None;
     }
     let ui_theme = active_theme(ui.ctx());
     let bar_w = track_rect.width().max(1.0);
-    let mut ordered: Vec<(usize, &ClipBookmark, f32)> = bookmarks
-        .iter()
-        .enumerate()
-        .map(|(idx, bm)| {
-            let bx = track_rect.left() + (bm.offset_secs as f32 / dur).clamp(0.0, 1.0) * bar_w;
-            (idx, bm, bx)
-        })
-        .collect();
-    ordered.sort_by(|a, b| a.2.total_cmp(&b.2));
-
     let row0_y = (track_rect.top() - 9.0).max(bar_rect.top() + 7.0);
     let row1_y = (bar_rect.top() + 6.5).min(row0_y - 1.0);
     let mut last_row0_x = f32::NEG_INFINITY;
     let mut last_row1_x = f32::NEG_INFINITY;
     let mut clicked_secs: Option<f64> = None;
 
-    for (orig_idx, bm, bx) in ordered {
-        let kind = classify_timeline_marker(&bm.label);
+    for marker in markers {
+        let bx = track_rect.left() + marker.norm_x * bar_w;
         let (icon, icon_fill, accent, badge_bg, badge_bd) =
-            timeline_marker_chip_style(kind, &ui_theme);
-        let use_row1 = (bx - last_row0_x).abs() < 16.0 && (bx - last_row1_x).abs() >= 12.0;
-        let icon_y = if use_row1 {
-            last_row1_x = bx;
-            row1_y
-        } else {
-            last_row0_x = bx;
-            row0_y
-        };
+            timeline_marker_chip_style(marker.kind, &ui_theme);
+        let use_row1 = timeline_marker_row_stagger(bx, &mut last_row0_x, &mut last_row1_x);
+        let icon_y = if use_row1 { row1_y } else { row0_y };
         let icon_center = pos2(bx, icon_y);
         let hit_rect = Rect::from_center_size(icon_center, vec2(16.0, 16.0));
         let resp = ui
             .interact(
                 hit_rect,
-                ui.id().with((id_prefix, orig_idx)),
+                ui.id().with((id_prefix, marker.orig_idx)),
                 Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!(
-                "{} · {} (click to jump)",
-                format_mm_ss_tenths(bm.offset_secs as f32),
-                bm.label
-            ));
+            .on_hover_text(marker.hover_text.as_str());
         if resp.clicked() {
-            clicked_secs = Some(bm.offset_secs);
+            clicked_secs = Some(marker.offset_secs);
         }
 
         let p = ui.painter();

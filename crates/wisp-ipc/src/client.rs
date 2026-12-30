@@ -479,10 +479,12 @@ impl CompanionSession {
             Ok(resp) => {
                 if matches!(
                     resp,
-                    CompanionResponse::Error {
-                        code: ErrorCode::Unauthorized | ErrorCode::Busy,
-                        ..
-                    }
+                    CompanionResponse::Subscribed { .. }
+                        | CompanionResponse::Event { .. }
+                        | CompanionResponse::Error {
+                            code: ErrorCode::Unauthorized | ErrorCode::Busy,
+                            ..
+                        }
                 ) {
                     self.reader = None;
                 }
@@ -503,7 +505,8 @@ impl CompanionSession {
     /// (`TriggerManualClip`, `OpenClipAt`, `LaunchCompanion`, `ReportReady`), only reconnects
     /// before bytes are written when the cached stream is already known-closed; if the socket
     /// drops after bytes were written, the cached stream is cleared and the error is returned
-    /// without re-sending.
+    /// without re-sending. If a connection upgrades to a one-way event stream (`Subscribed`), the
+    /// upgraded socket is dropped so subsequent RPCs open a fresh connection.
     pub fn request(&mut self, request: CompanionRequest) -> Result<CompanionResponse, IpcError> {
         let idempotent = is_idempotent_rpc(&request);
         let env = CompanionEnvelopeReq {

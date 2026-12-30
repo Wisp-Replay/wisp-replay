@@ -725,8 +725,435 @@ fn is_voice_sidechain_label(label: &str) -> bool {
     )
 }
 
-/// Fast O(1)-RAM streaming scan computing normalized peak & RMS waveform envelopes for every
-/// non-aggregate isolated track in `path`.
+/// Average AAC packets per waveform bin above which [`scan_clip_audio_waveforms`] switches from
+/// exact full-track decoding to size-guided strided bin probing (~55 s at 220 bins).
+const STRIDED_WAVEFORM_PACKETS_PER_BIN_THRESHOLD: usize = 12;
+
+/// Exclusive 48 kHz frame index where `bin` ends under the exact linear mapping
+/// `((frame * bins) / est_frames).min(bins - 1)`.
+#[inline]
+fn waveform_bin_end_frame(bin: usize, bins: usize, est_frames: usize) -> usize {
+    if bin + 1 >= bins {
+        usize::MAX
+    } else {
+        let num = (bin as u128 + 1) * (est_frames as u128) + (bins as u128 - 1);
+        usize::try_from(num / bins as u128).unwrap_or(usize::MAX)
+    }
+}
+
+/// Accumulate `(peak_abs, sum_of_mean_stereo_squares)` over a contiguous slice of interleaved
+/// PCM samples (`samples.len() == frames * ch`) with zero copies or divisions.
+#[inline]
+fn accumulate_interleaved_pcm_run(samples: &[f32], ch: usize) -> (f32, f64) {
+    let mut peak = 0.0_f32;
+    let mut sum_sq = 0.0_f64;
+    if ch == 2 {
+        for &[l, r] in samples.as_chunks::<2>().0 {
+            let abs = l.abs().max(r.abs());
+            if abs > peak {
+                peak = abs;
+            }
+            sum_sq += 0.5 * (f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r));
+        }
+    } else if ch == 1 {
+        for &s in samples {
+            let abs = s.abs();
+            if abs > peak {
+                peak = abs;
+            }
+            let sf = f64::from(s);
+            sum_sq += sf * sf;
+        }
+    } else {
+        for frame in samples.chunks_exact(ch) {
+            let l = frame[0];
+            let r = frame[1];
+            let abs = l.abs().max(r.abs());
+            if abs > peak {
+                peak = abs;
+            }
+            sum_sq += 0.5 * (f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r));
+        }
+    }
+    (peak, sum_sq)
+}
+
+#[inline]
+fn accumulate_stereo_pcm_run(frames: &[[f32; 2]]) -> (f32, f64) {
+    let mut peak = 0.0_f32;
+    let mut sum_sq = 0.0_f64;
+    for &[l, r] in frames {
+        let abs = l.abs().max(r.abs());
+        if abs > peak {
+            peak = abs;
+        }
+        sum_sq += 0.5 * (f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r));
+    }
+    (peak, sum_sq)
+}
+
+/// Exact direct AAC-LC waveform scan with zero `VecDeque` buffering and precomputed bin-boundary
+/// run lengths (zero per-sample 64-bit divisions).
+fn scan_track_waveform_exact(
+    mut stream: Mp4AudioTrackStream,
+    bins: usize,
+) -> Result<TrackWaveformData, String> {
+    let label = stream.label().to_string();
+    let cfg = stream.config().clone();
+    let mut decoder = NativeAacDecoder::new(&cfg)
+        .map_err(|e| format!("failed to init AAC decoder for '{label}': {e}"))?;
+    let mut decoded_sr = cfg.sample_rate.max(1);
+    let mut resampler = if decoded_sr != AUDIO_SAMPLE_RATE {
+        Some(ContinuousResampler::new(decoded_sr, AUDIO_SAMPLE_RATE))
+    } else {
+        None
+    };
+
+    let src_frames = stream.sample_count() as u64 * AAC_FRAME_SAMPLES as u64;
+    let est_frames = if u64::from(decoded_sr) == u64::from(AUDIO_SAMPLE_RATE) {
+        src_frames as usize
+    } else {
+        ((src_frames * u64::from(AUDIO_SAMPLE_RATE)) / u64::from(decoded_sr)) as usize
+    }
+    .max(1);
+
+    let mut peaks = vec![0.0_f32; bins];
+    let mut sum_sq = vec![0.0_f64; bins];
+    let mut counts = vec![0_usize; bins];
+    let mut overall_peak = 0.0_f32;
+    let mut overall_sum_sq = 0.0_f64;
+    let mut total_read = 0_usize;
+    let mut cur_bin = 0_usize;
+    let mut next_bin_boundary = waveform_bin_end_frame(0, bins, est_frames);
+
+    let mut au_buf = Vec::with_capacity(2048);
+    let mut stereo_scratch = Vec::new();
+    let mut resample_scratch = Vec::new();
+
+    for idx in 0..stream.sample_count() {
+        let ok = stream
+            .read_sample_into(idx, &mut au_buf)
+            .map_err(|e| format!("failed reading AAC packet {idx} for '{label}': {e}"))?;
+        if !ok {
+            break;
+        }
+        if au_buf.is_empty() {
+            continue;
+        }
+        let decoded = decoder
+            .decode_frame(&au_buf)
+            .map_err(|e| format!("failed to decode AAC track '{label}': {e}"))?;
+        let sr = decoded.sample_rate.max(1);
+        if sr != decoded_sr {
+            decoded_sr = sr;
+            resampler = if sr != AUDIO_SAMPLE_RATE {
+                Some(ContinuousResampler::new(sr, AUDIO_SAMPLE_RATE))
+            } else {
+                None
+            };
+        }
+        let ch = usize::from(decoded.channels.max(1));
+        if let Some(ref mut rs) = resampler {
+            stereo_scratch.clear();
+            if ch == 1 {
+                stereo_scratch.extend(decoded.samples.iter().map(|&s| [s, s]));
+            } else {
+                stereo_scratch.extend(decoded.samples.chunks_exact(ch).map(|c| [c[0], c[1]]));
+            }
+            resample_scratch.clear();
+            rs.process(&stereo_scratch, &mut resample_scratch);
+            let n_frames = resample_scratch.len();
+            let mut offset = 0_usize;
+            while offset < n_frames {
+                if total_read >= next_bin_boundary {
+                    cur_bin = (((total_read as u128 * bins as u128) / est_frames as u128)
+                        .min((bins - 1) as u128)) as usize;
+                    next_bin_boundary = waveform_bin_end_frame(cur_bin, bins, est_frames);
+                }
+                let run = (n_frames - offset).min(next_bin_boundary - total_read);
+                let (run_peak, run_sq) =
+                    accumulate_stereo_pcm_run(&resample_scratch[offset..offset + run]);
+                if run_peak > peaks[cur_bin] {
+                    peaks[cur_bin] = run_peak;
+                }
+                if run_peak > overall_peak {
+                    overall_peak = run_peak;
+                }
+                sum_sq[cur_bin] += run_sq;
+                overall_sum_sq += run_sq;
+                counts[cur_bin] += run;
+                offset += run;
+                total_read += run;
+            }
+        } else {
+            let n_frames = decoded.samples.len() / ch;
+            let mut offset = 0_usize;
+            while offset < n_frames {
+                if total_read >= next_bin_boundary {
+                    cur_bin = (((total_read as u128 * bins as u128) / est_frames as u128)
+                        .min((bins - 1) as u128)) as usize;
+                    next_bin_boundary = waveform_bin_end_frame(cur_bin, bins, est_frames);
+                }
+                let run = (n_frames - offset).min(next_bin_boundary - total_read);
+                let slice = &decoded.samples[offset * ch..(offset + run) * ch];
+                let (run_peak, run_sq) = accumulate_interleaved_pcm_run(slice, ch);
+                if run_peak > peaks[cur_bin] {
+                    peaks[cur_bin] = run_peak;
+                }
+                if run_peak > overall_peak {
+                    overall_peak = run_peak;
+                }
+                sum_sq[cur_bin] += run_sq;
+                overall_sum_sq += run_sq;
+                counts[cur_bin] += run;
+                offset += run;
+                total_read += run;
+            }
+        }
+    }
+
+    let rms: Vec<f32> = sum_sq
+        .iter()
+        .zip(&counts)
+        .map(|(&sq, &c)| {
+            if c == 0 {
+                0.0
+            } else {
+                (sq / c as f64).sqrt() as f32
+            }
+        })
+        .collect();
+    let dur = total_read as f64 / SAMPLE_RATE_F64;
+    let peak_db = linear_to_db(overall_peak);
+    let overall_rms = if total_read == 0 {
+        0.0
+    } else {
+        (overall_sum_sq / total_read as f64).sqrt() as f32
+    };
+    let rms_db = linear_to_db(overall_rms);
+
+    Ok(TrackWaveformData {
+        label,
+        peaks,
+        rms,
+        peak_db,
+        rms_db,
+        is_silent: peak_db < -65.0,
+        duration_secs: dur,
+    })
+}
+
+/// Select 3–4 sorted, deduplicated AAC packet indices to probe inside `[pkt_start, pkt_end)`:
+/// the largest `stsz` packet (preserving transient spikes and speech bursts inside silence)
+/// plus 2–3 evenly spaced packets for RMS fidelity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BinProbe {
+    packet_idx: usize,
+    contributes_rms: bool,
+}
+
+fn select_probe_indices(len: usize, max_relative_idx: usize, out: &mut Vec<BinProbe>) {
+    out.clear();
+    if len == 0 {
+        return;
+    }
+
+    let mut uniform = Vec::with_capacity(3);
+    if len < 24 {
+        uniform.push(len / 3);
+        uniform.push((len * 2) / 3);
+    } else {
+        uniform.push(len / 6);
+        uniform.push(len / 2);
+        uniform.push((len * 5) / 6);
+    }
+    out.extend(uniform.into_iter().map(|relative_idx| BinProbe {
+        packet_idx: relative_idx,
+        contributes_rms: true,
+    }));
+    if !out.iter().any(|probe| probe.packet_idx == max_relative_idx) {
+        out.push(BinProbe {
+            packet_idx: max_relative_idx,
+            contributes_rms: false,
+        });
+    }
+    out.sort_unstable_by_key(|probe| probe.packet_idx);
+}
+
+fn select_bin_probe_packets(
+    stream: &Mp4AudioTrackStream,
+    pkt_start: usize,
+    pkt_end: usize,
+    out: &mut Vec<BinProbe>,
+) {
+    out.clear();
+    let len = pkt_end.saturating_sub(pkt_start);
+    if len == 0 {
+        return;
+    }
+
+    let mut max_idx = pkt_start;
+    let mut max_size = stream.sample_size(pkt_start).unwrap_or(0);
+    for idx in (pkt_start + 1)..pkt_end {
+        let sz = stream.sample_size(idx).unwrap_or(0);
+        if sz > max_size {
+            max_size = sz;
+            max_idx = idx;
+        }
+    }
+
+    select_probe_indices(len, max_idx - pkt_start, out);
+    for probe in out {
+        probe.packet_idx += pkt_start;
+    }
+}
+
+/// Size-guided strided bin probing for long clips (`packets_per_bin > 12`): inspects already-parsed
+/// MP4 `stsz` packet sizes to probe 3–4 targeted frames per bin (max-size transient packet + 2–3
+/// evenly spaced RMS packets), each preceded by a 2-frame IMDCT overlap-add preroll with clean
+/// decoder resets across discontinuous jumps.
+fn scan_track_waveform_strided(
+    mut stream: Mp4AudioTrackStream,
+    bins: usize,
+) -> Result<TrackWaveformData, String> {
+    let label = stream.label().to_string();
+    let cfg = stream.config().clone();
+    let total_pkts = stream.sample_count();
+    let mut decoder = NativeAacDecoder::new(&cfg)
+        .map_err(|e| format!("failed to init AAC decoder for '{label}': {e}"))?;
+    let mut decoded_sr = cfg.sample_rate.max(1);
+    let mut decoder_next_pkt = 0_usize;
+    let mut decoder_dirty = false;
+
+    let mut peaks = vec![0.0_f32; bins];
+    let mut sum_sq = vec![0.0_f64; bins];
+    let mut counts = vec![0_usize; bins];
+    let mut overall_peak = 0.0_f32;
+
+    let mut au_buf = Vec::with_capacity(2048);
+    let mut probes = Vec::with_capacity(4);
+
+    for bin in 0..bins {
+        let pkt_start = (bin * total_pkts) / bins;
+        let pkt_end = ((bin + 1) * total_pkts) / bins;
+        select_bin_probe_packets(&stream, pkt_start, pkt_end, &mut probes);
+
+        for probe in &probes {
+            let target_pkt = probe.packet_idx;
+            let need_reset = target_pkt < decoder_next_pkt
+                || (decoder_dirty && target_pkt > decoder_next_pkt + AAC_SEEK_PREROLL_PACKETS + 1);
+            if need_reset {
+                decoder = NativeAacDecoder::new(&cfg)
+                    .map_err(|e| format!("failed to reset AAC decoder for '{label}': {e}"))?;
+                decoder_next_pkt = target_pkt.saturating_sub(AAC_SEEK_PREROLL_PACKETS);
+                decoder_dirty = false;
+            } else if !decoder_dirty && target_pkt > AAC_SEEK_PREROLL_PACKETS {
+                decoder_next_pkt = target_pkt.saturating_sub(AAC_SEEK_PREROLL_PACKETS);
+            }
+
+            while decoder_next_pkt < target_pkt {
+                let idx = decoder_next_pkt;
+                decoder_next_pkt += 1;
+                let ok = stream
+                    .read_sample_into(idx, &mut au_buf)
+                    .map_err(|e| format!("failed reading AAC packet {idx} for '{label}': {e}"))?;
+                if !ok {
+                    break;
+                }
+                if !au_buf.is_empty() {
+                    let _ = decoder
+                        .decode_frame(&au_buf)
+                        .map_err(|e| format!("failed to decode AAC track '{label}': {e}"))?;
+                    decoder_dirty = true;
+                }
+            }
+
+            let ok = stream
+                .read_sample_into(target_pkt, &mut au_buf)
+                .map_err(|e| {
+                    format!("failed reading AAC packet {target_pkt} for '{label}': {e}")
+                })?;
+            decoder_next_pkt = target_pkt + 1;
+            if !ok || au_buf.is_empty() {
+                continue;
+            }
+
+            let decoded = decoder
+                .decode_frame(&au_buf)
+                .map_err(|e| format!("failed to decode AAC track '{label}': {e}"))?;
+            decoder_dirty = true;
+            decoded_sr = decoded.sample_rate.max(1);
+            let ch = usize::from(decoded.channels.max(1));
+            let n_frames = decoded.samples.len() / ch;
+            if n_frames == 0 {
+                continue;
+            }
+
+            let (pkt_peak, pkt_sq) =
+                accumulate_interleaved_pcm_run(&decoded.samples[..n_frames * ch], ch);
+            if pkt_peak > peaks[bin] {
+                peaks[bin] = pkt_peak;
+            }
+            if pkt_peak > overall_peak {
+                overall_peak = pkt_peak;
+            }
+            if probe.contributes_rms {
+                sum_sq[bin] += pkt_sq;
+                counts[bin] += n_frames;
+            }
+        }
+    }
+
+    let mut rms = vec![0.0_f32; bins];
+    let mut bin_mean_sq_sum = 0.0_f64;
+    let mut non_empty_bins = 0_usize;
+    for b in 0..bins {
+        if counts[b] > 0 {
+            let mean_sq = sum_sq[b] / counts[b] as f64;
+            rms[b] = mean_sq.sqrt() as f32;
+            bin_mean_sq_sum += mean_sq;
+            non_empty_bins += 1;
+        }
+    }
+
+    let stream_dur = stream.duration_secs();
+    let dur = if stream_dur > 0.0 {
+        stream_dur
+    } else {
+        (total_pkts as f64 * AAC_FRAME_SAMPLES as f64) / f64::from(decoded_sr.max(1))
+    };
+    let peak_db = linear_to_db(overall_peak);
+    let overall_rms = if non_empty_bins == 0 {
+        0.0
+    } else {
+        (bin_mean_sq_sum / non_empty_bins as f64).sqrt() as f32
+    };
+    let rms_db = linear_to_db(overall_rms);
+
+    Ok(TrackWaveformData {
+        label,
+        peaks,
+        rms,
+        peak_db,
+        rms_db,
+        is_silent: peak_db < -65.0,
+        duration_secs: dur,
+    })
+}
+
+fn scan_single_track_waveform(
+    stream: Mp4AudioTrackStream,
+    bins: usize,
+) -> Result<TrackWaveformData, String> {
+    if stream.sample_count() > bins.saturating_mul(STRIDED_WAVEFORM_PACKETS_PER_BIN_THRESHOLD) {
+        scan_track_waveform_strided(stream, bins)
+    } else {
+        scan_track_waveform_exact(stream, bins)
+    }
+}
+
+/// Fast O(1)-RAM parallel streaming scan computing normalized peak & RMS waveform envelopes for
+/// every non-aggregate isolated track in `path`.
 pub fn scan_clip_audio_waveforms(path: &Path, bins: usize) -> Result<ClipAudioWaveforms, String> {
     let bins = bins.clamp(64, 512);
     let streams = open_mp4_audio_track_streams(path).map_err(|e| e.to_string())?;
@@ -735,75 +1162,69 @@ pub fn scan_clip_audio_waveforms(path: &Path, bins: usize) -> Result<ClipAudioWa
             .is_some_and(AudioTrackCategory::is_isolated_app)
     });
 
-    let mut tracks_out = Vec::new();
-    let mut max_duration_secs = 0.0_f64;
-    let mut block = [[0.0_f32; 2]; AAC_FRAME_SAMPLES];
+    let isolated: Vec<(usize, Mp4AudioTrackStream)> = streams
+        .into_iter()
+        .filter(|stream| !is_aggregate_track_label(stream.label(), has_isolated_app_stems))
+        .enumerate()
+        .collect();
 
-    for stream in streams {
-        if is_aggregate_track_label(stream.label(), has_isolated_app_stems) {
-            continue;
-        }
-        let label = stream.label().to_string();
-        let mut dec = StreamingAacTrackDecoder::new(stream)?;
-        let est_frames = dec.estimated_total_48k_frames().max(1);
-        let mut peaks = vec![0.0_f32; bins];
-        let mut sum_sq = vec![0.0_f64; bins];
-        let mut counts = vec![0_usize; bins];
-        let mut overall_peak = 0.0_f32;
-        let mut overall_sum_sq = 0.0_f64;
-        let mut total_read = 0_usize;
-
-        loop {
-            let n = dec.read_raw_frames(&mut block)?;
-            if n == 0 {
-                break;
-            }
-            for &[l, r] in &block[..n] {
-                let abs = l.abs().max(r.abs());
-                let sq = 0.5 * (f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r));
-                overall_peak = overall_peak.max(abs);
-                overall_sum_sq += sq;
-                let bin = ((total_read as u64 * bins as u64) / est_frames as u64)
-                    .min((bins - 1) as u64) as usize;
-                if abs > peaks[bin] {
-                    peaks[bin] = abs;
-                }
-                sum_sq[bin] += sq;
-                counts[bin] += 1;
-                total_read += 1;
-            }
-        }
-
-        let rms: Vec<f32> = sum_sq
-            .iter()
-            .zip(&counts)
-            .map(|(&sq, &c)| {
-                if c == 0 {
-                    0.0
-                } else {
-                    (sq / c as f64).sqrt() as f32
-                }
-            })
-            .collect();
-        let dur = total_read as f64 / SAMPLE_RATE_F64;
-        max_duration_secs = max_duration_secs.max(dur);
-        let peak_db = linear_to_db(overall_peak);
-        let overall_rms = if total_read == 0 {
-            0.0
-        } else {
-            (overall_sum_sq / total_read as f64).sqrt() as f32
-        };
-        let rms_db = linear_to_db(overall_rms);
-        tracks_out.push(TrackWaveformData {
-            label,
-            peaks,
-            rms,
-            peak_db,
-            rms_db,
-            is_silent: peak_db < -65.0,
-            duration_secs: dur,
+    if isolated.is_empty() {
+        return Ok(ClipAudioWaveforms {
+            duration_secs: 0.0,
+            tracks: Vec::new(),
         });
     }
+
+    let tracks_out = if isolated.len() == 1 {
+        let (_, stream) = isolated.into_iter().next().unwrap();
+        vec![scan_single_track_waveform(stream, bins)?]
+    } else {
+        let max_workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .clamp(1, 8);
+        let worker_count = isolated.len().min(max_workers);
+        let queue = std::sync::Mutex::new(isolated.into_iter());
+        let results: std::sync::Mutex<Vec<(usize, Result<TrackWaveformData, String>)>> =
+            std::sync::Mutex::new(Vec::new());
+
+        let run_worker = || {
+            let mut local = Vec::new();
+            loop {
+                let next = {
+                    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.next()
+                };
+                let Some((idx, stream)) = next else {
+                    break;
+                };
+                local.push((idx, scan_single_track_waveform(stream, bins)));
+            }
+            if !local.is_empty() {
+                let mut guard = results.lock().unwrap_or_else(|e| e.into_inner());
+                guard.extend(local);
+            }
+        };
+
+        std::thread::scope(|s| {
+            for _ in 1..worker_count {
+                s.spawn(run_worker);
+            }
+            run_worker();
+        });
+
+        let mut indexed = results.into_inner().unwrap_or_else(|e| e.into_inner());
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let mut ordered = Vec::with_capacity(indexed.len());
+        for (_, res) in indexed {
+            ordered.push(res?);
+        }
+        ordered
+    };
+
+    let max_duration_secs = tracks_out
+        .iter()
+        .map(|t| t.duration_secs)
+        .fold(0.0_f64, f64::max);
 
     Ok(ClipAudioWaveforms {
         duration_secs: max_duration_secs,
@@ -1975,6 +2396,56 @@ mod tests {
         20.0 * (measured.max(1e-9) / reference.max(1e-9)).log10()
     }
 
+    #[test]
+    fn strided_probe_weights_max_size_packet_for_peak_only() {
+        let mut probes = Vec::new();
+        select_probe_indices(24, 7, &mut probes);
+        assert_eq!(
+            probes,
+            vec![
+                BinProbe {
+                    packet_idx: 4,
+                    contributes_rms: true,
+                },
+                BinProbe {
+                    packet_idx: 7,
+                    contributes_rms: false,
+                },
+                BinProbe {
+                    packet_idx: 12,
+                    contributes_rms: true,
+                },
+                BinProbe {
+                    packet_idx: 20,
+                    contributes_rms: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn strided_probe_weights_uniform_packet_when_it_is_also_max_size() {
+        let mut probes = Vec::new();
+        select_probe_indices(24, 12, &mut probes);
+        assert_eq!(
+            probes,
+            vec![
+                BinProbe {
+                    packet_idx: 4,
+                    contributes_rms: true,
+                },
+                BinProbe {
+                    packet_idx: 12,
+                    contributes_rms: true,
+                },
+                BinProbe {
+                    packet_idx: 20,
+                    contributes_rms: true,
+                },
+            ]
+        );
+    }
+
     fn sha256_file(path: &Path) -> [u8; 32] {
         let data = fs::read(path).expect("read file for sha256");
         let mut hasher = Sha256::new();
@@ -2858,6 +3329,449 @@ mod tests {
             total_scalars += n;
         }
         assert_eq!(total_scalars, AUDIO_SAMPLE_RATE as usize * 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Reference legacy sequential scanner using `StreamingAacTrackDecoder` + per-sample bin
+    /// division, used only to verify short-clip bit/value parity.
+    fn legacy_sequential_scan_waveforms(
+        path: &Path,
+        bins: usize,
+    ) -> Result<ClipAudioWaveforms, String> {
+        let bins = bins.clamp(64, 512);
+        let streams = open_mp4_audio_track_streams(path).map_err(|e| e.to_string())?;
+        let has_isolated_app_stems = streams.iter().any(|t| {
+            AudioTrackCategory::from_handler_name(t.label())
+                .is_some_and(AudioTrackCategory::is_isolated_app)
+        });
+        let mut tracks_out = Vec::new();
+        let mut max_duration_secs = 0.0_f64;
+        let mut block = [[0.0_f32; 2]; AAC_FRAME_SAMPLES];
+
+        for stream in streams {
+            if is_aggregate_track_label(stream.label(), has_isolated_app_stems) {
+                continue;
+            }
+            let label = stream.label().to_string();
+            let mut dec = StreamingAacTrackDecoder::new(stream)?;
+            let est_frames = dec.estimated_total_48k_frames().max(1);
+            let mut peaks = vec![0.0_f32; bins];
+            let mut sum_sq = vec![0.0_f64; bins];
+            let mut counts = vec![0_usize; bins];
+            let mut overall_peak = 0.0_f32;
+            let mut overall_sum_sq = 0.0_f64;
+            let mut total_read = 0_usize;
+
+            loop {
+                let n = dec.read_raw_frames(&mut block)?;
+                if n == 0 {
+                    break;
+                }
+                for &[l, r] in &block[..n] {
+                    let abs = l.abs().max(r.abs());
+                    let sq = 0.5 * (f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r));
+                    overall_peak = overall_peak.max(abs);
+                    overall_sum_sq += sq;
+                    let bin = ((total_read as u64 * bins as u64) / est_frames as u64)
+                        .min((bins - 1) as u64) as usize;
+                    if abs > peaks[bin] {
+                        peaks[bin] = abs;
+                    }
+                    sum_sq[bin] += sq;
+                    counts[bin] += 1;
+                    total_read += 1;
+                }
+            }
+
+            let rms: Vec<f32> = sum_sq
+                .iter()
+                .zip(&counts)
+                .map(|(&sq, &c)| {
+                    if c == 0 {
+                        0.0
+                    } else {
+                        (sq / c as f64).sqrt() as f32
+                    }
+                })
+                .collect();
+            let dur = total_read as f64 / SAMPLE_RATE_F64;
+            max_duration_secs = max_duration_secs.max(dur);
+            let peak_db = linear_to_db(overall_peak);
+            let overall_rms = if total_read == 0 {
+                0.0
+            } else {
+                (overall_sum_sq / total_read as f64).sqrt() as f32
+            };
+            let rms_db = linear_to_db(overall_rms);
+            tracks_out.push(TrackWaveformData {
+                label,
+                peaks,
+                rms,
+                peak_db,
+                rms_db,
+                is_silent: peak_db < -65.0,
+                duration_secs: dur,
+            });
+        }
+
+        Ok(ClipAudioWaveforms {
+            duration_secs: max_duration_secs,
+            tracks: tracks_out,
+        })
+    }
+
+    #[test]
+    fn waveform_scanner_short_clip_parallel_exact_matches_legacy_sequential() {
+        let dir = std::env::temp_dir().join(format!("wisp_wf_short_exact_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("short_exact.mp4");
+
+        let total_frames = (AUDIO_SAMPLE_RATE as usize * 3) / 2; // 1.5 s (~72 pkts -> exact path)
+        let game = sine_pcm_f32(440.0, 0.5, total_frames);
+        let voice = sine_pcm_f32(1100.0, 0.25, total_frames);
+        let music = sine_pcm_f32(220.0, 0.35, total_frames);
+        let silence = vec![[0.0_f32; 2]; total_frames];
+
+        let (acfg, p_game) = encode_stereo_aac(&game, 192);
+        let (_, p_voice) = encode_stereo_aac(&voice, 192);
+        let (_, p_music) = encode_stereo_aac(&music, 192);
+        let (_, p_silent) = encode_stereo_aac(&silence, 192);
+        let (vcfg, v_pkts) = make_synthetic_video_packets(60);
+
+        write_av_mp4_tracks_file(
+            &src,
+            &vcfg,
+            &v_pkts,
+            &[
+                NamedAudioTrackInput {
+                    label: "MasterMix",
+                    config: &acfg,
+                    packets: &p_game,
+                },
+                NamedAudioTrackInput {
+                    label: "DesktopAll",
+                    config: &acfg,
+                    packets: &p_game,
+                },
+                NamedAudioTrackInput {
+                    label: "Game",
+                    config: &acfg,
+                    packets: &p_game,
+                },
+                NamedAudioTrackInput {
+                    label: "VoiceChat",
+                    config: &acfg,
+                    packets: &p_voice,
+                },
+                NamedAudioTrackInput {
+                    label: "Music",
+                    config: &acfg,
+                    packets: &p_music,
+                },
+                NamedAudioTrackInput {
+                    label: "Microphone",
+                    config: &acfg,
+                    packets: &p_silent,
+                },
+            ],
+        )
+        .expect("write mp4");
+
+        for bins in [10_usize, 128, 220, 999] {
+            let expected = legacy_sequential_scan_waveforms(&src, bins).expect("legacy scan");
+            let actual = scan_clip_audio_waveforms(&src, bins).expect("parallel exact scan");
+
+            assert!((actual.duration_secs - expected.duration_secs).abs() < 1e-12);
+            assert_eq!(actual.tracks.len(), expected.tracks.len());
+            for (a, e) in actual.tracks.iter().zip(&expected.tracks) {
+                assert_eq!(a.label, e.label);
+                assert_eq!(a.is_silent, e.is_silent);
+                assert_eq!(a.peaks.len(), e.peaks.len());
+                assert_eq!(a.rms.len(), e.rms.len());
+                assert!((a.duration_secs - e.duration_secs).abs() < 1e-12);
+                assert!(
+                    (a.peak_db - e.peak_db).abs() < 1e-4,
+                    "peak_db mismatch for {}: {} vs {}",
+                    a.label,
+                    a.peak_db,
+                    e.peak_db
+                );
+                assert!(
+                    (a.rms_db - e.rms_db).abs() < 1e-4,
+                    "rms_db mismatch for {}: {} vs {}",
+                    a.label,
+                    a.rms_db,
+                    e.rms_db
+                );
+                for (bin_idx, (&ap, &ep)) in a.peaks.iter().zip(&e.peaks).enumerate() {
+                    assert!(
+                        (ap - ep).abs() < 1e-6,
+                        "peak mismatch track={} bin={bin_idx}: {ap} vs {ep}",
+                        a.label
+                    );
+                }
+                for (bin_idx, (&ar, &er)) in a.rms.iter().zip(&e.rms).enumerate() {
+                    assert!(
+                        (ar - er).abs() < 1e-5,
+                        "rms mismatch track={} bin={bin_idx}: {ar} vs {er}",
+                        a.label
+                    );
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waveform_scanner_long_clip_strided_catches_isolated_burst_and_preserves_silence() {
+        let dir = std::env::temp_dir().join(format!("wisp_wf_long_strided_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("long_strided.mp4");
+
+        let tile_frames = AUDIO_SAMPLE_RATE as usize; // 1.0 s tile
+        let game_tile = sine_pcm_f32(520.0, 0.45, tile_frames);
+        let silence_tile = vec![[0.0_f32; 2]; tile_frames];
+        // 0.25 s isolated transient burst inside silence [0.30s..0.55s]
+        let mut burst_tile = vec![[0.0_f32; 2]; tile_frames];
+        for (i, slot) in burst_tile[(tile_frames * 30) / 100..(tile_frames * 55) / 100]
+            .iter_mut()
+            .enumerate()
+        {
+            let t = i as f64 / SAMPLE_RATE_F64;
+            let s = ((2.0 * PI * 1200.0 * t).sin() as f32) * 0.65;
+            *slot = [s, s];
+        }
+
+        let (acfg, p_game_1s) = encode_stereo_aac(&game_tile, 192);
+        let (_, p_silent_1s) = encode_stereo_aac(&silence_tile, 192);
+        let (_, p_burst_1s) = encode_stereo_aac(&burst_tile, 192);
+
+        // 36 s (~1,728 packets/track) triggers strided probing for both bins=64 (27 pkts/bin -> 4 probes)
+        // and bins=100 (17 pkts/bin -> 3 probes).
+        let secs = 36_usize;
+        let burst_sec = 17_usize;
+        let tile_track =
+            |default_tile: &[EncodedAudioPacket],
+             override_sec: Option<(usize, &[EncodedAudioPacket])>| {
+                let mut out = Vec::with_capacity(default_tile.len() * secs);
+                let mut pts = 0_i64;
+                for s in 0..secs {
+                    let src = match override_sec {
+                        Some((target, alt)) if s == target => alt,
+                        _ => default_tile,
+                    };
+                    for pkt in src {
+                        out.push(EncodedAudioPacket {
+                            pts_hns: QpcTimestamp::from_hns(pts),
+                            duration_hns: pkt.duration_hns,
+                            data: Arc::clone(&pkt.data),
+                        });
+                        pts += pkt.duration_hns;
+                    }
+                }
+                out
+            };
+
+        let p_game = tile_track(&p_game_1s, None);
+        let p_silent = tile_track(&p_silent_1s, None);
+        let p_mic = tile_track(&p_silent_1s, Some((burst_sec, &p_burst_1s)));
+        let (vcfg, v_pkts) = make_synthetic_video_packets(60);
+
+        write_av_mp4_tracks_file(
+            &src,
+            &vcfg,
+            &v_pkts,
+            &[
+                NamedAudioTrackInput {
+                    label: "MasterMix",
+                    config: &acfg,
+                    packets: &p_game,
+                },
+                NamedAudioTrackInput {
+                    label: "Game",
+                    config: &acfg,
+                    packets: &p_game,
+                },
+                NamedAudioTrackInput {
+                    label: "Browser",
+                    config: &acfg,
+                    packets: &p_silent,
+                },
+                NamedAudioTrackInput {
+                    label: "Microphone",
+                    config: &acfg,
+                    packets: &p_mic,
+                },
+            ],
+        )
+        .expect("write long mp4");
+
+        // Verify `Mp4AudioTrackStream::sample_size` exposes stsz sizes accurately.
+        let streams = open_mp4_audio_track_streams(&src).expect("open streams");
+        let mic_stream = streams
+            .iter()
+            .find(|s| s.label() == "Microphone")
+            .expect("mic stream");
+        assert!(mic_stream.sample_count() > 100 * STRIDED_WAVEFORM_PACKETS_PER_BIN_THRESHOLD);
+        assert!(mic_stream.sample_size(0).is_some());
+        assert_eq!(mic_stream.sample_size(mic_stream.sample_count()), None);
+        let max_mic_pkt = (0..mic_stream.sample_count())
+            .filter_map(|i| mic_stream.sample_size(i))
+            .max()
+            .unwrap_or(0);
+        let silent_pkt = mic_stream.sample_size(0).unwrap_or(0);
+        assert!(
+            max_mic_pkt > silent_pkt,
+            "burst packets ({max_mic_pkt} B) must exceed silent packets ({silent_pkt} B)"
+        );
+
+        for bins in [64_usize, 100] {
+            let wf = scan_clip_audio_waveforms(&src, bins).expect("strided scan");
+            assert_eq!(wf.tracks.len(), 3);
+            assert!(wf.duration_secs > 35.0 && wf.duration_secs < 38.0);
+
+            let game = wf.tracks.iter().find(|t| t.label == "Game").expect("Game");
+            let browser = wf
+                .tracks
+                .iter()
+                .find(|t| t.label == "Browser")
+                .expect("Browser");
+            let mic = wf
+                .tracks
+                .iter()
+                .find(|t| t.label == "Microphone")
+                .expect("Microphone");
+
+            assert_eq!(game.peaks.len(), bins);
+            assert!(!game.is_silent);
+            assert!(
+                game.peak_db > -10.0 && game.peak_db < -4.0,
+                "unexpected Game peak_db={} (bins={bins})",
+                game.peak_db
+            );
+            assert!(
+                game.rms_db > -13.0 && game.rms_db < -7.0,
+                "unexpected Game rms_db={} (bins={bins})",
+                game.rms_db
+            );
+
+            // Pure silence must remain silent across all bins (no IMDCT state bleed).
+            assert!(browser.is_silent);
+            assert!(browser.peak_db < -65.0);
+            let browser_max = browser.peaks.iter().copied().fold(0.0_f32, f32::max);
+            assert!(
+                browser_max < 1e-4,
+                "pure silence track leaked non-zero peak {browser_max} (bins={bins})"
+            );
+
+            // Isolated 0.25 s burst must be caught accurately without leaking into distant bins.
+            assert!(
+                !mic.is_silent,
+                "strided scan missed isolated 0.25s burst (bins={bins})"
+            );
+            assert!(
+                mic.peak_db > -8.0 && mic.peak_db < -1.0,
+                "strided scan mismeasured burst peak_db={} (bins={bins})",
+                mic.peak_db
+            );
+            let mic_max = mic.peaks.iter().copied().fold(0.0_f32, f32::max);
+            assert!(
+                mic_max > 0.5,
+                "expected burst bin peak > 0.5, got {mic_max} (bins={bins})"
+            );
+            // Early and late bins far from the burst must stay silent.
+            assert!(mic.peaks[0] < 1e-4);
+            assert!(mic.peaks[bins - 1] < 1e-4);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waveform_scanner_handles_single_track_empty_and_corrupt_edge_cases() {
+        let dir = std::env::temp_dir().join(format!("wisp_wf_edge_cases_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let total_frames = AUDIO_SAMPLE_RATE as usize / 2; // 0.5 s
+        let tone = sine_pcm_f32(600.0, 0.4, total_frames);
+        let (acfg, p_tone) = encode_stereo_aac(&tone, 192);
+        let (vcfg, v_pkts) = make_synthetic_video_packets(30);
+
+        // 1. Single non-aggregate track (e.g. legacy SystemSound) scans on calling thread.
+        let single_path = dir.join("single.mp4");
+        write_av_mp4_tracks_file(
+            &single_path,
+            &vcfg,
+            &v_pkts,
+            &[NamedAudioTrackInput {
+                label: "SystemSound",
+                config: &acfg,
+                packets: &p_tone,
+            }],
+        )
+        .expect("write single-track mp4");
+        let single_wf = scan_clip_audio_waveforms(&single_path, 64).expect("scan single");
+        assert_eq!(single_wf.tracks.len(), 1);
+        assert_eq!(single_wf.tracks[0].label, "SystemSound");
+        assert!(!single_wf.tracks[0].is_silent);
+        assert!(single_wf.tracks[0].peak_db > -12.0);
+
+        // 2. Aggregate-only clip returns empty tracks cleanly without error.
+        let agg_only_path = dir.join("agg_only.mp4");
+        write_av_mp4_tracks_file(
+            &agg_only_path,
+            &vcfg,
+            &v_pkts,
+            &[NamedAudioTrackInput {
+                label: "MasterMix",
+                config: &acfg,
+                packets: &p_tone,
+            }],
+        )
+        .expect("write agg-only mp4");
+        let agg_wf = scan_clip_audio_waveforms(&agg_only_path, 64).expect("scan agg-only");
+        assert!(agg_wf.tracks.is_empty());
+        assert_eq!(agg_wf.duration_secs, 0.0);
+
+        // 3. Corrupt container returns Err cleanly.
+        let corrupt_mp4 = dir.join("corrupt.mp4");
+        fs::write(&corrupt_mp4, b"not a valid mp4 container").expect("write corrupt");
+        assert!(scan_clip_audio_waveforms(&corrupt_mp4, 64).is_err());
+
+        // 4. Missing file returns Err cleanly.
+        assert!(scan_clip_audio_waveforms(&dir.join("missing.mp4"), 64).is_err());
+
+        // 5. Truncated/corrupt AAC CPE access unit inside an otherwise valid MP4 returns Err cleanly.
+        let corrupt_aac_path = dir.join("corrupt_aac.mp4");
+        let bad_pkts = vec![EncodedAudioPacket {
+            pts_hns: QpcTimestamp::from_hns(0),
+            duration_hns: AAC_FRAME_DURATION_HNS,
+            data: Arc::from(vec![0x21_u8, 0x00]),
+        }];
+        write_av_mp4_tracks_file(
+            &corrupt_aac_path,
+            &vcfg,
+            &v_pkts,
+            &[NamedAudioTrackInput {
+                label: "Game",
+                config: &acfg,
+                packets: &bad_pkts,
+            }],
+        )
+        .expect("write corrupt-aac mp4");
+        assert!(scan_clip_audio_waveforms(&corrupt_aac_path, 64).is_err());
+
+        // 6. Video-only MP4 (zero audio tracks) returns empty tracks cleanly.
+        let no_audio_path = dir.join("video_only.mp4");
+        write_av_mp4_tracks_file(&no_audio_path, &vcfg, &v_pkts, &[]).expect("write video-only");
+        let no_audio_wf = scan_clip_audio_waveforms(&no_audio_path, 64).expect("scan video-only");
+        assert!(no_audio_wf.tracks.is_empty());
+        assert_eq!(no_audio_wf.duration_secs, 0.0);
 
         let _ = fs::remove_dir_all(&dir);
     }

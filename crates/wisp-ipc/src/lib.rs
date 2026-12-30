@@ -25,12 +25,12 @@ pub const EXTENSION_MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Maximum serialized IPC frame size (2 MiB) enforced by both sender and receiver.
 pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
-pub use client::{CompanionClient, CompanionEventStream};
+pub use client::{CompanionClient, CompanionEventStream, CompanionSession, DaemonHello};
 pub use endpoint::{DaemonEndpointFile, InstallFlavor};
 pub use extensions::{DiscoveredExtension, ExtensionManifest, discover_extensions};
 pub use protocol::{
     CompanionAction, CompanionEnvelopeReq, CompanionEvent, CompanionRequest, CompanionResponse,
-    ErrorCode, read_json_frame, write_json_frame,
+    ErrorCode, encode_json_frame, read_json_frame, write_json_frame,
 };
 pub use sidecar::{
     ClipAudioTrackMeta, ClipBookmarkMeta, ClipClockMeta, ClipSidecar, ClipSummary,

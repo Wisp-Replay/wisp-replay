@@ -24,18 +24,20 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use replay_core::{
     AudioCodecConfig, Av1CodecConfig, AvcCodecConfig, EncodedAudioPacket, EncodedVideoPacket,
-    HevcCodecConfig, QpcTimestamp, VideoCodecConfig, annex_b_to_avcc, annex_b_to_hvcc,
+    HevcCodecConfig, QpcTimestamp, VideoCodecConfig,
 };
 use tracing::warn;
 
 use crate::{
     AAC_LC_SAMPLES_PER_FRAME, AudioTrakSpec, ChunkRun, MuxError, MuxSummary, VIDEO_TIMESCALE,
     VideoTrackDescription, VideoTrakSpec, build_audio_trak_from_tables, build_ftyp, build_mvhd,
-    build_video_trak_from_tables, hns_to_ticks, validate_video_config, wrap_box,
+    build_video_trak_from_tables, encoded_video_sample_len, hns_to_ticks, validate_video_config,
+    wrap_box, write_encoded_video_sample,
 };
 
 /// Suffix appended to the target `.mp4` path while a continuous recording is in progress so
@@ -115,7 +117,8 @@ struct StreamChunk {
 }
 
 struct PendingVideoFrame {
-    bytes: Vec<u8>,
+    raw_data: Arc<[u8]>,
+    sample_len: usize,
     pts_hns: QpcTimestamp,
     duration_hns: i64,
     delta_ticks: Option<u32>,
@@ -125,7 +128,7 @@ struct PendingVideoFrame {
 struct AudioTrackState {
     label: String,
     config: AudioCodecConfig,
-    pending: Vec<Vec<u8>>,
+    pending: Vec<Arc<[u8]>>,
     pending_bytes: usize,
     samples: Vec<AudioSampleIndex>,
     chunks: Vec<StreamChunk>,
@@ -370,12 +373,8 @@ impl StreamingMp4Writer {
         if self.video_samples.is_empty() && self.pending_video.is_empty() && !pkt.is_keyframe {
             return Ok(());
         }
-        let sample_bytes = match &self.video_config {
-            VideoCodecConfig::Avc(_) => annex_b_to_avcc(&pkt.data),
-            VideoCodecConfig::Hevc(_) => annex_b_to_hvcc(&pkt.data),
-            VideoCodecConfig::Av1(_) => pkt.data.to_vec(),
-        };
-        if sample_bytes.is_empty() {
+        let sample_len = encoded_video_sample_len(&self.video_config, &pkt.data);
+        if sample_len == 0 {
             return Ok(());
         }
 
@@ -400,9 +399,10 @@ impl StreamingMp4Writer {
             self.write_journal_checkpoint()?;
         }
 
-        self.pending_video_bytes += sample_bytes.len();
+        self.pending_video_bytes += sample_len;
         self.pending_video.push(PendingVideoFrame {
-            bytes: sample_bytes,
+            raw_data: Arc::clone(&pkt.data),
+            sample_len,
             pts_hns: pkt.pts_hns,
             duration_hns: pkt.duration_hns,
             delta_ticks: None,
@@ -424,7 +424,7 @@ impl StreamingMp4Writer {
             return Ok(());
         }
         track.pending_bytes += pkt.data.len();
-        track.pending.push(pkt.data.to_vec());
+        track.pending.push(Arc::clone(&pkt.data));
         if track.pending.len() >= AUDIO_CHUNK_FLUSH_FRAMES {
             self.flush_pending_audio_chunk(track_idx)?;
         }
@@ -452,9 +452,9 @@ impl StreamingMp4Writer {
                     self.nominal_v_delta
                 }
             });
-            let sz = u32::try_from(frame.bytes.len()).unwrap_or(u32::MAX);
-            mp4_w.write_all(&frame.bytes)?;
-            chunk_bytes += frame.bytes.len() as u64;
+            let sz = u32::try_from(frame.sample_len).unwrap_or(u32::MAX);
+            write_encoded_video_sample(mp4_w, &self.video_config, &frame.raw_data)?;
+            chunk_bytes += frame.sample_len as u64;
 
             let sample_1based = (self.video_samples.len() + 1) as u32;
             if frame.is_keyframe {

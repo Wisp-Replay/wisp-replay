@@ -15,11 +15,11 @@ use replay_audio::{
     WasapiTopologyWatcher, resolve_mic_device_name, resolve_playback_device_name,
 };
 use replay_capture::{
-    CaptureError, CapturePixelFormat, CaptureSessionGuard, D3d11Context, GpuColorConverter,
-    LatestFrameSlot, LatestFrameTap, ProcessTelemetry, ResolvedTarget, WgcCapturer, WinRtGuard,
-    YuvOutputFormat, capture_d3d11_texture_rgba, capture_primary_screen_rgba,
-    detect_active_game_candidate, is_monitor_hdr, is_process_key_alive, query_qpc_timestamp,
-    resolve_target,
+    ActiveGameDetector, CaptureError, CapturePixelFormat, CaptureSessionGuard, D3d11Context,
+    GpuColorConverter, LatestFrameSlot, LatestFrameTap, ProcessTelemetry, ResolvedTarget,
+    WgcCapturer, WinRtGuard, YuvOutputFormat, capture_d3d11_texture_rgba,
+    capture_primary_screen_rgba, detect_active_game_candidate, is_monitor_hdr,
+    is_process_key_alive, query_qpc_timestamp, resolve_target,
 };
 use replay_core::{
     AppConfig, AudioCodecConfig, AudioMixParams, AudioProfilePreset, AudioRingBuffer,
@@ -33,7 +33,8 @@ use replay_core::{
     RuntimePerformanceCounters, SUBMIX_BUS_COUNT, SavedClipInfo, SavedScreenshotInfo,
     SourceConfidence, ToastAction, ToastMessage, ToastTone, VideoCodec,
     apply_remote_control_action_with_runtime, audio_manifest_sidecar_path, bookmarks_sidecar_path,
-    cleanup_stale_ring_cache, migrate_clips_directory, run_storage_retention, write_bytes_atomic,
+    cleanup_stale_ring_cache, organize_clips_directory_if_needed, run_storage_retention,
+    write_bytes_atomic,
 };
 use replay_encode::{
     HardwareVideoEncoder, NativeAacEncoder, VideoEncoder, probe_hardware_video_codecs,
@@ -438,6 +439,30 @@ fn pipeline_prefers_direct_bgra(
 
 const PERF_WINDOW_SAMPLES: usize = 4096;
 
+/// Compute `(p95, p99)` in `O(N)` via two-step `select_nth_unstable`.
+/// Exact parity with sorting the entire slice with `sort_unstable`.
+fn select_p95_p99_u64(samples: &mut [u64]) -> (u64, u64) {
+    let n = samples.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let p95_idx = ((n as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let p99_idx = ((n as f64 * 0.99).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let (_, p95_ref, right) = samples.select_nth_unstable(p95_idx);
+    let p95 = *p95_ref;
+    let p99 = if p99_idx == p95_idx {
+        p95
+    } else {
+        let (_, p99_ref, _) = right.select_nth_unstable(p99_idx - p95_idx - 1);
+        *p99_ref
+    };
+    (p95, p99)
+}
+
 #[derive(Default)]
 struct TimingWindow {
     samples_us: VecDeque<u64>,
@@ -475,25 +500,58 @@ impl TimingWindow {
         }
     }
 
-    fn summary(&self) -> (u64, u64, u64, u64, u64) {
-        if self.samples_us.is_empty() {
+    fn summary_with_scratch(&self, scratch: &mut Vec<u64>) -> (u64, u64, u64, u64, u64) {
+        let n = self.samples_us.len();
+        if n == 0 {
             return (0, 0, 0, 0, 0);
         }
-        let mut sorted: Vec<u64> = self.samples_us.iter().copied().collect();
-        sorted.sort_unstable();
-        let p95_idx = ((sorted.len() as f64 * 0.95).ceil() as usize)
-            .saturating_sub(1)
-            .min(sorted.len() - 1);
-        let p99_idx = ((sorted.len() as f64 * 0.99).ceil() as usize)
-            .saturating_sub(1)
-            .min(sorted.len() - 1);
-        (
-            sorted.len() as u64,
-            self.sum_us / sorted.len() as u64,
-            sorted[p95_idx],
-            sorted[p99_idx],
-            self.max_us,
-        )
+        scratch.clear();
+        scratch.reserve(n);
+        let (front, back) = self.samples_us.as_slices();
+        scratch.extend_from_slice(front);
+        scratch.extend_from_slice(back);
+        let (p95, p99) = select_p95_p99_u64(scratch);
+        (n as u64, self.sum_us / n as u64, p95, p99, self.max_us)
+    }
+
+    #[cfg(test)]
+    fn summary(&self) -> (u64, u64, u64, u64, u64) {
+        let mut scratch = Vec::with_capacity(self.samples_us.len());
+        self.summary_with_scratch(&mut scratch)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PipelinePerformanceSnapshot {
+    direct_bgra_active: bool,
+    frame_step: (u64, u64, u64, u64, u64),
+    conversion: (u64, u64, u64, u64, u64),
+    encoder: (u64, u64, u64, u64, u64),
+}
+
+impl PipelinePerformanceSnapshot {
+    fn write_to(&self, out: &mut RuntimePerformanceCounters) {
+        out.direct_bgra_active = self.direct_bgra_active;
+        let (count, avg, p95, p99, max) = self.frame_step;
+        out.frame_step_samples = count;
+        out.frame_step_avg_us = avg;
+        out.frame_step_p95_us = p95;
+        out.frame_step_p99_us = p99;
+        out.frame_step_max_us = max;
+
+        let (count, avg, p95, p99, max) = self.conversion;
+        out.conversion_samples = count;
+        out.conversion_avg_us = avg;
+        out.conversion_p95_us = p95;
+        out.conversion_p99_us = p99;
+        out.conversion_max_us = max;
+
+        let (count, avg, p95, p99, max) = self.encoder;
+        out.encoder_samples = count;
+        out.encoder_avg_us = avg;
+        out.encoder_p95_us = p95;
+        out.encoder_p99_us = p99;
+        out.encoder_max_us = max;
     }
 }
 
@@ -503,6 +561,7 @@ struct PipelinePerformance {
     frame_step: TimingWindow,
     conversion: TimingWindow,
     encoder: TimingWindow,
+    scratch_us: Vec<u64>,
 }
 
 impl PipelinePerformance {
@@ -513,28 +572,16 @@ impl PipelinePerformance {
         }
     }
 
-    fn write_to(&self, out: &mut RuntimePerformanceCounters) {
-        out.direct_bgra_active = self.direct_bgra_active;
-        let (count, avg, p95, p99, max) = self.frame_step.summary();
-        out.frame_step_samples = count;
-        out.frame_step_avg_us = avg;
-        out.frame_step_p95_us = p95;
-        out.frame_step_p99_us = p99;
-        out.frame_step_max_us = max;
-
-        let (count, avg, p95, p99, max) = self.conversion.summary();
-        out.conversion_samples = count;
-        out.conversion_avg_us = avg;
-        out.conversion_p95_us = p95;
-        out.conversion_p99_us = p99;
-        out.conversion_max_us = max;
-
-        let (count, avg, p95, p99, max) = self.encoder.summary();
-        out.encoder_samples = count;
-        out.encoder_avg_us = avg;
-        out.encoder_p95_us = p95;
-        out.encoder_p99_us = p99;
-        out.encoder_max_us = max;
+    fn snapshot(&mut self) -> PipelinePerformanceSnapshot {
+        let frame_step = self.frame_step.summary_with_scratch(&mut self.scratch_us);
+        let conversion = self.conversion.summary_with_scratch(&mut self.scratch_us);
+        let encoder = self.encoder.summary_with_scratch(&mut self.scratch_us);
+        PipelinePerformanceSnapshot {
+            direct_bgra_active: self.direct_bgra_active,
+            frame_step,
+            conversion,
+            encoder,
+        }
     }
 }
 
@@ -576,6 +623,7 @@ struct ActivePipeline {
     telemetry: ProcessTelemetry,
     backend_capabilities: RuntimeBackendCapabilities,
     performance: PipelinePerformance,
+    capture_summary_scratch: Vec<f64>,
     capture_size: (u32, u32),
     last_observed_tex_size: (u32, u32),
     last_observed_meta_size: (u32, u32),
@@ -891,6 +939,7 @@ impl ActivePipeline {
             telemetry,
             backend_capabilities,
             performance: PipelinePerformance::new(direct_bgra_active),
+            capture_summary_scratch: Vec::new(),
             capture_size: (cap_w, cap_h),
             last_observed_tex_size: (cap_w, cap_h),
             last_observed_meta_size: (cap_w, cap_h),
@@ -2431,7 +2480,7 @@ impl SevenTrackPerAppGuard {
                         .collect();
                 let mut coordinator = ProcessIsolationCoordinator::new(
                     WasapiProcessLoopbackBackend,
-                    WasapiSessionDirectory,
+                    WasapiSessionDirectory::new(),
                     policy,
                     enabled,
                     DesktopAllMode::Disabled,
@@ -2454,6 +2503,7 @@ impl SevenTrackPerAppGuard {
                 let mut topo_events: Vec<AudioTopologyEvent> = Vec::with_capacity(16);
                 let mut last_reconcile = Instant::now() - Duration::from_secs(2);
                 let mut sticky_active_game: Option<ProcessKey> = None;
+                let mut active_game_detector = ActiveGameDetector::new();
 
                 while !stop_bg.load(Ordering::Relaxed) {
                     let now_qpc = query_qpc_timestamp()
@@ -2478,8 +2528,9 @@ impl SevenTrackPerAppGuard {
                     {
                         last_reconcile = Instant::now();
                         // Keep `active_game_process` synced with the captured window or active
-                        // fullscreen game (sticky while alive so Alt-Tab never drops Game audio).
-                        if let Some(cand) = detect_active_game_candidate(&capture_target)
+                        // fullscreen game (sticky while alive so Alt-Tab never drops Game audio),
+                        // validating the cached HWND cheaply before falling back to a full scan.
+                        if let Some(cand) = active_game_detector.detect(&capture_target)
                             && is_auto_game_candidate_allowed(
                                 coordinator.policy(),
                                 &cand.exe_name,
@@ -2495,6 +2546,17 @@ impl SevenTrackPerAppGuard {
                             sticky_active_game = None;
                         }
                         coordinator.policy_mut().active_game_process = sticky_active_game;
+                        if topo_events.iter().any(|ev| {
+                            matches!(
+                                ev,
+                                AudioTopologyEvent::DefaultRenderDeviceChanged { .. }
+                                    | AudioTopologyEvent::DeviceStateChanged { .. }
+                                    | AudioTopologyEvent::DeviceAdded { .. }
+                                    | AudioTopologyEvent::DeviceRemoved { .. }
+                            )
+                        }) {
+                            coordinator.invalidate_endpoint_cache();
+                        }
                         if let Err(err) = coordinator.reconcile(now_qpc) {
                             debug!(error = %err, "per-app process loopback reconcile failed");
                         }
@@ -4673,16 +4735,23 @@ fn run_engine_supervisor(
                             .bookmarks
                             .prune_older_than(now_qpc, cfg.replay.lookback_secs);
                         // Sample heavy OS/DXGI telemetry (`GetProcessMemoryInfo`, `QueryVideoMemoryInfo`,
-                        // `GetProcessTimes`) at 1 Hz instead of 10 Hz — cuts kernel/dxgkrnl calls by 90%!
-                        let snap = if active.last_os_telemetry_update.elapsed()
+                        // `GetProcessTimes`) and O(N) capture/pipeline p95/p99 summaries at 1 Hz instead
+                        // of 8 Hz, leaving live audio VU meters and buffer counters at 8 Hz.
+                        let (snap, capture_summary, perf_snapshot) = if active
+                            .last_os_telemetry_update
+                            .elapsed()
                             >= Duration::from_secs(1)
                         {
                             active.last_os_telemetry_update = Instant::now();
-                            active.telemetry.sample(active.d3d11.adapter3()).ok()
+                            let snap = active.telemetry.sample(active.d3d11.adapter3()).ok();
+                            let capture_summary = active
+                                .capture_session
+                                .live_summary_with_scratch(&mut active.capture_summary_scratch);
+                            let perf_snapshot = active.performance.snapshot();
+                            (snap, Some(capture_summary), Some(perf_snapshot))
                         } else {
-                            None
+                            (None, None, None)
                         };
-                        let capture_summary = active.capture_session.live_summary();
                         let sys_audio_bytes = active
                             .audio_ring
                             .as_ref()
@@ -4750,22 +4819,27 @@ fn run_engine_supervisor(
                         st.buffer_evicted_gops = active.video_ring.evicted_gops();
                         st.effective_bitrate_mbps = active.video_ring.effective_bitrate_mbps();
                         st.active_bookmarks = active.bookmarks.len();
-                        st.dropped_frames = active.dropped_frames + capture_summary.dropped_frames;
-                        let performance = &mut st.runtime_telemetry.performance;
-                        performance.capture_arrived_frames = capture_summary.arrived_frames;
-                        performance.capture_accepted_frames = capture_summary.accepted_frames;
-                        performance.capture_paced_skipped_frames =
-                            capture_summary.paced_skipped_frames;
-                        performance.capture_dropped_frames = capture_summary.dropped_frames;
-                        performance.capture_non_monotonic_frames =
-                            capture_summary.non_monotonic_frames;
-                        performance.capture_recreate_count = capture_summary.recreate_count;
-                        performance.capture_avg_fps = capture_summary.avg_fps;
-                        performance.capture_interval_avg_ms = capture_summary.interval_avg_ms;
-                        performance.capture_interval_p95_ms = capture_summary.interval_p95_ms;
-                        performance.capture_interval_p99_ms = capture_summary.interval_p99_ms;
-                        performance.capture_interval_max_ms = capture_summary.interval_max_ms;
-                        active.performance.write_to(performance);
+                        if let Some(capture_summary) = capture_summary {
+                            st.dropped_frames =
+                                active.dropped_frames + capture_summary.dropped_frames;
+                            let performance = &mut st.runtime_telemetry.performance;
+                            performance.capture_arrived_frames = capture_summary.arrived_frames;
+                            performance.capture_accepted_frames = capture_summary.accepted_frames;
+                            performance.capture_paced_skipped_frames =
+                                capture_summary.paced_skipped_frames;
+                            performance.capture_dropped_frames = capture_summary.dropped_frames;
+                            performance.capture_non_monotonic_frames =
+                                capture_summary.non_monotonic_frames;
+                            performance.capture_recreate_count = capture_summary.recreate_count;
+                            performance.capture_avg_fps = capture_summary.avg_fps;
+                            performance.capture_interval_avg_ms = capture_summary.interval_avg_ms;
+                            performance.capture_interval_p95_ms = capture_summary.interval_p95_ms;
+                            performance.capture_interval_p99_ms = capture_summary.interval_p99_ms;
+                            performance.capture_interval_max_ms = capture_summary.interval_max_ms;
+                            if let Some(perf_snapshot) = perf_snapshot {
+                                perf_snapshot.write_to(performance);
+                            }
+                        }
                         st.system_audio_db = if sys_db > st.system_audio_db {
                             sys_db
                         } else {
@@ -5366,7 +5440,7 @@ pub(crate) fn build_clip_filename(label: &str) -> (String, String) {
 }
 
 fn log_clips_dir_migration(clips_dir: &Path) {
-    match migrate_clips_directory(clips_dir) {
+    match organize_clips_directory_if_needed(clips_dir) {
         Ok(report) if !report.is_clean() => {
             info!(
                 clips_dir = %clips_dir.display(),
@@ -5617,6 +5691,62 @@ mod tests {
             window.summary(),
             (PERF_WINDOW_SAMPLES as u64, 100, 100, 100, 100)
         );
+    }
+
+    #[test]
+    fn timing_window_select_matches_full_sort_across_edge_cases() {
+        let full_sort = |vals: &[u64]| -> (u64, u64) {
+            if vals.is_empty() {
+                return (0, 0);
+            }
+            let mut s = vals.to_vec();
+            s.sort_unstable();
+            let p95_idx = ((s.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(s.len() - 1);
+            let p99_idx = ((s.len() as f64 * 0.99).ceil() as usize)
+                .saturating_sub(1)
+                .min(s.len() - 1);
+            (s[p95_idx], s[p99_idx])
+        };
+
+        let mut cases: Vec<Vec<u64>> = vec![
+            vec![],
+            vec![42],
+            vec![10, 2],
+            vec![2, 10],
+            vec![777; 256],
+            vec![1, 1, 1, 2, 2, 99, 99, 99, 1000],
+        ];
+        for n in 3..=25_usize {
+            cases.push((0..n).map(|i| ((i * 19) % n) as u64 * 13).collect());
+        }
+        let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+        let mut wrapped = Vec::with_capacity(PERF_WINDOW_SAMPLES + 512);
+        for _ in 0..(PERF_WINDOW_SAMPLES + 512) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            wrapped.push(rng % 20_000);
+        }
+        cases.push(wrapped);
+
+        let mut scratch = Vec::with_capacity(PERF_WINDOW_SAMPLES);
+        for case in &cases {
+            let mut window = TimingWindow::default();
+            for &us in case {
+                window.observe(Duration::from_micros(us));
+            }
+            let active_slice = if case.len() > PERF_WINDOW_SAMPLES {
+                &case[case.len() - PERF_WINDOW_SAMPLES..]
+            } else {
+                case.as_slice()
+            };
+            let (exp_p95, exp_p99) = full_sort(active_slice);
+            let (count, _avg, got_p95, got_p99, _max) = window.summary_with_scratch(&mut scratch);
+            assert_eq!(count as usize, active_slice.len());
+            assert_eq!((got_p95, got_p99), (exp_p95, exp_p99));
+        }
     }
 
     #[test]

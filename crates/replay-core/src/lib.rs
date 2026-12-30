@@ -84,15 +84,18 @@ pub use h264::{
     annex_b_to_hvcc_into, annex_b_to_hvcc_len, contains_av1_keyframe, contains_hevc_keyframe,
     contains_idr_nal, extract_av1_sequence_header, extract_hevc_vps_sps_pps, extract_sps_pps,
     for_each_annex_b_nal, hevc_nal_unit_type, parse_annex_b_nals, parse_av1_seq_profile_level,
+    try_for_each_annex_b_nal, write_annex_b_as_avcc, write_annex_b_as_hvcc,
 };
 pub use library::{
     AUDIO_MANIFESTS_SUBDIR, BOOKMARKS_SUBDIR, ClipEventMeta, ClipsLayoutMigrationReport,
     CustomFolder, LEGACY_WISP_LIBRARY_META_FILENAME, LIBRARY_META_FILENAME, LibraryMetadata,
-    RetentionReport, WISP_METADATA_DIR, bookmarks_sidecar_path, compute_clips_folder_usage,
+    RetentionReport, StorageRetentionSnapshot, WISP_LAYOUT_MARKER_FILENAME, WISP_METADATA_DIR,
+    bookmarks_sidecar_path, compute_clips_folder_usage, compute_storage_retention_snapshot,
     find_bookmarks_sidecar_path, legacy_bookmarks_sidecar_path, library_meta_path,
-    migrate_clips_directory, preview_clips_directory_migration, preview_storage_retention,
-    prune_orphaned_sidecars, remove_clip_sidecars, run_storage_retention, unique_derived_clip_path,
-    unique_derived_path_with_ext, wisp_metadata_dir,
+    migrate_clips_directory, organize_clips_directory_if_needed, preview_clips_directory_migration,
+    preview_storage_retention, prune_orphaned_sidecars, remove_clip_sidecars,
+    run_storage_retention, unique_derived_clip_path, unique_derived_path_with_ext,
+    wisp_layout_marker_path, wisp_metadata_dir,
 };
 pub use pacer::{FramePacer, PaceDecision};
 pub use packet::{
@@ -109,7 +112,9 @@ pub use routing_matrix::{
     RoutingMatrixConfig, RoutingMatrixLive, RunningAudioApp, SUBMIX_BUS_COUNT, SubmixBus,
     SubmixBusConfig, mix_submix_bus_block, soft_limit_sample,
 };
-pub use stats::{CaptureStats, CaptureSummary, FrameMeta};
+pub use stats::{
+    CaptureStats, CaptureStatsCounters, CaptureSummary, FrameMeta, MAX_RETAINED_INTERVALS,
+};
 pub use telemetry::{
     ResolvedTelemetryLevel, TELEMETRY_MAX_EVENTS_PER_BATCH, TELEMETRY_SCHEMA_VERSION,
     TelemetryAppContextV1, TelemetryBatchV1, TelemetryCodec, TelemetryCpuArch,

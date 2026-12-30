@@ -213,32 +213,129 @@ fn normalized_basename(value: &str) -> &str {
 /// Return the friendly title for a known game executable basename.
 #[must_use]
 pub fn detect_game_from_executable(executable: &str) -> Option<&'static str> {
-    let normalized = normalized_basename(executable).to_ascii_lowercase();
+    let base = normalized_basename(executable);
     GAMES
         .iter()
-        .find(|game| game.executables.iter().any(|exe| *exe == normalized))
+        .find(|game| {
+            game.executables
+                .iter()
+                .any(|exe| exe.eq_ignore_ascii_case(base))
+        })
+        .map(|game| game.title)
+}
+
+#[inline]
+const fn alnum_bit(b: u8) -> u64 {
+    match b {
+        b'a'..=b'z' => 1_u64 << (b - b'a'),
+        b'0'..=b'9' => 1_u64 << (26 + (b - b'0')),
+        _ => 0,
+    }
+}
+
+#[inline]
+fn token_matches_norm(norm_slice: &[u8], token: &[u8]) -> bool {
+    if norm_slice.len() != token.len() {
+        return false;
+    }
+    norm_slice.iter().zip(token.iter()).all(|(&nb, &tb)| {
+        let expected = match tb {
+            b'_' | b' ' => b'-',
+            other => other.to_ascii_lowercase(),
+        };
+        nb == expected
+    })
+}
+
+fn contains_delimited_token(norm: &[u8], token: &[u8]) -> bool {
+    let tlen = token.len();
+    if tlen == 0 || norm.len() < tlen + 2 {
+        return false;
+    }
+    let first = match token[0] {
+        b'_' | b' ' => b'-',
+        other => other.to_ascii_lowercase(),
+    };
+    let last_start = norm.len() - tlen - 1;
+    let mut i = 1;
+    while i <= last_start {
+        if norm[i] == first
+            && norm[i - 1] == b'-'
+            && norm[i + tlen] == b'-'
+            && token_matches_norm(&norm[i..i + tlen], token)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn detect_game_in_normalized(norm: &[u8], start_mask: u64) -> Option<&'static str> {
+    GAMES
+        .iter()
+        .find(|game| {
+            game.filename_tokens.iter().any(|token| {
+                let bytes = token.as_bytes();
+                let first_bit = bytes
+                    .first()
+                    .map_or(0, |&b| alnum_bit(b.to_ascii_lowercase()));
+                if first_bit != 0 && (start_mask & first_bit) == 0 {
+                    return false;
+                }
+                contains_delimited_token(norm, bytes)
+            })
+        })
         .map(|game| game.title)
 }
 
 /// Return the friendly title when a clip filename contains a known game token.
 #[must_use]
 pub fn detect_game_from_text(text: &str) -> Option<&'static str> {
-    let normalized = format!(
-        "-{}-",
-        text.to_ascii_lowercase()
-            .chars()
-            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-            .collect::<String>()
-    );
-    GAMES
-        .iter()
-        .find(|game| {
-            game.filename_tokens.iter().any(|token| {
-                let token = token.replace(['_', ' '], "-");
-                normalized.contains(&format!("-{token}-"))
-            })
-        })
-        .map(|game| game.title)
+    const STACK_CAP: usize = 256;
+    let max_needed = text.len().saturating_add(2);
+    let mut start_mask = 0_u64;
+
+    if max_needed <= STACK_CAP {
+        let mut buf = [0_u8; STACK_CAP];
+        buf[0] = b'-';
+        let mut len = 1_usize;
+        let mut prev_dash = true;
+        for ch in text.chars() {
+            let b = if ch.is_ascii_alphanumeric() {
+                (ch as u8).to_ascii_lowercase()
+            } else {
+                b'-'
+            };
+            if prev_dash && b != b'-' {
+                start_mask |= alnum_bit(b);
+            }
+            prev_dash = b == b'-';
+            buf[len] = b;
+            len += 1;
+        }
+        buf[len] = b'-';
+        len += 1;
+        detect_game_in_normalized(&buf[..len], start_mask)
+    } else {
+        let mut buf = Vec::with_capacity(max_needed);
+        buf.push(b'-');
+        let mut prev_dash = true;
+        for ch in text.chars() {
+            let b = if ch.is_ascii_alphanumeric() {
+                (ch as u8).to_ascii_lowercase()
+            } else {
+                b'-'
+            };
+            if prev_dash && b != b'-' {
+                start_mask |= alnum_bit(b);
+            }
+            prev_dash = b == b'-';
+            buf.push(b);
+        }
+        buf.push(b'-');
+        detect_game_in_normalized(&buf, start_mask)
+    }
 }
 
 /// Return all friendly names in the built-in catalog in display order.
@@ -249,6 +346,25 @@ pub fn well_known_game_names() -> impl Iterator<Item = &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn detect_game_from_text_reference(text: &str) -> Option<&'static str> {
+        let normalized = format!(
+            "-{}-",
+            text.to_ascii_lowercase()
+                .chars()
+                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+                .collect::<String>()
+        );
+        GAMES
+            .iter()
+            .find(|game| {
+                game.filename_tokens.iter().any(|token| {
+                    let token = token.replace(['_', ' '], "-");
+                    normalized.contains(&format!("-{token}-"))
+                })
+            })
+            .map(|game| game.title)
+    }
 
     #[test]
     fn detects_common_process_aliases() {
@@ -275,5 +391,45 @@ mod tests {
         );
         assert_eq!(detect_game_from_text("wisp_20261229_long_clip.mp4"), None);
         assert_eq!(detect_game_from_text("wisp_20261229_manual.mp4"), None);
+    }
+
+    #[test]
+    fn detect_game_from_text_matches_all_33_games_and_reference_parity() {
+        assert_eq!(GAMES.len(), 33);
+        for game in GAMES {
+            for token in game.filename_tokens {
+                let cases = [
+                    format!("wisp_20261229_{token}.mp4"),
+                    format!("WISP_20261229_{}.MP4", token.to_ascii_uppercase()),
+                    format!("clip {} highlight.mp4", token.replace('-', "_")),
+                    format!("日本語_{token}_クリップ.mp4"),
+                    format!("{}_{token}.mp4", "a".repeat(280)),
+                    format!("prefix{token}suffix.mp4"),
+                ];
+                for sample in cases {
+                    assert_eq!(
+                        detect_game_from_text(&sample),
+                        detect_game_from_text_reference(&sample),
+                        "mismatch for game={} token={} sample={sample}",
+                        game.title,
+                        token
+                    );
+                }
+            }
+        }
+        for sample in [
+            "",
+            "---",
+            "wisp_20261229_120000_manual.mp4",
+            "wisp_valorant_cs2.mp4",
+            "diablo_iv_nightmare.mp4",
+            "path.of.exile.boss.mp4",
+        ] {
+            assert_eq!(
+                detect_game_from_text(sample),
+                detect_game_from_text_reference(sample),
+                "mismatch for sample={sample}"
+            );
+        }
     }
 }

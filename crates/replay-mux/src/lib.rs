@@ -12,8 +12,8 @@ use std::path::Path;
 
 use replay_core::{
     AudioCodecConfig, Av1CodecConfig, AvcCodecConfig, EncodedAudioPacket, EncodedVideoPacket,
-    GopClipSnapshot, HNS_PER_SECOND, HevcCodecConfig, VideoCodecConfig, annex_b_to_avcc_into,
-    annex_b_to_avcc_len, annex_b_to_hvcc_into, annex_b_to_hvcc_len, parse_av1_seq_profile_level,
+    GopClipSnapshot, HNS_PER_SECOND, HevcCodecConfig, VideoCodecConfig, annex_b_to_avcc_len,
+    annex_b_to_hvcc_len, parse_av1_seq_profile_level, write_annex_b_as_avcc, write_annex_b_as_hvcc,
 };
 use thiserror::Error;
 
@@ -189,9 +189,8 @@ pub fn write_gop_snapshot_av_mp4_tracks_file(
         &audio_meta,
         0,
         |w| {
-            let mut scratch: Vec<u8> = Vec::new();
             snapshot.try_for_each_packet::<MuxError>(|_meta, payload| {
-                write_encoded_video_sample(w, video_config, payload, &mut scratch)?;
+                write_encoded_video_sample(w, video_config, payload)?;
                 Ok(())
             })?;
             for &track_idx in &included_audio {
@@ -303,9 +302,8 @@ pub fn write_encoded_video_with_prepared_audio_mp4_file(
         &audio_meta,
         video_initial_delay_ticks,
         |w| {
-            let mut scratch: Vec<u8> = Vec::new();
             for pkt in video_packets {
-                write_encoded_video_sample(w, video_config, &pkt.data, &mut scratch)?;
+                write_encoded_video_sample(w, video_config, &pkt.data)?;
             }
             for a in prepared_audio {
                 for sample in &a.samples {
@@ -338,9 +336,8 @@ pub fn write_video_av_mp4_tracks<W: Write>(
         &audio_meta,
         0,
         |w| {
-            let mut scratch: Vec<u8> = Vec::new();
             for pkt in video_packets {
-                write_encoded_video_sample(w, video_config, &pkt.data, &mut scratch)?;
+                write_encoded_video_sample(w, video_config, &pkt.data)?;
             }
             for &track_idx in &included_audio {
                 for pkt in audio_tracks[track_idx].packets {
@@ -354,7 +351,7 @@ pub fn write_video_av_mp4_tracks<W: Write>(
     )
 }
 
-fn encoded_video_sample_len(video_config: &VideoCodecConfig, raw: &[u8]) -> usize {
+pub(crate) fn encoded_video_sample_len(video_config: &VideoCodecConfig, raw: &[u8]) -> usize {
     match video_config {
         VideoCodecConfig::Avc(_) => annex_b_to_avcc_len(raw),
         VideoCodecConfig::Hevc(_) => annex_b_to_hvcc_len(raw),
@@ -362,32 +359,21 @@ fn encoded_video_sample_len(video_config: &VideoCodecConfig, raw: &[u8]) -> usiz
     }
 }
 
-fn write_encoded_video_sample<W: Write>(
+pub(crate) fn write_encoded_video_sample<W: Write>(
     writer: &mut W,
     video_config: &VideoCodecConfig,
     raw: &[u8],
-    scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
     match video_config {
-        VideoCodecConfig::Avc(_) => {
-            annex_b_to_avcc_into(raw, scratch);
-            if !scratch.is_empty() {
-                writer.write_all(scratch)?;
-            }
-        }
-        VideoCodecConfig::Hevc(_) => {
-            annex_b_to_hvcc_into(raw, scratch);
-            if !scratch.is_empty() {
-                writer.write_all(scratch)?;
-            }
-        }
+        VideoCodecConfig::Avc(_) => write_annex_b_as_avcc(raw, writer),
+        VideoCodecConfig::Hevc(_) => write_annex_b_as_hvcc(raw, writer),
         VideoCodecConfig::Av1(_) => {
             if !raw.is_empty() {
                 writer.write_all(raw)?;
             }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 pub(crate) fn build_named_audio_track_metas(
@@ -2047,5 +2033,104 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_streaming_video_sample_writes_are_bit_exact_for_h264_and_hevc() {
+        use replay_core::{annex_b_to_avcc, annex_b_to_hvcc};
+
+        let h264_cfg = VideoCodecConfig::Avc(AvcCodecConfig {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            sps: vec![0x67, 0x64, 0x00, 0x2A],
+            pps: vec![0x68, 0xEE, 0x3C, 0x80],
+        });
+        let h264_frames: Vec<Vec<u8>> = vec![
+            // IDR with AUD, SPS, PPS, 3/4-byte start codes, and 00 00 03 emulation prevention
+            [
+                &[0, 0, 0, 1, 0x09, 0x10][..],
+                &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A],
+                &[0, 0, 1, 0x68, 0xEE, 0x3C, 0x80],
+                &[0, 0, 0, 1, 0x65, 0x88, 0x00, 0x00, 0x03, 0x01],
+                &[0xAB; 140],
+            ]
+            .concat(),
+            // P-frame with AUD + SEI + slice
+            [
+                &[0, 0, 1, 0x09, 0x30][..],
+                &[0, 0, 0, 1, 0x06, 0x05, 0x02, 0x11, 0x22],
+                &[0, 0, 1, 0x41, 0x9A, 0x00, 0x00, 0x03, 0x00],
+                &[0xCD; 140],
+            ]
+            .concat(),
+        ];
+
+        let hevc_cfg = VideoCodecConfig::Hevc(HevcCodecConfig {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            hdr_10bit: false,
+            vps: vec![0x40, 0x01, 0x0C, 0x01],
+            sps: vec![0x42, 0x01, 0x01, 0x01],
+            pps: vec![0x44, 0x01, 0xC1, 0x72],
+        });
+        let hevc_frames: Vec<Vec<u8>> = vec![
+            [
+                &[0, 0, 0, 1, 0x46, 0x01, 0x10][..],
+                &[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01],
+                &[0, 0, 1, 0x42, 0x01, 0x01, 0x01],
+                &[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x72],
+                &[0, 0, 0, 1, 0x26, 0x01, 0x00, 0x00, 0x03, 0x02],
+                &[0xEF; 140],
+            ]
+            .concat(),
+            [
+                &[0, 0, 1, 0x46, 0x01, 0x50][..],
+                &[0, 0, 0, 1, 0x02, 0x01, 0xD0, 0x00, 0x00, 0x03, 0x03],
+                &[0x12; 140],
+            ]
+            .concat(),
+        ];
+
+        for (label, cfg, frames, is_hevc) in [
+            ("h264", &h264_cfg, &h264_frames, false),
+            ("hevc", &hevc_cfg, &hevc_frames, true),
+        ] {
+            let pkts: Vec<EncodedVideoPacket> = frames
+                .iter()
+                .enumerate()
+                .map(|(i, raw)| {
+                    let pts = QpcTimestamp::from_hns(i as i64 * 166_667);
+                    EncodedVideoPacket {
+                        pts_hns: pts,
+                        dts_hns: pts,
+                        duration_hns: 166_667,
+                        is_keyframe: i == 0,
+                        data: Arc::from(raw.as_slice()),
+                    }
+                })
+                .collect();
+
+            let mut mp4_bytes = Vec::new();
+            let summary = write_video_av_mp4_tracks(&mut mp4_bytes, cfg, &pkts, &[]).unwrap();
+            assert_eq!(mp4_bytes.len() as u64, summary.bytes_written);
+
+            // Verify the `mdat` payload matches the allocating reference conversion byte-for-byte.
+            let mut expected_mdat = Vec::new();
+            for raw in frames {
+                let converted = if is_hevc {
+                    annex_b_to_hvcc(raw)
+                } else {
+                    annex_b_to_avcc(raw)
+                };
+                assert_eq!(converted.len(), encoded_video_sample_len(cfg, raw));
+                expected_mdat.extend_from_slice(&converted);
+            }
+            assert!(
+                mp4_bytes.ends_with(&expected_mdat),
+                "{label} mdat payload must match allocating converter byte-for-byte"
+            );
+        }
     }
 }

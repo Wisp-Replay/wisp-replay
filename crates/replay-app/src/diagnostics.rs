@@ -1431,18 +1431,45 @@ pub fn build_runtime_telemetry_report_from_snapshot(
 /// guaranteed to remain `<= MAX_RUNTIME_TELEMETRY_BYTES` and valid JSON even under extreme input.
 #[must_use]
 pub fn serialize_runtime_telemetry_bounded(mut report: RuntimeTelemetryReport) -> String {
+    fn scrub_json_strings(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                *text = scrub_sensitive_text(text);
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    scrub_json_strings(item);
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for value in fields.values_mut() {
+                    scrub_json_strings(value);
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            }
+        }
+    }
+
     let encode_scrubbed = |r: &RuntimeTelemetryReport, pretty: bool| -> String {
-        let raw = if pretty {
-            serde_json::to_string_pretty(r)
+        let mut value = serde_json::to_value(r).unwrap_or_else(|_| {
+            serde_json::json!({
+                "schema_version": RUNTIME_TELEMETRY_SCHEMA_VERSION,
+                "redaction_marker": RUNTIME_TELEMETRY_REDACTION_MARKER,
+                "truncated": true,
+            })
+        });
+        scrub_json_strings(&mut value);
+        if pretty {
+            serde_json::to_string_pretty(&value)
         } else {
-            serde_json::to_string(r)
+            serde_json::to_string(&value)
         }
         .unwrap_or_else(|_| {
             format!(
                 "{{\"schema_version\":{RUNTIME_TELEMETRY_SCHEMA_VERSION},\"redaction_marker\":\"{RUNTIME_TELEMETRY_REDACTION_MARKER}\",\"truncated\":true}}"
             )
-        });
-        scrub_sensitive_text(&raw)
+        })
     };
 
     let json = encode_scrubbed(&report, true);
@@ -2835,7 +2862,6 @@ mod tests {
         );
         let json = serialize_runtime_telemetry_bounded(report);
         assert!(json.len() <= MAX_RUNTIME_TELEMETRY_BYTES);
-
         let parsed: RuntimeTelemetryReport =
             serde_json::from_str(&json).expect("runtime-telemetry.json must parse as valid JSON");
         assert_eq!(parsed.schema_version, RUNTIME_TELEMETRY_SCHEMA_VERSION);

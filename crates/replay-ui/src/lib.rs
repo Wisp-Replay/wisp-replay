@@ -69,9 +69,8 @@ use replay_core::{
     UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
     compute_remix_normalize_gain, compute_storage_retention_snapshot, default_flat_eq_bands,
     detect_game_from_executable, detect_game_from_text, discord_hard_cap_bytes,
-    find_bookmarks_sidecar_path, format_mm_ss, migrate_clips_directory,
-    organize_clips_directory_if_needed, parse_hotkey_spec, parse_ptt_key_vk,
-    preview_storage_retention, remove_clip_sidecars, run_storage_retention,
+    find_bookmarks_sidecar_path, format_mm_ss, organize_clips_directory_if_needed,
+    parse_hotkey_spec, parse_ptt_key_vk, remove_clip_sidecars, run_storage_retention,
     unique_derived_clip_path, unique_derived_path_with_ext, validate_feedback_draft,
 };
 use serde::Deserialize;

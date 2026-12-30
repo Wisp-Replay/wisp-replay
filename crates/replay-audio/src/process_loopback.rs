@@ -170,6 +170,10 @@ pub trait SessionDirectory: Send {
             endpoints,
         })
     }
+
+    /// Invalidate any cached audio endpoint metadata (e.g. after a device hot-plug or default
+    /// endpoint change notification).
+    fn invalidate_endpoint_cache(&self) {}
 }
 
 // ============================================================================
@@ -843,6 +847,9 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
 
 const MAX_PROCESS_METADATA_CACHE_ENTRIES: usize = 4096;
 const MAX_ENDPOINT_FORMAT_CACHE_ENTRIES: usize = 64;
+/// Refresh cached endpoint friendly names and mix formats at least once every 30 passes (~30 s at
+/// 1 Hz steady state) so device renames or sample-rate changes can never stay stale permanently.
+const ENDPOINT_METADATA_REFRESH_TICKS: u64 = 30;
 const MAX_ANCESTOR_WALK_DEPTH: usize = 16;
 const ACCESS_DENIED_CHAIN_RECHECK_TICKS: u8 = 10;
 
@@ -853,10 +860,101 @@ enum ProcessProbeResult {
     Exited,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct CachedEndpointInfo {
     name: String,
     fmt: MixFormatInfo,
+    cached_at_pass: u64,
+}
+
+/// Bounded per-endpoint metadata cache (`name` + native `MixFormatInfo`) with a periodic refresh
+/// TTL (`ENDPOINT_METADATA_REFRESH_TICKS`), immediate invalidation when active endpoint IDs/count
+/// or default render roles change, and immediate invalidation on COM query failures.
+#[derive(Debug, Default)]
+struct EndpointMetadataCache {
+    pass: u64,
+    last_default_console: String,
+    last_default_comms: String,
+    last_endpoint_ids: BTreeSet<String>,
+    entries: HashMap<String, CachedEndpointInfo>,
+}
+
+impl EndpointMetadataCache {
+    fn invalidate_all(&mut self) {
+        self.entries.clear();
+        self.last_default_console.clear();
+        self.last_default_comms.clear();
+        self.last_endpoint_ids.clear();
+    }
+
+    fn invalidate_endpoint(&mut self, id: &str) {
+        if !id.is_empty() {
+            self.entries.remove(id);
+        }
+    }
+
+    fn begin_pass(
+        &mut self,
+        default_console: &str,
+        default_comms: &str,
+        active_ids: &BTreeSet<String>,
+        force_invalidate: bool,
+    ) -> u64 {
+        self.pass = self.pass.saturating_add(1);
+        let topology_changed = force_invalidate
+            || self.last_default_console != default_console
+            || self.last_default_comms != default_comms
+            || self.last_endpoint_ids != *active_ids;
+        if topology_changed {
+            self.entries.clear();
+            self.last_default_console.clear();
+            self.last_default_console.push_str(default_console);
+            self.last_default_comms.clear();
+            self.last_default_comms.push_str(default_comms);
+            self.last_endpoint_ids.clone_from(active_ids);
+        }
+        self.pass
+    }
+
+    fn resolve_with<FQuery>(
+        &mut self,
+        id: &str,
+        current_pass: u64,
+        query: FQuery,
+    ) -> CachedEndpointInfo
+    where
+        FQuery: FnOnce() -> (String, MixFormatInfo, bool),
+    {
+        if !id.is_empty()
+            && let Some(cached) = self.entries.get(id)
+            && current_pass.saturating_sub(cached.cached_at_pass) < ENDPOINT_METADATA_REFRESH_TICKS
+        {
+            return cached.clone();
+        }
+
+        let (name, fmt, query_ok) = query();
+        let entry = CachedEndpointInfo {
+            name,
+            fmt,
+            cached_at_pass: current_pass,
+        };
+        if query_ok && !id.is_empty() && entry.fmt.sample_rate > 0 {
+            if self.entries.len() >= MAX_ENDPOINT_FORMAT_CACHE_ENTRIES
+                && !self.entries.contains_key(id)
+                && let Some(evict) = self.entries.keys().next().cloned()
+            {
+                self.entries.remove(&evict);
+            }
+            self.entries.insert(id.to_string(), entry.clone());
+        } else if !id.is_empty() {
+            self.entries.remove(id);
+        }
+        entry
+    }
+
+    fn retain_active(&mut self, active_ids: &BTreeSet<String>) {
+        self.entries.retain(|id, _| active_ids.contains(id));
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1248,7 +1346,7 @@ struct RawAudioSession {
 #[derive(Default)]
 pub struct WasapiSessionDirectory {
     metadata_cache: Mutex<ProcessMetadataCache>,
-    endpoint_cache: Mutex<HashMap<String, CachedEndpointInfo>>,
+    endpoint_cache: Mutex<EndpointMetadataCache>,
 }
 
 impl WasapiSessionDirectory {
@@ -1256,6 +1354,14 @@ impl WasapiSessionDirectory {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clear cached endpoint friendly names and mix formats so the next snapshot re-queries COM.
+    pub fn invalidate_endpoint_cache(&self) {
+        self.endpoint_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_all();
     }
 
     /// Current process PID helper for configuring [`CategoryPolicy::self_pid`].
@@ -1285,12 +1391,16 @@ impl WasapiSessionDirectory {
         let _com = ComMtaGuard::enter()?;
         // SAFETY: Creates standard Windows audio device enumerator in MTA.
         let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(
-                |source| AudioError::Win32 {
-                    context: "CoCreateInstance(MMDeviceEnumerator)",
-                    source,
-                },
-            )?;
+            match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+                Ok(e) => e,
+                Err(source) => {
+                    self.invalidate_endpoint_cache();
+                    return Err(AudioError::Win32 {
+                        context: "CoCreateInstance(MMDeviceEnumerator)",
+                        source,
+                    });
+                }
+            };
 
         // SAFETY: Queries default render endpoint roles.
         let default_console = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
@@ -1303,31 +1413,59 @@ impl WasapiSessionDirectory {
             .unwrap_or_default();
 
         // SAFETY: Enumerates all active `eRender` endpoints (covers dual-endpoint headsets).
-        let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
-            .map_err(|source| AudioError::Win32 {
-                context: "IMMDeviceEnumerator::EnumAudioEndpoints(eRender)",
-                source,
-            })?;
+        let collection =
+            match unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) } {
+                Ok(c) => c,
+                Err(source) => {
+                    self.invalidate_endpoint_cache();
+                    return Err(AudioError::Win32 {
+                        context: "IMMDeviceEnumerator::EnumAudioEndpoints(eRender)",
+                        source,
+                    });
+                }
+            };
         // SAFETY: Queries count on valid `IMMDeviceCollection`.
-        let count = unsafe { collection.GetCount() }.unwrap_or(0);
-        let mut endpoints = Vec::with_capacity(count as usize);
-        let mut raw_sessions = Vec::new();
+        let (count, mut had_query_failure) = match unsafe { collection.GetCount() } {
+            Ok(c) => (c, false),
+            Err(_) => (0, true),
+        };
+        let mut devices = Vec::with_capacity(count as usize);
         let mut active_ids: BTreeSet<String> = BTreeSet::new();
+        for i in 0..count {
+            // SAFETY: `i < count` within valid collection.
+            let Ok(dev) = (unsafe { collection.Item(i) }) else {
+                had_query_failure = true;
+                continue;
+            };
+            let id = match read_device_id(&dev) {
+                Some(id) if !id.is_empty() => {
+                    active_ids.insert(id.clone());
+                    id
+                }
+                _ => {
+                    had_query_failure = true;
+                    String::new()
+                }
+            };
+            devices.push((dev, id));
+        }
+
+        let mut endpoints = Vec::with_capacity(devices.len());
+        let mut raw_sessions = Vec::new();
         let mut ep_cache = self
             .endpoint_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current_pass = ep_cache.begin_pass(
+            &default_console,
+            &default_comms,
+            &active_ids,
+            had_query_failure,
+        );
 
-        for i in 0..count {
-            // SAFETY: `i < count` within valid collection.
-            let Ok(dev) = (unsafe { collection.Item(i) }) else {
-                continue;
-            };
-            let id = read_device_id(&dev).unwrap_or_default();
-            let info = if let Some(cached) = ep_cache.get(&id) {
-                cached.clone()
-            } else {
-                let name = read_device_friendly_name(&dev).unwrap_or_default();
+        for (dev, id) in devices {
+            let info = ep_cache.resolve_with(&id, current_pass, || {
+                let name_opt = read_device_friendly_name(&dev);
                 let mut queried = MixFormatInfo {
                     sample_rate: 0,
                     channels: 0,
@@ -1335,64 +1473,66 @@ impl WasapiSessionDirectory {
                     block_align: 0,
                     is_float: false,
                 };
-                // SAFETY: Activates `IAudioClient` once per endpoint ID to inspect native mix format.
+                let mut fmt_ok = false;
+                // SAFETY: Activates `IAudioClient` on cold start, topology change, or TTL expiry
+                // to inspect native mix format.
                 if let Ok(client) = unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) }
                     && let Ok(ptr) = unsafe { client.GetMixFormat() }
                 {
                     if let Ok(parsed) = parse_mix_format(ptr) {
                         queried = parsed;
+                        fmt_ok = queried.sample_rate > 0;
                     }
                     // SAFETY: Frees COM-allocated WAVEFORMATEX returned by `GetMixFormat`.
                     unsafe { CoTaskMemFree(Some(ptr.cast())) };
                 }
-                let entry = CachedEndpointInfo { name, fmt: queried };
-                if !id.is_empty() && entry.fmt.sample_rate > 0 {
-                    if ep_cache.len() >= MAX_ENDPOINT_FORMAT_CACHE_ENTRIES
-                        && !ep_cache.contains_key(&id)
-                        && let Some(evict) = ep_cache.keys().next().cloned()
-                    {
-                        ep_cache.remove(&evict);
-                    }
-                    ep_cache.insert(id.clone(), entry.clone());
-                }
-                entry
-            };
-            if !id.is_empty() {
-                active_ids.insert(id.clone());
-            }
+                let name_ok = name_opt.is_some();
+                (name_opt.unwrap_or_default(), queried, name_ok && fmt_ok)
+            });
 
             if include_sessions {
                 // SAFETY: Activates `IAudioSessionManager2` on this active render endpoint.
-                if let Ok(mgr) = unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
-                    && let Ok(sess_enum) = unsafe { mgr.GetSessionEnumerator() }
+                match unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
+                    .and_then(|mgr| unsafe { mgr.GetSessionEnumerator() })
                 {
-                    let sess_count = unsafe { sess_enum.GetCount() }.unwrap_or(0);
-                    for s in 0..sess_count {
-                        let Ok(ctrl) = (unsafe { sess_enum.GetSession(s) }) else {
-                            continue;
+                    Ok(sess_enum) => {
+                        let sess_count = match unsafe { sess_enum.GetCount() } {
+                            Ok(c) => c,
+                            Err(_) => {
+                                ep_cache.invalidate_endpoint(&id);
+                                0
+                            }
                         };
-                        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
-                            continue;
-                        };
-                        // SAFETY: Queries session state, owner PID, and system-sounds flag.
-                        let raw_state =
-                            unsafe { ctrl.GetState() }.unwrap_or(AudioSessionStateInactive);
-                        let state = if raw_state == AudioSessionStateActive {
-                            AudioSessionState::Active
-                        } else if raw_state == AudioSessionStateExpired {
-                            AudioSessionState::Expired
-                        } else {
-                            AudioSessionState::Inactive
-                        };
-                        let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
-                        let is_system_sounds = unsafe { ctrl2.IsSystemSoundsSession() } == S_OK;
-                        raw_sessions.push(RawAudioSession {
-                            endpoint_id: id.clone(),
-                            endpoint_name: info.name.clone(),
-                            pid,
-                            state,
-                            is_system_sounds,
-                        });
+                        for s in 0..sess_count {
+                            let Ok(ctrl) = (unsafe { sess_enum.GetSession(s) }) else {
+                                continue;
+                            };
+                            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                                continue;
+                            };
+                            // SAFETY: Queries session state, owner PID, and system-sounds flag.
+                            let raw_state =
+                                unsafe { ctrl.GetState() }.unwrap_or(AudioSessionStateInactive);
+                            let state = if raw_state == AudioSessionStateActive {
+                                AudioSessionState::Active
+                            } else if raw_state == AudioSessionStateExpired {
+                                AudioSessionState::Expired
+                            } else {
+                                AudioSessionState::Inactive
+                            };
+                            let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+                            let is_system_sounds = unsafe { ctrl2.IsSystemSoundsSession() } == S_OK;
+                            raw_sessions.push(RawAudioSession {
+                                endpoint_id: id.clone(),
+                                endpoint_name: info.name.clone(),
+                                pid,
+                                state,
+                                is_system_sounds,
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        ep_cache.invalidate_endpoint(&id);
                     }
                 }
             }
@@ -1409,7 +1549,11 @@ impl WasapiSessionDirectory {
                 driver_info: None,
             });
         }
-        ep_cache.retain(|id, _| active_ids.contains(id));
+        if had_query_failure {
+            ep_cache.invalidate_all();
+        } else {
+            ep_cache.retain_active(&active_ids);
+        }
         Ok((endpoints, raw_sessions))
     }
 }
@@ -1650,6 +1794,10 @@ impl SessionDirectory for WasapiSessionDirectory {
             sessions,
             endpoints: Some(endpoints),
         })
+    }
+
+    fn invalidate_endpoint_cache(&self) {
+        Self::invalidate_endpoint_cache(self);
     }
 }
 
@@ -2030,6 +2178,11 @@ impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B,
 
     pub fn policy_mut(&mut self) -> &mut CategoryPolicy {
         &mut self.policy
+    }
+
+    /// Invalidate cached audio endpoint metadata in the backing [`SessionDirectory`].
+    pub fn invalidate_endpoint_cache(&self) {
+        self.directory.invalidate_endpoint_cache();
     }
 
     /// Reconcile live active audio sessions and process trees against enabled categories.
@@ -3251,5 +3404,148 @@ mod tests {
             );
         }
         assert!(cache.entries.len() <= MAX_PROCESS_METADATA_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn endpoint_metadata_cache_enforces_ttl_and_invalidates_on_topology_default_and_query_failures()
+    {
+        let fmt_48k = MixFormatInfo {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            block_align: 8,
+            is_float: true,
+        };
+        let fmt_96k = MixFormatInfo {
+            sample_rate: 96_000,
+            channels: 2,
+            bits_per_sample: 32,
+            block_align: 8,
+            is_float: true,
+        };
+        let fmt_empty = MixFormatInfo {
+            sample_rate: 0,
+            channels: 0,
+            bits_per_sample: 0,
+            block_align: 0,
+            is_float: false,
+        };
+
+        let mut cache = EndpointMetadataCache::default();
+        let mut queries = 0usize;
+        let ids_a: BTreeSet<String> = ["ep-1".to_string()].into_iter().collect();
+
+        // 1. Cold pass queries COM once; next `ENDPOINT_METADATA_REFRESH_TICKS - 1` passes hit.
+        let pass1 = cache.begin_pass("ep-1", "ep-1", &ids_a, false);
+        let first = cache.resolve_with("ep-1", pass1, || {
+            queries += 1;
+            ("Headset v1".to_string(), fmt_48k, true)
+        });
+        assert_eq!(first.name, "Headset v1");
+        assert_eq!(first.fmt, fmt_48k);
+        assert_eq!(queries, 1);
+
+        for _ in 1..ENDPOINT_METADATA_REFRESH_TICKS {
+            let pass = cache.begin_pass("ep-1", "ep-1", &ids_a, false);
+            let hit = cache.resolve_with("ep-1", pass, || {
+                queries += 1;
+                ("SHOULD_NOT_QUERY".to_string(), fmt_96k, true)
+            });
+            assert_eq!(hit.name, "Headset v1");
+            assert_eq!(hit.fmt, fmt_48k);
+        }
+        assert_eq!(queries, 1);
+
+        // 2. TTL expiry on the 30th steady-state pass refreshes device rename + sample-rate change.
+        let ttl_pass = cache.begin_pass("ep-1", "ep-1", &ids_a, false);
+        let refreshed = cache.resolve_with("ep-1", ttl_pass, || {
+            queries += 1;
+            ("Headset Renamed".to_string(), fmt_96k, true)
+        });
+        assert_eq!(refreshed.name, "Headset Renamed");
+        assert_eq!(refreshed.fmt, fmt_96k);
+        assert_eq!(queries, 2);
+
+        // 3. Hot-plug (endpoint IDs/count change) invalidates immediately before TTL expires.
+        let ids_ab: BTreeSet<String> = ["ep-1".to_string(), "ep-2".to_string()]
+            .into_iter()
+            .collect();
+        let plug_pass = cache.begin_pass("ep-1", "ep-1", &ids_ab, false);
+        let ep1_after_plug = cache.resolve_with("ep-1", plug_pass, || {
+            queries += 1;
+            ("Headset After Plug".to_string(), fmt_48k, true)
+        });
+        let ep2_after_plug = cache.resolve_with("ep-2", plug_pass, || {
+            queries += 1;
+            ("USB DAC".to_string(), fmt_96k, true)
+        });
+        assert_eq!(ep1_after_plug.name, "Headset After Plug");
+        assert_eq!(ep2_after_plug.name, "USB DAC");
+        assert_eq!(queries, 4);
+
+        // 4. Default render device switch (console or comms) invalidates immediately.
+        let switch_pass = cache.begin_pass("ep-2", "ep-1", &ids_ab, false);
+        let ep1_after_switch = cache.resolve_with("ep-1", switch_pass, || {
+            queries += 1;
+            ("Headset Switched".to_string(), fmt_48k, true)
+        });
+        assert_eq!(ep1_after_switch.name, "Headset Switched");
+        assert_eq!(queries, 5);
+
+        let comms_switch_pass = cache.begin_pass("ep-2", "ep-2", &ids_ab, false);
+        let _ = cache.resolve_with("ep-1", comms_switch_pass, || {
+            queries += 1;
+            ("Headset Comms Switched".to_string(), fmt_48k, true)
+        });
+        assert_eq!(queries, 6);
+
+        // 5. Force-invalidate on enumeration failure clears cache immediately; failed metadata
+        // query (`query_ok = false` or `sample_rate = 0`) is never cached and purges stale entry.
+        let err_pass = cache.begin_pass("ep-2", "ep-2", &ids_ab, true);
+        let failed = cache.resolve_with("ep-1", err_pass, || {
+            queries += 1;
+            ("".to_string(), fmt_empty, false)
+        });
+        assert_eq!(failed.fmt.sample_rate, 0);
+        assert!(!cache.entries.contains_key("ep-1"));
+        assert_eq!(queries, 7);
+
+        // Next pass immediately re-queries the failed endpoint instead of serving stale metadata.
+        let recover_pass = cache.begin_pass("ep-2", "ep-2", &ids_ab, false);
+        let recovered = cache.resolve_with("ep-1", recover_pass, || {
+            queries += 1;
+            ("Headset Recovered".to_string(), fmt_48k, true)
+        });
+        assert_eq!(recovered.name, "Headset Recovered");
+        assert_eq!(queries, 8);
+
+        // Explicit per-endpoint invalidation (e.g. session-manager activation failure) forces a
+        // fresh query on the next pass while leaving healthy sibling entries cached.
+        let _ = cache.resolve_with("ep-2", recover_pass, || {
+            queries += 1;
+            ("USB DAC Stable".to_string(), fmt_96k, true)
+        });
+        assert_eq!(queries, 9);
+        cache.invalidate_endpoint("ep-1");
+        let after_ep_inv = cache.begin_pass("ep-2", "ep-2", &ids_ab, false);
+        let _ = cache.resolve_with("ep-1", after_ep_inv, || {
+            queries += 1;
+            ("Headset Requeried".to_string(), fmt_48k, true)
+        });
+        let ep2_hit = cache.resolve_with("ep-2", after_ep_inv, || {
+            queries += 1;
+            ("SHOULD_NOT_QUERY".to_string(), fmt_48k, true)
+        });
+        assert_eq!(ep2_hit.name, "USB DAC Stable");
+        assert_eq!(queries, 10);
+
+        // Explicit full invalidation (e.g. topology watcher event) forces refresh on all endpoints.
+        cache.invalidate_all();
+        let after_full_inv = cache.begin_pass("ep-2", "ep-2", &ids_ab, false);
+        let _ = cache.resolve_with("ep-2", after_full_inv, || {
+            queries += 1;
+            ("USB DAC Refreshed".to_string(), fmt_96k, true)
+        });
+        assert_eq!(queries, 11);
     }
 }

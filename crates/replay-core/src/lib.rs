@@ -84,6 +84,7 @@ pub use h264::{
     annex_b_to_hvcc_into, annex_b_to_hvcc_len, contains_av1_keyframe, contains_hevc_keyframe,
     contains_idr_nal, extract_av1_sequence_header, extract_hevc_vps_sps_pps, extract_sps_pps,
     for_each_annex_b_nal, hevc_nal_unit_type, parse_annex_b_nals, parse_av1_seq_profile_level,
+    try_for_each_annex_b_nal, write_annex_b_as_avcc, write_annex_b_as_hvcc,
 };
 pub use library::{
     AUDIO_MANIFESTS_SUBDIR, BOOKMARKS_SUBDIR, ClipEventMeta, ClipsLayoutMigrationReport,

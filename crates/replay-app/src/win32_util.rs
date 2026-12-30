@@ -366,6 +366,20 @@ impl TopDownDib {
             )
         }
     }
+
+    /// Flush queued GDI calls and mutably access the top-down 32-bit BGRA pixel buffer for
+    /// software icon/logo/AA compositing prior to DirectComposition presentation.
+    pub(crate) fn flush_and_pixels_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `GdiFlush` commits all pending GDI draws before writing `self.bits`, which is
+        // uniquely owned by `&mut self` and spans `width * height * 4` bytes.
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts_mut(
+                self.bits,
+                (self.width as usize) * (self.height as usize) * 4,
+            )
+        }
+    }
 }
 
 impl Drop for TopDownDib {
@@ -433,6 +447,13 @@ impl DCompPaintGuard {
             .as_ref()
             .expect("paint DIB alive")
             .flush_and_pixels()
+    }
+
+    pub(crate) fn flush_and_pixels_mut(&mut self) -> &mut [u8] {
+        self.dib
+            .as_mut()
+            .expect("paint DIB alive")
+            .flush_and_pixels_mut()
     }
 }
 

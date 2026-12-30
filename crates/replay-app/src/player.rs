@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use replay_capture::D3d11Context;
 use replay_core::{
-    ClipPlayerSession, HNS_PER_SECOND, PlayerSnapshot, PreviewImage, RemixTrackGain,
-    SharedGpuTextureFrame, UiWakeFn,
+    ClipPlayerSession, HNS_PER_SECOND, LiveMixMeterSnapshot, PlayerSnapshot, PreviewImage,
+    RemixMasterSettings, RemixMixConfig, RemixTrackGain, SharedGpuTextureFrame, UiWakeFn,
 };
 use replay_encode::MfGuard;
 use replay_mux::probe_mp4_duration_secs;
@@ -146,7 +146,8 @@ struct SharedPlayerState {
     muted: bool,
     playback_speed: f32,
     loop_range: Option<(f64, f64)>,
-    live_mix_gains: Option<Vec<RemixTrackGain>>,
+    live_mix_config: Option<RemixMixConfig>,
+    live_mix_meters: LiveMixMeterSnapshot,
     pending_seek: Option<f64>,
     stop: bool,
     error: Option<String>,
@@ -189,7 +190,8 @@ pub fn open_native_clip_player(
         muted: false,
         playback_speed: 1.0,
         loop_range: None,
-        live_mix_gains: None,
+        live_mix_config: None,
+        live_mix_meters: LiveMixMeterSnapshot::default(),
         pending_seek: None,
         stop: false,
         error: None,
@@ -378,14 +380,32 @@ impl ClipPlayerSession for NativeClipPlayer {
     }
 
     fn set_live_mix_gains(&self, gains: Option<Vec<RemixTrackGain>>) {
+        self.set_live_mix_config(gains.map(|tracks| RemixMixConfig {
+            tracks,
+            master: RemixMasterSettings::default(),
+        }));
+    }
+
+    fn set_live_mix_config(&self, config: Option<RemixMixConfig>) {
         {
             let mut g = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.live_mix_gains = gains;
+            if config.is_none() {
+                g.live_mix_meters = LiveMixMeterSnapshot::default();
+            }
+            g.live_mix_config = config;
         }
         self.cvar.notify_all();
+    }
+
+    fn live_mix_meters(&self) -> LiveMixMeterSnapshot {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live_mix_meters
+            .clone()
     }
 }
 
@@ -689,7 +709,7 @@ fn run_player_thread(
             volume,
             muted,
             playback_speed,
-            live_mix_gains,
+            live_mix_config,
         ) = {
             let mut g = state
                 .lock()
@@ -698,13 +718,14 @@ fn run_player_thread(
                 && !g.is_playing
                 && g.pending_seek.is_none()
                 && !g.force_redecode_paused_frame
-                && !(g.live_mix_gains.is_some() && matches!(mix_cache, LiveMixCache::Inactive))
-                && !(g.live_mix_gains.is_none() && !matches!(mix_cache, LiveMixCache::Inactive))
+                && !(g.live_mix_config.is_some() && matches!(mix_cache, LiveMixCache::Inactive))
+                && !(g.live_mix_config.is_none() && !matches!(mix_cache, LiveMixCache::Inactive))
             {
                 if was_playing {
                     was_playing = false;
                     play_anchor = None;
                     mix_cursor = None;
+                    g.live_mix_meters = LiveMixMeterSnapshot::default();
                     if let Some(ref mut a) = audio_out {
                         a.pause_and_reset();
                     }
@@ -727,7 +748,7 @@ fn run_player_thread(
                 g.volume,
                 g.muted,
                 g.playback_speed.clamp(0.25, 2.0),
-                g.live_mix_gains.clone(),
+                g.live_mix_config.clone(),
             )
         };
 
@@ -747,7 +768,7 @@ fn run_player_thread(
         }
 
         // Synchronize lazily decoded isolated stems with whether the Audio Mixer panel is open.
-        if live_mix_gains.is_some() {
+        if live_mix_config.is_some() {
             match &mix_cache {
                 LiveMixCache::Inactive => {
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -758,18 +779,30 @@ fn run_player_thread(
                             let _ = tx.send(StreamingLiveMixStems::open(&decode_path));
                         });
                     mix_cache = LiveMixCache::Loading(rx);
+                    if let Ok(mut g) = state.lock() {
+                        g.live_mix_meters.loading = true;
+                    }
                 }
                 LiveMixCache::Loading(rx) => match rx.try_recv() {
                     Ok(Ok(stems)) => {
                         mix_cache = LiveMixCache::Ready(stems);
                         mix_cursor = None;
+                        if let Ok(mut g) = state.lock() {
+                            g.live_mix_meters.loading = false;
+                        }
                     }
                     Ok(Err(err)) => {
                         warn!(error = %err, "live multi-track mix decode failed; keeping default audio");
                         mix_cache = LiveMixCache::Failed;
+                        if let Ok(mut g) = state.lock() {
+                            g.live_mix_meters.loading = false;
+                        }
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         mix_cache = LiveMixCache::Failed;
+                        if let Ok(mut g) = state.lock() {
+                            g.live_mix_meters.loading = false;
+                        }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 },
@@ -1044,45 +1077,83 @@ fn run_player_thread(
             && read_sample_contiguous_bytes_into(&sample, &mut pcm_buf)
         {
             let pcm = pcm_buf.as_slice();
-            if let Some(ref gains) = live_mix_gains {
-                // If user has custom mutes/solos/levels active while stem decode is finishing,
-                // wait briefly so a muted track never leaks unmuted Track 0 audio on start.
-                let has_custom_edits = gains.iter().any(|g| g.muted || g.solo || g.gain_pct != 100);
-                if let LiveMixCache::Loading(ref rx) = mix_cache
-                    && (has_custom_edits || mix_cursor.is_none())
-                {
-                    match rx.recv_timeout(Duration::from_millis(2_000)) {
-                        Ok(Ok(stems)) => {
-                            mix_cache = LiveMixCache::Ready(stems);
-                            mix_cursor = None;
-                        }
-                        Ok(Err(err)) => {
-                            warn!(error = %err, "live multi-track mix decode failed; keeping default audio");
-                            mix_cache = LiveMixCache::Failed;
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            mix_cache = LiveMixCache::Failed;
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    }
-                }
-                if let LiveMixCache::Ready(ref mut stems) = mix_cache {
-                    let n_frames = pcm.len() / (usize::from(PLAYER_AUDIO_CH) * 2);
-                    if n_frames > 0 {
-                        let ts_frame = ((ts_hns.max(0) as f64 / (HNS_PER_SECOND as f64))
-                            * f64::from(PLAYER_AUDIO_SR))
-                        .round() as usize;
-                        let start_frame = match mix_cursor {
-                            Some(cur) if cur.abs_diff(ts_frame) <= 1_920 => cur,
-                            _ => ts_frame,
-                        };
-                        mix_cursor = Some(start_frame + n_frames);
-                        mix_f32_buf.resize(n_frames, [0.0, 0.0]);
-                        stems.render_block(start_frame, gains, volume, muted, &mut mix_f32_buf);
-                        out.write_stereo_f32(&mix_f32_buf);
-                    }
-                } else {
+            if let Some(ref mix_cfg) = live_mix_config {
+                if mix_cfg.master.bypass_original {
+                    // Instant A/B bypass: audition untouched Track 0 (`MasterMix`) while keeping
+                    // the master L/R VU meters alive for accurate loudness comparison.
                     out.write_pcm_i16(pcm, volume, muted);
+                    let mut pk_l = 0.0_f32;
+                    let mut pk_r = 0.0_f32;
+                    for frame in pcm.as_chunks::<4>().0 {
+                        let l =
+                            (f32::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0).abs();
+                        let r =
+                            (f32::from(i16::from_le_bytes([frame[2], frame[3]])) / 32768.0).abs();
+                        pk_l = pk_l.max(l);
+                        pk_r = pk_r.max(r);
+                    }
+                    let to_db = |v: f32| if v <= 1e-6 { -120.0 } else { 20.0 * v.log10() };
+                    let mut g = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.live_mix_meters = LiveMixMeterSnapshot {
+                        tracks: Vec::new(),
+                        master_left_db: to_db(pk_l),
+                        master_right_db: to_db(pk_r),
+                        limiter_gr_db: 0.0,
+                        duck_atten_db: 0.0,
+                        loading: matches!(mix_cache, LiveMixCache::Loading(_)),
+                    };
+                } else {
+                    // If user has custom mutes/solos/levels/FX active while stem decode finishes,
+                    // wait briefly so a muted track never leaks unmuted Track 0 audio on start.
+                    let has_custom_edits = mix_cfg.has_custom_edits();
+                    if let LiveMixCache::Loading(ref rx) = mix_cache
+                        && (has_custom_edits || mix_cursor.is_none())
+                    {
+                        match rx.recv_timeout(Duration::from_millis(2_000)) {
+                            Ok(Ok(stems)) => {
+                                mix_cache = LiveMixCache::Ready(stems);
+                                mix_cursor = None;
+                            }
+                            Ok(Err(err)) => {
+                                warn!(error = %err, "live multi-track mix decode failed; keeping default audio");
+                                mix_cache = LiveMixCache::Failed;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                mix_cache = LiveMixCache::Failed;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                    }
+                    if let LiveMixCache::Ready(ref mut stems) = mix_cache {
+                        let n_frames = pcm.len() / (usize::from(PLAYER_AUDIO_CH) * 2);
+                        if n_frames > 0 {
+                            let ts_frame = ((ts_hns.max(0) as f64 / (HNS_PER_SECOND as f64))
+                                * f64::from(PLAYER_AUDIO_SR))
+                            .round() as usize;
+                            let start_frame = match mix_cursor {
+                                Some(cur) if cur.abs_diff(ts_frame) <= 1_920 => cur,
+                                _ => ts_frame,
+                            };
+                            mix_cursor = Some(start_frame + n_frames);
+                            mix_f32_buf.resize(n_frames, [0.0, 0.0]);
+                            let meters = stems.render_block_with_config(
+                                start_frame,
+                                mix_cfg,
+                                volume,
+                                muted,
+                                &mut mix_f32_buf,
+                            );
+                            out.write_stereo_f32(&mix_f32_buf);
+                            let mut g = state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            g.live_mix_meters = meters;
+                        }
+                    } else {
+                        out.write_pcm_i16(pcm, volume, muted);
+                    }
                 }
             } else {
                 out.write_pcm_i16(pcm, volume, muted);

@@ -10,6 +10,7 @@ pub mod icons;
 pub mod theme;
 mod views;
 
+use views::audio_remix_editor::*;
 use views::capture_settings::{AutoClipGame, KeybindSlot};
 use views::clip_player::*;
 use views::clips_library::*;
@@ -39,22 +40,24 @@ use egui::{
 };
 use replay_core::{
     AccountAddonSnapshot, AccountAddonState, AppConfig, AudioDeviceInfo, AudioProfilePreset,
-    AudioTrackMode, BufferStorageMode, CaptureSourceKind, CaptureSourcePreview, CaptureTarget,
-    ClipBookmark, ClipEventMeta, ClipPlayerSession, ClipRemixProbe, ClipRemixRequest,
-    ClipRemixSummary, Cs2GsiStatus, CustomFolder, DEFAULT_TOAST_DURATION_MS,
-    DISCORD_SHARE_PRESETS_MB, EngineCommand, EngineHandle, EngineState, EngineStatus,
-    LibraryMetadata, MAX_LOOKBACK_SECS, MAX_SHORT_CLIP_SECS, MAX_TARGET_FPS, MAX_VST3_SLOTS,
-    MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT, MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS,
-    MIN_SHORT_CLIP_SECS, MicChannelMode, MicDspPreset, MicInputMode, MixerChannelId,
-    NoiseSuppressionMode, NotificationPosition, OutputResolution, PreviewImage, QualityPreset,
-    ReleaseSummaryEntry, RemixTrackGain, RemoteControlStatus, RunningAudioApp,
+    AudioTrackCategory, AudioTrackMode, BufferStorageMode, CaptureSourceKind, CaptureSourcePreview,
+    CaptureTarget, ClipAudioTrackInfo, ClipAudioWaveforms, ClipBookmark, ClipEventMeta,
+    ClipPlayerSession, ClipRemixProbe, ClipRemixRequest, ClipRemixSummary, Cs2GsiStatus,
+    CustomFolder, DEFAULT_TOAST_DURATION_MS, DISCORD_SHARE_PRESETS_MB, EngineCommand, EngineHandle,
+    EngineState, EngineStatus, LibraryMetadata, LiveMixMeterSnapshot, MAX_LOOKBACK_SECS,
+    MAX_SHORT_CLIP_SECS, MAX_TARGET_FPS, MAX_VST3_SLOTS, MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT,
+    MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS, MIN_SHORT_CLIP_SECS, MicChannelMode, MicDspPreset,
+    MicInputMode, MixerChannelId, NoiseSuppressionMode, NotificationPosition, OutputResolution,
+    PreviewImage, QualityPreset, ReleaseSummaryEntry, RemixMasterSettings, RemixMixConfig,
+    RemixMuteRegion, RemixNormalizeMode, RemixTrackGain, RemoteControlStatus, RunningAudioApp,
     SharedGpuTextureFrame, SmartBitrateQuality, SourceConfidence, SubmixBus, TelemetryLevel,
-    ToastAction, ToastMessage, ToastTone, UiThemePreset, UiWakeFn, UpdateTrack, UpdaterPhase,
-    UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
-    compute_clips_folder_usage, default_flat_eq_bands, detect_game_from_executable,
-    detect_game_from_text, discord_hard_cap_bytes, find_bookmarks_sidecar_path, format_mm_ss,
-    migrate_clips_directory, parse_hotkey_spec, parse_ptt_key_vk, preview_storage_retention,
-    remove_clip_sidecars, run_storage_retention, unique_derived_clip_path,
+    ToastAction, ToastMessage, ToastTone, TrackWaveformData, UiThemePreset, UiWakeFn, UpdateTrack,
+    UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
+    compute_clips_folder_usage, compute_remix_normalize_gain, default_flat_eq_bands,
+    detect_game_from_executable, detect_game_from_text, discord_hard_cap_bytes,
+    find_bookmarks_sidecar_path, format_mm_ss, migrate_clips_directory, parse_hotkey_spec,
+    parse_ptt_key_vk, preview_storage_retention, remove_clip_sidecars, run_storage_retention,
+    unique_derived_clip_path, unique_derived_path_with_ext,
 };
 use serde::Deserialize;
 
@@ -86,7 +89,10 @@ pub type TrimClipFn =
     Arc<dyn Fn(&Path, &Path, f64, f64) -> Result<(f64, f64, u64), String> + Send + Sync>;
 /// Callback probing all audio tracks + optional `.audio.json` manifest of a saved MP4 clip.
 pub type ProbeClipAudioFn = Arc<dyn Fn(&Path) -> Result<ClipRemixProbe, String> + Send + Sync>;
-/// Callback non-destructively exporting a remixed MP4 copy (pure-Rust AAC + lossless video copy).
+/// Callback scanning normalized per-track peak & RMS waveform envelopes for the Audio Studio.
+pub type ScanClipWaveformsFn =
+    Arc<dyn Fn(&Path, usize) -> Result<ClipAudioWaveforms, String> + Send + Sync>;
+/// Callback non-destructively exporting a remixed MP4 or WAV copy (pure-Rust AAC/PCM).
 pub type ExportClipRemixFn =
     Arc<dyn Fn(ClipRemixRequest) -> Result<ClipRemixSummary, String> + Send + Sync>;
 
@@ -100,6 +106,10 @@ pub struct DiscordShareRequest {
     pub max_mb: u32,
     /// Keep original HEVC/AV1 codec when already under cap instead of transcoding to H.264.
     pub keep_original_codec: bool,
+    /// Optional multi-track audio remix configuration applied to the exported Discord copy.
+    pub remix_config: Option<RemixMixConfig>,
+    /// Whether the user acknowledged omitted uncategorized desktop apps for `remix_config`.
+    pub remix_uncategorized_ack: bool,
 }
 
 /// Result of a completed "Copy for Discord" fast-path or hardware-shrink operation.
@@ -183,7 +193,9 @@ pub struct UiCallbacks {
     pub on_probe_duration: ProbeDurationFn,
     pub on_trim_clip: TrimClipFn,
     pub on_probe_clip_audio: ProbeClipAudioFn,
+    pub on_scan_clip_waveforms: ScanClipWaveformsFn,
     pub on_export_clip_remix: ExportClipRemixFn,
+    pub on_export_clip_wav: ExportClipRemixFn,
     pub on_copy_for_discord: CopyForDiscordFn,
     pub on_set_capture_excluded: SetCaptureExcludedFn,
     pub on_show_overlay: ShowOverlayFn,
@@ -492,6 +504,8 @@ enum DiscordShareModalTarget {
         clip_name: String,
         file_size_bytes: Option<u64>,
         range_secs: Option<(f64, f64)>,
+        remix_config: Option<RemixMixConfig>,
+        remix_uncategorized_ack: bool,
     },
 }
 
@@ -499,30 +513,6 @@ struct DiscordShareModalState {
     target: DiscordShareModalTarget,
     max_mb: u32,
     keep_original_codec: bool,
-}
-
-struct RemixPanelState {
-    path: PathBuf,
-    probe: ClipRemixProbe,
-    gains: Vec<RemixTrackGain>,
-    uncategorized_ack: bool,
-}
-
-impl RemixPanelState {
-    fn from_probe(path: PathBuf, probe: ClipRemixProbe) -> Self {
-        let gains = probe
-            .tracks
-            .iter()
-            .filter(|t| !t.is_aggregate)
-            .map(|t| RemixTrackGain::unity(t.label.clone()))
-            .collect();
-        Self {
-            path,
-            probe,
-            gains,
-            uncategorized_ack: false,
-        }
-    }
 }
 
 struct ActiveRemixExport {
@@ -749,7 +739,9 @@ struct ControlApp {
     trim_modal: Option<TrimModalState>,
     /// Cached multi-track audio probes for opened clips (`P3-03` Post-Save Remixer).
     clip_audio_probe_cache: HashMap<PathBuf, ClipRemixProbe>,
-    /// Inline Post-Save Audio Remixer state for the currently opened multi-track clip.
+    /// Cached per-track peak & RMS waveform envelopes for opened clips.
+    clip_waveform_cache: HashMap<PathBuf, ClipAudioWaveforms>,
+    /// Inline Post-Save Audio Studio state for the currently opened multi-track clip.
     remix_panel: Option<RemixPanelState>,
     /// In-flight background pure-Rust AAC remix export job.
     remix_export_job: Option<ActiveRemixExport>,
@@ -947,6 +939,7 @@ impl ControlApp {
             confirm_delete_clip: None,
             trim_modal: None,
             clip_audio_probe_cache: HashMap::new(),
+            clip_waveform_cache: HashMap::new(),
             remix_panel: None,
             remix_export_job: None,
             last_remix_export: None,
@@ -1096,6 +1089,21 @@ impl ControlApp {
         }
     }
 
+    fn poll_remix_waveforms(&mut self) {
+        if let Some(ref mut panel) = self.remix_panel
+            && let Some(wf) = panel.poll_waveform_scan()
+        {
+            self.clip_waveform_cache.insert(panel.path.clone(), wf);
+            if let Some(ref preview) = self.active_preview
+                && preview.path == panel.path
+            {
+                preview
+                    .session
+                    .set_live_mix_config(Some(panel.config.clone()));
+            }
+        }
+    }
+
     fn poll_remix_export(&mut self) {
         let Some(res) = take_completed_worker_result(
             &mut self.remix_export_job,
@@ -1107,28 +1115,55 @@ impl ControlApp {
         self.remix_export_job = None;
         match res {
             Ok(summary) => {
+                let is_wav = summary
+                    .output_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
                 let fname = summary.output_path.file_name().map_or_else(
-                    || "clip_remix.mp4".into(),
+                    || {
+                        if is_wav {
+                            "clip_remix.wav"
+                        } else {
+                            "clip_remix.mp4"
+                        }
+                        .into()
+                    },
                     |n| n.to_string_lossy().into_owned(),
                 );
                 let mb = summary.bytes_written as f64 / (1024.0 * 1024.0);
                 let tracks_desc = if summary.silent_export {
-                    "silent video-only".to_string()
+                    if is_wav {
+                        "silent WAV".to_string()
+                    } else {
+                        "silent video-only".to_string()
+                    }
                 } else {
                     format!("{} stems", summary.mixed_sources.len())
                 };
-                let banner = format!(
-                    "{fname} · {tracks_desc} · {mb:.1} MB · lossless video ({:.0} ms)",
-                    summary.elapsed_ms
-                );
+                let banner = if is_wav {
+                    format!(
+                        "{fname} ({tracks_desc}, {mb:.1} MB, 48 kHz WAV in {:.0} ms)",
+                        summary.elapsed_ms
+                    )
+                } else {
+                    format!(
+                        "{fname} ({tracks_desc}, {mb:.1} MB, lossless video in {:.0} ms)",
+                        summary.elapsed_ms
+                    )
+                };
                 let folder = summary.output_path.parent().map(Path::to_path_buf);
                 (self.callbacks.on_show_toast)(ToastMessage {
                     tone: ToastTone::Success,
-                    badge: "AUDIO REMIX".to_string(),
-                    title: format!("Saved remixed clip ({mb:.1} MB)"),
+                    badge: if is_wav { "WAV MIXDOWN" } else { "AUDIO REMIX" }.to_string(),
+                    title: if is_wav {
+                        format!("Saved WAV mixdown ({mb:.1} MB)")
+                    } else {
+                        format!("Saved remixed clip ({mb:.1} MB)")
+                    },
                     subtitle: fname,
                     primary_action: Some(ToastAction {
-                        label: "PLAY".to_string(),
+                        label: if is_wav { "OPEN" } else { "PLAY" }.to_string(),
                         path: summary.output_path.clone(),
                     }),
                     folder_path: folder,
@@ -1136,7 +1171,9 @@ impl ControlApp {
                     duration_ms: DEFAULT_TOAST_DURATION_MS,
                 });
                 self.last_remix_export = Some((summary.output_path, banner));
-                self.refresh_clips();
+                if !is_wav {
+                    self.refresh_clips();
+                }
             }
             Err(err) => {
                 self.show_error_toast("Audio Remix Failed", &err);
@@ -1145,9 +1182,16 @@ impl ControlApp {
     }
 
     fn close_remix_panel(&mut self) {
+        let had_selection_loop = self
+            .remix_panel
+            .as_ref()
+            .is_some_and(|r| r.selection_loop_active);
         self.remix_panel = None;
         if let Some(ref preview) = self.active_preview {
-            preview.session.set_live_mix_gains(None);
+            preview.session.set_live_mix_config(None);
+            if had_selection_loop && self.trim_modal.is_none() {
+                preview.session.set_loop_range(None);
+            }
         }
     }
 
@@ -1170,6 +1214,16 @@ impl ControlApp {
         clip_path: PathBuf,
         range_secs: Option<(f64, f64)>,
     ) {
+        self.open_discord_share_modal_for_clip_with_remix(clip_path, range_secs, None, false);
+    }
+
+    fn open_discord_share_modal_for_clip_with_remix(
+        &mut self,
+        clip_path: PathBuf,
+        range_secs: Option<(f64, f64)>,
+        remix_config: Option<RemixMixConfig>,
+        remix_uncategorized_ack: bool,
+    ) {
         if self.discord_share_job.is_some() {
             self.show_info_toast(
                 "Discord Copy Busy",
@@ -1187,6 +1241,8 @@ impl ControlApp {
                 clip_name,
                 file_size_bytes,
                 range_secs,
+                remix_config,
+                remix_uncategorized_ack,
             },
             max_mb: self.draft.discord_share_max_mb,
             keep_original_codec: self.draft.discord_keep_original_codec,
@@ -1654,6 +1710,7 @@ impl ControlApp {
                     remove_clip_sidecars(&path);
                     self.library_meta.remove_clip(&name);
                     self.clip_audio_probe_cache.remove(&path);
+                    self.clip_waveform_cache.remove(&path);
                     self.clip_textures.remove(&path);
                     self.clip_thumb_last_used.remove(&path);
                     self.clip_thumb_pending.remove(&path);
@@ -1769,8 +1826,18 @@ impl D3d11EguiApp for ControlApp {
             } else if self.show_source_picker {
                 self.show_source_picker = false;
                 self.source_cards.clear();
-            } else if self.remix_panel.is_some() {
-                self.close_remix_panel();
+            } else if let Some(ref mut panel) = self.remix_panel {
+                let (handled, clear_loop) = panel.dismiss_on_escape();
+                if handled {
+                    if clear_loop
+                        && self.trim_modal.is_none()
+                        && let Some(ref preview) = self.active_preview
+                    {
+                        preview.session.set_loop_range(None);
+                    }
+                } else {
+                    self.close_remix_panel();
+                }
             } else if self.trim_modal.is_some() {
                 self.trim_modal = None;
                 if let Some(ref preview) = self.active_preview {
@@ -1825,6 +1892,7 @@ impl D3d11EguiApp for ControlApp {
 
         self.poll_async_textures(ctx);
         self.poll_clip_preview_texture(ctx);
+        self.poll_remix_waveforms();
         self.poll_remix_export();
         self.poll_discord_share();
 

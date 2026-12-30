@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::audio_routing::RemixTrackGain;
+use crate::audio_routing::{LiveMixMeterSnapshot, RemixMixConfig, RemixTrackGain};
 use crate::config::PreviewImage;
 
 /// Zero-copy DXGI shared GPU texture handle (`D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`)
@@ -82,4 +82,13 @@ pub trait ClipPlayerSession: Send {
     /// Override playback audio with live multi-track stem mixing (when the Post-Save Audio Mixer
     /// is open), or pass `None` to return to default Track 0 (`MasterMix`) playback.
     fn set_live_mix_gains(&self, _gains: Option<Vec<RemixTrackGain>>) {}
+    /// Override playback audio with full live multi-track remix state (per-track DSP, cut/duck
+    /// regions, master fades, auto-duck, normalization, and A/B bypass).
+    fn set_live_mix_config(&self, config: Option<RemixMixConfig>) {
+        self.set_live_mix_gains(config.map(|c| c.tracks));
+    }
+    /// Poll the latest real-time per-track and master VU meter snapshot during live mix audition.
+    fn live_mix_meters(&self) -> LiveMixMeterSnapshot {
+        LiveMixMeterSnapshot::default()
+    }
 }

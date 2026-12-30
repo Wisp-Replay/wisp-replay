@@ -108,26 +108,34 @@ pub fn remove_clip_sidecars(clip_path: &Path) {
     }
 }
 
-/// Build a unique non-destructive `<stem>_<suffix>[<idx_sep><n>].mp4` path beside `src`.
+/// Generate a non-colliding sibling output path `<stem>_<suffix>.<ext>`,
+/// `<stem>_<suffix><idx_sep>2.<ext>`, ... in the same directory as `src`.
 #[must_use]
-pub fn unique_derived_clip_path(src: &Path, suffix: &str, idx_sep: &str) -> PathBuf {
+pub fn unique_derived_path_with_ext(src: &Path, suffix: &str, idx_sep: &str, ext: &str) -> PathBuf {
     let parent = src.parent().unwrap_or_else(|| Path::new("."));
     let stem = src
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "clip".to_string());
-    let first = parent.join(format!("{stem}_{suffix}.mp4"));
+    let ext = ext.trim_start_matches('.');
+    let first = parent.join(format!("{stem}_{suffix}.{ext}"));
     if !first.exists() {
         return first;
     }
     for idx in 2..=9999_u32 {
-        let candidate = parent.join(format!("{stem}_{suffix}{idx_sep}{idx}.mp4"));
+        let candidate = parent.join(format!("{stem}_{suffix}{idx_sep}{idx}.{ext}"));
         if !candidate.exists() {
             return candidate;
         }
     }
-    parent.join(format!("{stem}_{suffix}_copy.mp4"))
+    parent.join(format!("{stem}_{suffix}_copy.{ext}"))
+}
+
+/// Build a unique non-destructive `<stem>_<suffix>[<idx_sep><n>].mp4` path beside `src`.
+#[must_use]
+pub fn unique_derived_clip_path(src: &Path, suffix: &str, idx_sep: &str) -> PathBuf {
+    unique_derived_path_with_ext(src, suffix, idx_sep, "mp4")
 }
 
 /// User-created clip folder grouping saved clips by filename (non-destructive: moving clips
@@ -1324,6 +1332,29 @@ mod tests {
                 ".wisp directory must have FILE_ATTRIBUTE_HIDDEN on Windows"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_derived_path_with_ext_checks_target_extension_collisions() {
+        let dir = temp_dir("derived_ext");
+        let clip = dir.join("match_01.mp4");
+        fs::write(&clip, b"mp4").expect("write clip");
+
+        let first_wav = unique_derived_path_with_ext(&clip, "remix", "_", "wav");
+        assert_eq!(first_wav, dir.join("match_01_remix.wav"));
+
+        // Creating match_01_remix.wav (without any match_01_remix.mp4) must advance to _2.wav.
+        fs::write(&first_wav, b"wav").expect("write first wav");
+        let second_wav = unique_derived_path_with_ext(&clip, "remix", "_", ".wav");
+        assert_eq!(second_wav, dir.join("match_01_remix_2.wav"));
+
+        // MP4 derivation remains unaffected because match_01_remix.mp4 does not exist.
+        assert_eq!(
+            unique_derived_clip_path(&clip, "remix", "_"),
+            dir.join("match_01_remix.mp4")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

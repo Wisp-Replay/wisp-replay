@@ -28,11 +28,14 @@ impl ControlApp {
             let mut hdr = PinnedHeaderActions::default();
             let mut cancel_trim = false;
             let mut execute_trim = false;
-            let mut remix_start_export = false;
+            let mut remix_start_export_mp4 = false;
+            let mut remix_start_export_wav = false;
+            let mut remix_share_discord = false;
             let mut remix_close_panel = false;
             let mut remix_dismiss_banner = false;
             let mut remix_reveal_path: Option<PathBuf> = None;
             let mut remix_open_path: Option<PathBuf> = None;
+            let mut remix_request_repaint = false;
             let mut step_clip_target: Option<(PathBuf, String, Vec<ClipBookmark>)> = None;
             let discord_busy_for_preview: Option<(u32, bool)> =
                 self.discord_share_job.as_ref().map(|j| {
@@ -74,6 +77,11 @@ impl ControlApp {
                 .active_preview
                 .as_ref()
                 .is_some_and(|p| self.remix_panel.as_ref().is_some_and(|r| r.path == p.path));
+            let remix_inspector_open = is_remixing_here
+                && self
+                    .remix_panel
+                    .as_ref()
+                    .is_some_and(RemixPanelState::is_inspector_open);
             let remix_export_busy_name =
                 self.remix_export_job.as_ref().map(|j| j.clip_name.clone());
             let last_remix_banner = self.last_remix_export.clone();
@@ -117,12 +125,12 @@ impl ControlApp {
                         chrome += 40.0;
                     }
                     if is_remixing_here {
-                        chrome += 196.0;
+                        chrome += if remix_inspector_open { 340.0 } else { 268.0 };
                     }
                     if !preview.bookmarks.is_empty() {
                         chrome += 30.0;
                     }
-                    (total_avail_h - chrome).clamp(210.0, 720.0)
+                    (total_avail_h - chrome).clamp(200.0, 680.0)
                 } else {
                     (total_avail_h * 0.52).clamp(240.0, 480.0)
                 };
@@ -1112,50 +1120,63 @@ impl ControlApp {
                                 Frame::NONE
                                     .fill(AMBER_BG)
                                     .stroke(Stroke::new(1.0_f32, AMBER_BORDER))
-                                    .corner_radius(CornerRadius::same(2))
-                                    .inner_margin(Margin::symmetric(8, 4))
+                                    .corner_radius(CornerRadius::ZERO)
+                                    .inner_margin(Margin::symmetric(10, 5))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.spinner();
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "EXPORTING AUDIO REMIX (lossless video) · {busy_name}..."
+                                                    "Exporting audio remix for {busy_name}..."
                                                 ))
-                                                .font(FontId::monospace(9.5))
+                                                .font(FontId::proportional(11.0))
                                                 .strong()
                                                 .color(AMBER),
                                             );
                                         });
                                     });
                             } else if let Some((ref out_path, ref summary)) = last_remix_banner {
+                                let is_wav = out_path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
                                 ui.add_space(5.0);
                                 Frame::NONE
                                     .fill(EMERALD_BG)
                                     .stroke(Stroke::new(1.0_f32, EMERALD_BORDER))
-                                    .corner_radius(CornerRadius::same(2))
-                                    .inner_margin(Margin::symmetric(8, 4))
+                                    .corner_radius(CornerRadius::ZERO)
+                                    .inner_margin(Margin::symmetric(10, 5))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.style_mut().wrap_mode =
                                                 Some(egui::TextWrapMode::Extend);
+                                            icon_widget(
+                                                ui,
+                                                WispIcon::Check,
+                                                12.0,
+                                                IconFill::Solid(EMERALD),
+                                            );
                                             ui.label(
-                                                RichText::new(format!("REMIX READY · {summary}"))
-                                                    .font(FontId::monospace(9.5))
+                                                RichText::new(format!("Remix ready: {summary}"))
+                                                    .font(FontId::proportional(11.0))
                                                     .strong()
                                                     .color(EMERALD),
                                             );
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    if sharp_button(ui, "X", false, vec2(22.0, 20.0))
-                                                        .clicked()
-                                                    {
+                                                    if close_x_button(ui).clicked() {
                                                         remix_dismiss_banner = true;
                                                     }
+                                                    let open_lbl = if is_wav {
+                                                        "Open audio"
+                                                    } else {
+                                                        "Open video"
+                                                    };
                                                     if icon_sharp_button(
                                                         ui,
                                                         WispIcon::ExternalLink,
-                                                        "OPEN VIDEO",
+                                                        open_lbl,
                                                         false,
                                                         vec2(92.0, 20.0),
                                                     )
@@ -1166,12 +1187,12 @@ impl ControlApp {
                                                     if icon_tinted_button(
                                                         ui,
                                                         WispIcon::FolderOpen,
-                                                        "REVEAL",
+                                                        "Reveal",
                                                         EMERALD,
                                                         EMERALD,
-                                                        BG_SURFACE,
+                                                        BG_OBSIDIAN,
                                                         EMERALD_BORDER,
-                                                        vec2(78.0, 20.0),
+                                                        vec2(74.0, 20.0),
                                                     )
                                                     .clicked()
                                                     {
@@ -1183,22 +1204,60 @@ impl ControlApp {
                                     });
                             }
 
+                            let remix_allow_shortcuts = self.discord_share_modal.is_none()
+                                && !self.changelog_modal_open
+                                && !self.show_source_picker
+                                && self.recording_keybind.is_none();
                             if let Some(ref mut panel) = self.remix_panel
                                 && panel.path == preview.path
                             {
                                 ui.add_space(6.0);
-                                if render_inline_remix_panel(
+                                let live_meters = preview.session.live_mix_meters();
+                                let trim_span_f32 = active_trim
+                                    .as_ref()
+                                    .map(|t| (t.start_secs, t.end_secs));
+                                let mix_act = render_audio_remix_editor(
                                     ui,
                                     panel,
+                                    pos,
+                                    dur,
+                                    &effective_bookmarks,
+                                    trim_span_f32,
                                     snap.is_playing,
                                     remix_export_busy_name.is_some(),
-                                    &mut toggle_play_now,
-                                    &mut remix_start_export,
-                                    &mut remix_close_panel,
-                                ) {
+                                    remix_allow_shortcuts,
+                                    &live_meters,
+                                );
+                                if mix_act.config_changed {
                                     preview
                                         .session
-                                        .set_live_mix_gains(Some(panel.gains.clone()));
+                                        .set_live_mix_config(Some(panel.config.clone()));
+                                }
+                                if let Some(seek_t) = mix_act.seek_to_secs {
+                                    preview.session.seek(seek_t);
+                                }
+                                if let Some(loop_opt) = mix_act.loop_range
+                                    && active_trim.is_none()
+                                {
+                                    preview.session.set_loop_range(loop_opt);
+                                }
+                                if mix_act.start_playing && !snap.is_playing {
+                                    preview.session.set_playing(true);
+                                }
+                                if mix_act.export_mp4 {
+                                    remix_start_export_mp4 = true;
+                                }
+                                if mix_act.export_wav {
+                                    remix_start_export_wav = true;
+                                }
+                                if mix_act.share_discord {
+                                    remix_share_discord = true;
+                                }
+                                if mix_act.close_panel {
+                                    remix_close_panel = true;
+                                }
+                                if mix_act.request_repaint {
+                                    remix_request_repaint = true;
                                 }
                             }
 
@@ -1354,6 +1413,9 @@ impl ControlApp {
                                     duration_ms: DEFAULT_TOAST_DURATION_MS,
                                 });
                                 self.trim_modal = None;
+                                if let Some(ref mut panel) = self.remix_panel {
+                                    panel.selection_loop_active = false;
+                                }
                                 if let Some(ref p) = self.active_preview {
                                     p.session.set_loop_range(None);
                                 }
@@ -1366,6 +1428,9 @@ impl ControlApp {
                         }
                     } else if cancel_trim {
                         self.trim_modal = None;
+                        if let Some(ref mut panel) = self.remix_panel {
+                            panel.selection_loop_active = false;
+                        }
                         if let Some(ref p) = self.active_preview {
                             p.session.set_loop_range(None);
                         }
@@ -1423,28 +1488,69 @@ impl ControlApp {
                 if remix_close_panel {
                     self.close_remix_panel();
                 }
-                if remix_start_export
+                if remix_share_discord && let Some(ref panel) = self.remix_panel {
+                    let trim_range = self
+                        .trim_modal
+                        .as_ref()
+                        .filter(|t| t.path == panel.path)
+                        .map(|t| (f64::from(t.start_secs), f64::from(t.end_secs)));
+                    let mut cfg = panel.config.clone();
+                    cfg.master.bypass_original = false;
+                    self.open_discord_share_modal_for_clip_with_remix(
+                        panel.path.clone(),
+                        trim_range,
+                        Some(cfg),
+                        panel.uncategorized_ack,
+                    );
+                    any_ui_toggle = true;
+                }
+                if (remix_start_export_mp4 || remix_start_export_wav)
                     && self.remix_export_job.is_none()
                     && let Some(ref panel) = self.remix_panel
                 {
-                    let output_path = unique_derived_clip_path(&panel.path, "remix", "_");
+                    let is_wav = remix_start_export_wav;
+                    let output_path = if is_wav {
+                        unique_derived_path_with_ext(&panel.path, "remix", "_", "wav")
+                    } else {
+                        unique_derived_clip_path(&panel.path, "remix", "_")
+                    };
                     let clip_name = panel
                         .path
                         .file_name()
                         .map_or_else(|| "clip.mp4".into(), |n| n.to_string_lossy().into_owned());
+                    let trim_range = self
+                        .trim_modal
+                        .as_ref()
+                        .filter(|t| t.path == panel.path)
+                        .map(|t| (f64::from(t.start_secs), f64::from(t.end_secs)));
+                    let mut master = panel.config.master.clone();
+                    master.bypass_original = false;
                     let req = ClipRemixRequest {
                         input_path: panel.path.clone(),
                         output_path,
-                        tracks: panel.gains.clone(),
+                        tracks: panel.config.tracks.clone(),
                         uncategorized_loss_acknowledged: panel.uncategorized_ack,
                         bitrate_kbps: self.draft.audio_bitrate_kbps,
+                        master,
+                        range_secs: trim_range,
                     };
                     let (tx, rx) = mpsc::channel();
-                    let export_fn = Arc::clone(&self.callbacks.on_export_clip_remix);
+                    let export_fn = if is_wav {
+                        Arc::clone(&self.callbacks.on_export_clip_wav)
+                    } else {
+                        Arc::clone(&self.callbacks.on_export_clip_remix)
+                    };
                     let wake = Arc::clone(&self.ui_wake);
                     self.last_remix_export = None;
                     match thread::Builder::new()
-                        .name("audio-remix".into())
+                        .name(
+                            if is_wav {
+                                "audio-remix-wav"
+                            } else {
+                                "audio-remix"
+                            }
+                            .into(),
+                        )
                         .spawn(move || {
                             let res = export_fn(req);
                             let _ = tx.send(res);
@@ -1468,13 +1574,34 @@ impl ControlApp {
                         && probe.supports_remix()
                     {
                         self.close_remix_panel();
-                        let panel = RemixPanelState::from_probe(path, probe);
+                        let cached_wf = self.clip_waveform_cache.get(&path).cloned();
+                        let mut panel = RemixPanelState::from_probe(path.clone(), probe, cached_wf);
+                        if panel.waveforms.is_none() {
+                            let (tx, rx) = mpsc::channel();
+                            let scan_fn = Arc::clone(&self.callbacks.on_scan_clip_waveforms);
+                            let wake = Arc::clone(&self.ui_wake);
+                            let scan_path = path.clone();
+                            if thread::Builder::new()
+                                .name("clip-waveform-scan".into())
+                                .spawn(move || {
+                                    let res = scan_fn(&scan_path, 220);
+                                    let _ = tx.send(res);
+                                    (wake)();
+                                })
+                                .is_ok()
+                            {
+                                panel.waveform_rx = Some(rx);
+                                panel.waveform_loading = true;
+                            } else {
+                                panel.waveform_loading = false;
+                            }
+                        }
                         if let Some(ref preview) = self.active_preview
                             && preview.path == panel.path
                         {
                             preview
                                 .session
-                                .set_live_mix_gains(Some(panel.gains.clone()));
+                                .set_live_mix_config(Some(panel.config.clone()));
                         }
                         self.remix_panel = Some(panel);
                     } else {
@@ -1484,7 +1611,13 @@ impl ControlApp {
                         );
                     }
                 }
+                if remix_request_repaint {
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                }
                 if let Some(path) = hdr.toggle_trim {
+                    if let Some(ref mut panel) = self.remix_panel {
+                        panel.selection_loop_active = false;
+                    }
                     if self.trim_modal.as_ref().is_some_and(|t| t.path == path) {
                         self.trim_modal = None;
                         if let Some(ref p) = self.active_preview {

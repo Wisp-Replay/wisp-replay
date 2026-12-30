@@ -974,14 +974,112 @@ impl ClipRemixProbe {
     }
 }
 
-/// Per-track volume/mute/solo setting for post-save clip remixing & live audition.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Time range `[start_secs, end_secs]` on a single isolated track where audio is muted or
+/// attenuated (with smooth 15 ms cosine crossfade ramps at both edges so edits never click).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemixMuteRegion {
+    pub start_secs: f32,
+    pub end_secs: f32,
+    /// Linear gain multiplier inside this region (`0.0` = cut/mute, e.g. `0.25` = -12 dB duck).
+    #[serde(default)]
+    pub gain: f32,
+}
+
+impl RemixMuteRegion {
+    /// Smooth raised-cosine edge ramp length (15 ms) preventing clicks on cut/duck boundaries.
+    pub const CROSSFADE_SECS: f64 = 0.015;
+
+    #[must_use]
+    pub fn mute(start_secs: f32, end_secs: f32) -> Self {
+        let (s, e) = if start_secs <= end_secs {
+            (start_secs.max(0.0), end_secs.max(0.0))
+        } else {
+            (end_secs.max(0.0), start_secs.max(0.0))
+        };
+        Self {
+            start_secs: s,
+            end_secs: e,
+            gain: 0.0,
+        }
+    }
+
+    #[must_use]
+    pub fn duck(start_secs: f32, end_secs: f32, gain: f32) -> Self {
+        let mut r = Self::mute(start_secs, end_secs);
+        r.gain = gain.clamp(0.0, 1.0);
+        r
+    }
+
+    /// True when this region cuts audio completely rather than ducking it.
+    #[must_use]
+    pub fn is_cut(&self) -> bool {
+        self.gain <= 0.01
+    }
+
+    /// Evaluate the smooth gain envelope (`[0.0..=1.0]`) of this region at `time_secs`.
+    #[must_use]
+    pub fn gain_at(&self, time_secs: f64) -> f32 {
+        let s = f64::from(self.start_secs.min(self.end_secs).max(0.0));
+        let e = f64::from(self.start_secs.max(self.end_secs).max(0.0));
+        let span = e - s;
+        if span <= 1e-4 || time_secs <= s || time_secs >= e {
+            return 1.0;
+        }
+        let target = self.gain.clamp(0.0, 1.0);
+        let fade = Self::CROSSFADE_SECS.min(span * 0.45);
+        if fade <= 1e-6 {
+            return target;
+        }
+        if time_secs < s + fade {
+            let t = ((time_secs - s) / fade).clamp(0.0, 1.0);
+            let w = 0.5 * (1.0 - (std::f64::consts::PI * t).cos());
+            1.0 + (target - 1.0) * (w as f32)
+        } else if time_secs > e - fade {
+            let t = ((e - time_secs) / fade).clamp(0.0, 1.0);
+            let w = 0.5 * (1.0 - (std::f64::consts::PI * t).cos());
+            1.0 + (target - 1.0) * (w as f32)
+        } else {
+            target
+        }
+    }
+}
+
+/// Per-track volume, mute/solo, channel-strip DSP, sync delay, and cut/duck region settings
+/// for post-save clip remixing & live WASAPI audition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemixTrackGain {
     pub label: String,
     /// Linear gain percentage (`0..=200`, where `100` = unity 0 dB, `200` = +6 dB).
     pub gain_pct: u16,
     pub muted: bool,
     pub solo: bool,
+    /// Stereo balance pan (`-100` = hard Left, `0` = Center, `+100` = hard Right).
+    #[serde(default)]
+    pub pan: i8,
+    /// Sum stereo channels to centered mono (`0.5 * (L + R)`) before panning.
+    #[serde(default)]
+    pub mono: bool,
+    /// 2nd-order Butterworth 85 Hz High-Pass Filter (removes desk thumps & fan rumble).
+    #[serde(default)]
+    pub hpf_enabled: bool,
+    /// Low-shelf EQ gain in dB (`-12..=12` @ 160 Hz).
+    #[serde(default)]
+    pub eq_low_db: i8,
+    /// Vocal presence peaking EQ gain in dB (`-12..=12` @ 1.8 kHz).
+    #[serde(default)]
+    pub eq_mid_db: i8,
+    /// High-shelf EQ gain in dB (`-12..=12` @ 7.5 kHz).
+    #[serde(default)]
+    pub eq_high_db: i8,
+    /// Smooth noise gate (`-38 dBFS` threshold) cutting keyboard/room noise between speech.
+    #[serde(default)]
+    pub gate_enabled: bool,
+    /// Per-track timing offset in milliseconds (`-250..=250`, negative pulls audio earlier).
+    #[serde(default)]
+    pub delay_ms: i16,
+    /// Non-destructive per-track cut/duck time segments with smooth cosine crossfades.
+    #[serde(default)]
+    pub regions: Vec<RemixMuteRegion>,
 }
 
 impl RemixTrackGain {
@@ -992,6 +1090,15 @@ impl RemixTrackGain {
             gain_pct: 100,
             muted: false,
             solo: false,
+            pan: 0,
+            mono: false,
+            hpf_enabled: false,
+            eq_low_db: 0,
+            eq_mid_db: 0,
+            eq_high_db: 0,
+            gate_enabled: false,
+            delay_ms: 0,
+            regions: Vec::new(),
         }
     }
 
@@ -1004,9 +1111,427 @@ impl RemixTrackGain {
             f32::from(self.gain_pct.min(200)) / 100.0
         }
     }
+
+    /// Gain in dB corresponding to `gain_pct` (`-120.0` at 0%, `0.0` at 100%, `+6.02` at 200%).
+    #[must_use]
+    pub fn gain_db(&self) -> f32 {
+        if self.gain_pct == 0 {
+            -120.0
+        } else {
+            20.0 * (f32::from(self.gain_pct.min(200)) / 100.0).log10()
+        }
+    }
+
+    /// Stereo balance multipliers `(left, right)` with exact `(1.0, 1.0)` unity at `pan == 0`.
+    #[must_use]
+    pub fn pan_gains(&self) -> (f32, f32) {
+        let p = (f32::from(self.pan.clamp(-100, 100))) / 100.0;
+        if p.abs() < 1e-4 {
+            (1.0, 1.0)
+        } else if p > 0.0 {
+            (((1.0 - p) * std::f32::consts::FRAC_PI_2).sin(), 1.0)
+        } else {
+            (1.0, ((1.0 + p) * std::f32::consts::FRAC_PI_2).sin())
+        }
+    }
+
+    /// Combined cut/duck region gain multiplier at `time_secs`.
+    #[must_use]
+    pub fn region_gain_at(&self, time_secs: f64) -> f32 {
+        let mut mul = 1.0_f32;
+        for r in &self.regions {
+            mul = mul.min(r.gain_at(time_secs));
+        }
+        mul
+    }
+
+    /// True if any channel-strip DSP effect (pan, mono, HPF, EQ, gate, or delay) is non-default.
+    #[must_use]
+    pub fn has_fx(&self) -> bool {
+        self.pan != 0
+            || self.mono
+            || self.hpf_enabled
+            || self.eq_low_db != 0
+            || self.eq_mid_db != 0
+            || self.eq_high_db != 0
+            || self.gate_enabled
+            || self.delay_ms != 0
+    }
+
+    /// True if any parameter on this track differs from flat unity passthrough.
+    #[must_use]
+    pub fn has_edits(&self) -> bool {
+        self.gain_pct != 100 || self.muted || self.solo || self.has_fx() || !self.regions.is_empty()
+    }
+
+    /// Reset channel-strip FX back to neutral while preserving gain, mute, solo, and regions.
+    pub fn reset_fx(&mut self) {
+        self.pan = 0;
+        self.mono = false;
+        self.hpf_enabled = false;
+        self.eq_low_db = 0;
+        self.eq_mid_db = 0;
+        self.eq_high_db = 0;
+        self.gate_enabled = false;
+        self.delay_ms = 0;
+    }
+
+    /// Reset all track controls, FX, and cut/duck regions to neutral unity.
+    pub fn reset_all(&mut self) {
+        self.gain_pct = 100;
+        self.muted = false;
+        self.solo = false;
+        self.reset_fx();
+        self.regions.clear();
+    }
 }
 
-/// Parameters for exporting a remixed copy (`<stem>_remix.mp4`) with lossless video copy.
+const fn default_remix_duck_db() -> u8 {
+    9
+}
+
+const fn default_one_f32() -> f32 {
+    1.0
+}
+
+/// Output loudness / peak auto-normalization target for the Master Remix Bus.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RemixNormalizeMode {
+    #[default]
+    Off,
+    /// Scale master mix so loudest peak lands cleanly at `-1.0 dBFS`.
+    PeakMinus1Db,
+    /// Scale master mix toward `-14 LUFS` calibrated active RMS loudness for YouTube/Discord.
+    LoudnessMinus14,
+}
+
+/// Master bus processing controls shared between live audition and MP4 / WAV / Discord export.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemixMasterSettings {
+    /// Master trim gain in tenths of dB (`-120..=60` = `-12.0 dB .. +6.0 dB`).
+    #[serde(default)]
+    pub gain_db_tenths: i16,
+    /// Raised-cosine fade-in duration in tenths of a second (`0..=50` = `0.0s .. 5.0s`).
+    #[serde(default)]
+    pub fade_in_tenths: u16,
+    /// Raised-cosine fade-out duration in tenths of a second (`0..=50` = `0.0s .. 5.0s`).
+    #[serde(default)]
+    pub fade_out_tenths: u16,
+    /// Automatically duck Game, Music, and Browsers whenever Microphone or VoiceChat speaks.
+    #[serde(default)]
+    pub auto_duck_enabled: bool,
+    /// Attenuation depth applied by sidechain auto-ducking (`3..=18` dB, default `9`).
+    #[serde(default = "default_remix_duck_db")]
+    pub auto_duck_db: u8,
+    /// Master loudness/peak auto-normalization mode.
+    #[serde(default)]
+    pub normalize: RemixNormalizeMode,
+    /// Computed linear makeup gain multiplier for `normalize` (`1.0` when `Off`).
+    #[serde(default = "default_one_f32")]
+    pub normalize_gain: f32,
+    /// Live A/B audition bypass flag (`true` plays original `MasterMix`; ignored during export).
+    #[serde(default)]
+    pub bypass_original: bool,
+}
+
+impl Default for RemixMasterSettings {
+    fn default() -> Self {
+        Self {
+            gain_db_tenths: 0,
+            fade_in_tenths: 0,
+            fade_out_tenths: 0,
+            auto_duck_enabled: false,
+            auto_duck_db: default_remix_duck_db(),
+            normalize: RemixNormalizeMode::Off,
+            normalize_gain: 1.0,
+            bypass_original: false,
+        }
+    }
+}
+
+impl RemixMasterSettings {
+    #[must_use]
+    pub fn gain_db(&self) -> f32 {
+        f32::from(self.gain_db_tenths.clamp(-120, 60)) / 10.0
+    }
+
+    #[must_use]
+    pub fn gain_linear(&self) -> f32 {
+        let db = self.gain_db();
+        if db.abs() < 1e-4 {
+            1.0
+        } else {
+            10.0_f32.powf(db / 20.0)
+        }
+    }
+
+    #[must_use]
+    pub fn fade_in_secs(&self) -> f64 {
+        f64::from(self.fade_in_tenths.min(50)) / 10.0
+    }
+
+    #[must_use]
+    pub fn fade_out_secs(&self) -> f64 {
+        f64::from(self.fade_out_tenths.min(50)) / 10.0
+    }
+
+    /// Effective makeup gain combining master trim and active auto-normalization multiplier.
+    #[must_use]
+    pub fn effective_master_gain(&self) -> f32 {
+        let norm = if self.normalize == RemixNormalizeMode::Off {
+            1.0
+        } else {
+            self.normalize_gain.clamp(0.25, 4.0)
+        };
+        self.gain_linear() * norm
+    }
+
+    /// Smooth raised-cosine master fade-in / fade-out multiplier at `rel_time_secs` within `span_secs`.
+    #[must_use]
+    pub fn fade_multiplier(&self, rel_time_secs: f64, span_secs: f64) -> f32 {
+        if span_secs <= 1e-4 {
+            return 1.0;
+        }
+        let mut fi = self.fade_in_secs();
+        let mut fo = self.fade_out_secs();
+        if fi + fo > span_secs {
+            let scale = span_secs / (fi + fo);
+            fi *= scale;
+            fo *= scale;
+        }
+        let mut mul = 1.0_f32;
+        if fi > 1e-4 && rel_time_secs < fi {
+            let t = (rel_time_secs / fi).clamp(0.0, 1.0);
+            mul *= (0.5 * (1.0 - (std::f64::consts::PI * t).cos())) as f32;
+        }
+        if fo > 1e-4 && rel_time_secs > span_secs - fo {
+            let t = ((span_secs - rel_time_secs) / fo).clamp(0.0, 1.0);
+            mul *= (0.5 * (1.0 - (std::f64::consts::PI * t).cos())) as f32;
+        }
+        mul
+    }
+
+    #[must_use]
+    pub fn has_edits(&self) -> bool {
+        self.gain_db_tenths != 0
+            || self.fade_in_tenths != 0
+            || self.fade_out_tenths != 0
+            || self.auto_duck_enabled
+            || self.normalize != RemixNormalizeMode::Off
+    }
+}
+
+/// Complete live/export multi-track remix state (per-track channel strips + master bus).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemixMixConfig {
+    pub tracks: Vec<RemixTrackGain>,
+    #[serde(default)]
+    pub master: RemixMasterSettings,
+}
+
+impl RemixMixConfig {
+    /// True when any track or master control deviates from flat unity passthrough.
+    #[must_use]
+    pub fn has_custom_edits(&self) -> bool {
+        self.tracks.iter().any(RemixTrackGain::has_edits) || self.master.has_edits()
+    }
+
+    /// Deterministic FNV-1a fingerprint for cache keys (e.g. Discord share with active remix).
+    #[must_use]
+    pub fn cache_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for t in &self.tracks {
+            mix(t.label.as_bytes());
+            mix(&t.gain_pct.to_le_bytes());
+            mix(&[
+                u8::from(t.muted),
+                u8::from(t.solo),
+                t.pan as u8,
+                u8::from(t.mono),
+                u8::from(t.hpf_enabled),
+                t.eq_low_db as u8,
+                t.eq_mid_db as u8,
+                t.eq_high_db as u8,
+                u8::from(t.gate_enabled),
+            ]);
+            mix(&t.delay_ms.to_le_bytes());
+            for r in &t.regions {
+                mix(&r.start_secs.to_bits().to_le_bytes());
+                mix(&r.end_secs.to_bits().to_le_bytes());
+                mix(&r.gain.to_bits().to_le_bytes());
+            }
+        }
+        mix(&self.master.gain_db_tenths.to_le_bytes());
+        mix(&self.master.fade_in_tenths.to_le_bytes());
+        mix(&self.master.fade_out_tenths.to_le_bytes());
+        mix(&[
+            u8::from(self.master.auto_duck_enabled),
+            self.master.auto_duck_db,
+            match self.master.normalize {
+                RemixNormalizeMode::Off => 0,
+                RemixNormalizeMode::PeakMinus1Db => 1,
+                RemixNormalizeMode::LoudnessMinus14 => 2,
+            },
+        ]);
+        mix(&self.master.normalize_gain.to_bits().to_le_bytes());
+        h
+    }
+}
+
+/// Pre-scanned peak & RMS amplitude waveform envelope for a single isolated audio track.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrackWaveformData {
+    pub label: String,
+    /// Peak linear amplitude `[0.0..=1.0]` per timeline bucket.
+    pub peaks: Vec<f32>,
+    /// RMS linear amplitude `[0.0..=1.0]` per timeline bucket.
+    pub rms: Vec<f32>,
+    /// Maximum peak level across the whole clip in dBFS (`-120.0` when silent).
+    pub peak_db: f32,
+    /// Average RMS level across the whole clip in dBFS (`-120.0` when silent).
+    pub rms_db: f32,
+    /// True when the entire track carries no audible signal (`peak_db < -65.0`).
+    pub is_silent: bool,
+    pub duration_secs: f64,
+}
+
+/// Multi-track waveform scan result for a saved clip opened in the Audio Mixer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipAudioWaveforms {
+    pub duration_secs: f64,
+    pub tracks: Vec<TrackWaveformData>,
+}
+
+/// Real-time post-fader peak & RMS metering for one isolated track during live playback.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackMeterLevel {
+    pub label: String,
+    pub peak_db: f32,
+    pub rms_db: f32,
+}
+
+/// Live multi-track & master bus VU metering snapshot produced by the audio playback thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveMixMeterSnapshot {
+    pub tracks: Vec<TrackMeterLevel>,
+    pub master_left_db: f32,
+    pub master_right_db: f32,
+    /// Soft-limiter gain reduction in dB (`<= 0.0`, `0.0` when idle).
+    pub limiter_gr_db: f32,
+    /// Sidechain auto-ducking attenuation currently applied in dB (`<= 0.0`, `0.0` when idle).
+    pub duck_atten_db: f32,
+    /// True while background live-mix stems are still initializing.
+    pub loading: bool,
+}
+
+impl Default for LiveMixMeterSnapshot {
+    fn default() -> Self {
+        Self {
+            tracks: Vec::new(),
+            master_left_db: -120.0,
+            master_right_db: -120.0,
+            limiter_gr_db: 0.0,
+            duck_atten_db: 0.0,
+            loading: false,
+        }
+    }
+}
+
+/// Compute a safe, deterministic master normalization gain multiplier (`[0.25..=4.0]`) from
+/// pre-scanned per-track waveform envelopes and the active [`RemixMixConfig`].
+#[must_use]
+pub fn compute_remix_normalize_gain(
+    waveforms: &ClipAudioWaveforms,
+    config: &RemixMixConfig,
+) -> f32 {
+    if config.master.normalize == RemixNormalizeMode::Off || waveforms.tracks.is_empty() {
+        return 1.0;
+    }
+    let max_bins = waveforms
+        .tracks
+        .iter()
+        .map(|t| t.peaks.len())
+        .max()
+        .unwrap_or(0);
+    if max_bins == 0 {
+        return 1.0;
+    }
+    let dur = waveforms.duration_secs.max(0.1);
+    let any_solo = config.tracks.iter().any(|t| !t.muted && t.solo);
+    let master_trim = config.master.gain_linear();
+
+    let mut max_peak = 0.0_f32;
+    let mut active_rms_sq_sum = 0.0_f64;
+    let mut active_bins = 0_usize;
+
+    for bin in 0..max_bins {
+        let t_secs = ((bin as f64 + 0.5) / max_bins as f64) * dur;
+        let fade = config.master.fade_multiplier(t_secs, dur);
+        let mut bin_peak = 0.0_f32;
+        let mut bin_rms_sq = 0.0_f64;
+
+        for wf in &waveforms.tracks {
+            let Some(gain) = config
+                .tracks
+                .iter()
+                .find(|g| g.label.eq_ignore_ascii_case(&wf.label))
+            else {
+                continue;
+            };
+            let eff = gain.effective_gain(any_solo);
+            if eff <= 0.0 {
+                continue;
+            }
+            let reg = gain.region_gain_at(t_secs);
+            let scale = eff * reg * fade * master_trim;
+            if scale <= 0.0 {
+                continue;
+            }
+            let pk = wf.peaks.get(bin).copied().unwrap_or(0.0) * scale;
+            let rm = wf.rms.get(bin).copied().unwrap_or(0.0) * scale;
+            bin_peak += pk;
+            bin_rms_sq += f64::from(rm) * f64::from(rm);
+        }
+        max_peak = max_peak.max(bin_peak);
+        let bin_rms = bin_rms_sq.sqrt();
+        if bin_rms > 0.003 {
+            active_rms_sq_sum += bin_rms_sq;
+            active_bins += 1;
+        }
+    }
+
+    match config.master.normalize {
+        RemixNormalizeMode::Off => 1.0,
+        RemixNormalizeMode::PeakMinus1Db => {
+            if max_peak > 1e-4 {
+                (0.891_25 / max_peak).clamp(0.25, 4.0)
+            } else {
+                1.0
+            }
+        }
+        RemixNormalizeMode::LoudnessMinus14 => {
+            if active_bins > 0 {
+                let active_rms = (active_rms_sq_sum / active_bins as f64).sqrt() as f32;
+                if active_rms > 1e-4 {
+                    // -15.0 dBFS active stereo RMS maps cleanly to ~-14 LUFS for gaming clips.
+                    (0.178 / active_rms).clamp(0.25, 4.0)
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            }
+        }
+    }
+}
+
+/// Parameters for exporting a remixed copy (`<stem>_remix.mp4` or `.wav`) with lossless video copy.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClipRemixRequest {
     pub input_path: PathBuf,
@@ -1014,6 +1539,12 @@ pub struct ClipRemixRequest {
     pub tracks: Vec<RemixTrackGain>,
     pub uncategorized_loss_acknowledged: bool,
     pub bitrate_kbps: u32,
+    /// Optional master bus processing (gain, fades, auto-duck, normalization).
+    #[serde(default)]
+    pub master: RemixMasterSettings,
+    /// Optional trim range `(start_secs, end_secs)` when exporting a trimmed + remixed clip.
+    #[serde(default)]
+    pub range_secs: Option<(f64, f64)>,
 }
 
 /// Result summary returned after a successful lossless-video post-save remix export.
@@ -1379,5 +1910,75 @@ mod tests {
         assert!(game.root_pids.contains(&1001));
         assert!(game.root_pids.contains(&1002));
         assert!(game.root_pids.contains(&1003));
+    }
+
+    #[test]
+    fn remix_mute_region_applies_smooth_crossfade_envelope() {
+        let cut = RemixMuteRegion::mute(2.0, 4.0);
+        assert!(cut.is_cut());
+        assert_eq!(cut.gain_at(1.5), 1.0);
+        assert_eq!(cut.gain_at(4.5), 1.0);
+        assert!(cut.gain_at(3.0).abs() < 1e-6);
+        let mid_ramp_in = cut.gain_at(2.0 + RemixMuteRegion::CROSSFADE_SECS * 0.5);
+        assert!(
+            (mid_ramp_in - 0.5).abs() < 0.02,
+            "cosine midpoint should be ~0.5, got {mid_ramp_in}"
+        );
+        let mid_ramp_out = cut.gain_at(4.0 - RemixMuteRegion::CROSSFADE_SECS * 0.5);
+        assert!((mid_ramp_out - 0.5).abs() < 0.02);
+
+        let duck = RemixMuteRegion::duck(1.0, 2.0, 0.25);
+        assert!(!duck.is_cut());
+        assert!((duck.gain_at(1.5) - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn remix_pan_master_fades_normalize_and_fingerprint_behave_accurately() {
+        let mut t = RemixTrackGain::unity("Game");
+        assert_eq!(t.pan_gains(), (1.0, 1.0));
+        t.pan = -100;
+        let (ll, lr) = t.pan_gains();
+        assert!((ll - 1.0).abs() < 1e-5 && lr.abs() < 1e-5);
+        t.pan = 100;
+        let (rl, rr) = t.pan_gains();
+        assert!(rl.abs() < 1e-5 && (rr - 1.0).abs() < 1e-5);
+
+        let master = RemixMasterSettings {
+            fade_in_tenths: 10,  // 1.0 s
+            fade_out_tenths: 10, // 1.0 s
+            ..RemixMasterSettings::default()
+        };
+        assert!(master.fade_multiplier(0.0, 10.0) < 0.01);
+        assert!((master.fade_multiplier(0.5, 10.0) - 0.5).abs() < 0.02);
+        assert!((master.fade_multiplier(5.0, 10.0) - 1.0).abs() < 1e-5);
+        assert!(master.fade_multiplier(10.0, 10.0) < 0.01);
+
+        let wf = ClipAudioWaveforms {
+            duration_secs: 4.0,
+            tracks: vec![TrackWaveformData {
+                label: "Game".into(),
+                peaks: vec![0.25; 64],
+                rms: vec![0.10; 64],
+                peak_db: -12.0,
+                rms_db: -20.0,
+                is_silent: false,
+                duration_secs: 4.0,
+            }],
+        };
+        let mut cfg = RemixMixConfig {
+            tracks: vec![RemixTrackGain::unity("Game")],
+            master: RemixMasterSettings {
+                normalize: RemixNormalizeMode::PeakMinus1Db,
+                ..RemixMasterSettings::default()
+            },
+        };
+        let fp1 = cfg.cache_fingerprint();
+        let gain_pk = compute_remix_normalize_gain(&wf, &cfg);
+        assert!((gain_pk - (0.891_25 / 0.25)).abs() < 0.05);
+
+        cfg.master.normalize = RemixNormalizeMode::LoudnessMinus14;
+        let gain_lufs = compute_remix_normalize_gain(&wf, &cfg);
+        assert!((gain_lufs - 1.78).abs() < 0.05);
+        assert_ne!(fp1, cfg.cache_fingerprint());
     }
 }

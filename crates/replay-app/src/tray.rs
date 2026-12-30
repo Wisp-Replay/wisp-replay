@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use replay_core::{EngineCommand, EngineHandle, parse_hotkey_spec};
 use replay_ui::APP_WINDOW_TITLE;
@@ -9,6 +10,9 @@ use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -20,26 +24,24 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, EnumWindows, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON,
-    IDI_APPLICATION, IMAGE_ICON, IsIconic, LR_DEFAULTCOLOR, LR_SHARED, LoadIconW, LoadImageW,
-    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HICON, IDI_APPLICATION, IMAGE_ICON, IsIconic, LR_DEFAULTCOLOR,
+    LR_SHARED, LoadIconW, LoadImageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_RESTORE, SW_SHOWNORMAL,
-    SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WNDCLASSW,
+    SetForegroundWindow, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows_core::PCWSTR;
 
-use crate::continuous_rec::format_rec_duration;
 use crate::engine::{
     dispatch_bookmark, dispatch_manual_save, dispatch_screenshot, dispatch_short_save,
     dispatch_toggle_recording,
 };
 use crate::instance::{TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE};
 use crate::logging::default_logs_dir;
+use crate::tray_menu::{TrayExtensionInfo, TrayMenuAction, TrayMenuSnapshot};
 use crate::win32_util::{WindowThreadGuard, to_wide_z};
 
 const SAVE_HOTKEY_ID: i32 = 1;
@@ -56,25 +58,6 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_APP_UPDATE_CONFIG: u32 = WM_APP + 2;
 const WM_APP_QUIT: u32 = WM_APP + 3;
 const WM_APP_UPDATE_TRAY_TIP: u32 = WM_APP + 4;
-
-const MENU_TOGGLE_OVERLAY: usize = 1001;
-const MENU_SAVE_CLIP: usize = 1002;
-const MENU_TOGGLE_REPLAY: usize = 1003;
-const MENU_OPEN_FOLDER: usize = 1004;
-const MENU_QUIT: usize = 1005;
-const MENU_OPEN_SETTINGS: usize = 1006;
-const MENU_SHORT_CLIP: usize = 1007;
-const MENU_SCREENSHOT: usize = 1008;
-const MENU_BOOKMARK: usize = 1009;
-const MENU_OPEN_LOGS: usize = 1010;
-const MENU_OPEN_CLIPS: usize = 1011;
-const MENU_EXPORT_DIAG: usize = 1012;
-const MENU_TOGGLE_COPE_OVERLAY: usize = 1013;
-const MENU_OPEN_REPLAYS: usize = 1014;
-const MENU_TOGGLE_COPE_LOCK: usize = 1015;
-const MENU_TOGGLE_RECORDING: usize = 1016;
-const MENU_UPDATE_ACTION: usize = 1017;
-const MENU_SWITCH_MAIN_MONITOR: usize = 1018;
 
 #[derive(Clone)]
 struct PendingHotkeys {
@@ -112,8 +95,10 @@ pub type HotkeyConflictsCallback = Arc<dyn Fn(Vec<(&'static str, String)>) + Sen
 pub struct TrayCallbacks {
     pub on_toggle_hud: Arc<dyn Fn() + Send + Sync>,
     pub on_show_hud: Arc<dyn Fn() + Send + Sync>,
+    pub on_open_extension_review: Arc<dyn Fn() + Send + Sync>,
     pub on_toggle_cope_overlay: Arc<dyn Fn() + Send + Sync>,
     pub on_toggle_cope_lock: Arc<dyn Fn() + Send + Sync>,
+    pub on_query_extensions: Arc<dyn Fn() -> TrayExtensionInfo + Send + Sync>,
     pub on_open_app_window: Arc<dyn Fn(&str) + Send + Sync>,
     pub on_start_update_download: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     pub on_set_capture_excluded: Arc<dyn Fn(bool) + Send + Sync>,
@@ -407,8 +392,10 @@ fn run_tray_loop(hwnd_slot: Arc<Mutex<Option<isize>>>, ready_tx: std::sync::mpsc
     let class_name = to_wide_z(TRAY_WINDOW_CLASS);
     let window_name = to_wide_z(TRAY_WINDOW_TITLE);
 
-    // SAFETY: Standard Win32 hidden message window registration, tray icon install, and message pump.
+    // SAFETY: Standard Win32 STA COM init + hidden message window + tray icon message pump.
     unsafe {
+        let com_inited =
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
         let hinstance = GetModuleHandleW(None).ok().map(Into::into);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tray_wnd_proc),
@@ -433,6 +420,9 @@ fn run_tray_loop(hwnd_slot: Arc<Mutex<Option<isize>>>, ready_tx: std::sync::mpsc
             None,
         ) else {
             warn!("failed to create hidden Win32 tray window");
+            if com_inited {
+                CoUninitialize();
+            }
             let _ = ready_tx.send(());
             return;
         };
@@ -467,6 +457,9 @@ fn run_tray_loop(hwnd_slot: Arc<Mutex<Option<isize>>>, ready_tx: std::sync::mpsc
         *hwnd_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        if com_inited {
+            CoUninitialize();
+        }
     }
 }
 
@@ -509,171 +502,86 @@ fn show_context_menu(hwnd: HWND) {
     let Some(state) = TRAY_STATE.get() else {
         return;
     };
-    let status = state.handle.status();
-    let cfg = state.handle.config();
-    let upd = state.handle.updater();
-    let update_menu_label = match &upd.phase {
-        replay_core::UpdaterPhase::ReadyToRestart { version } => {
-            Some(format!("Restart to Update (v{version})"))
-        }
-        replay_core::UpdaterPhase::UpdateAvailable => upd
-            .release
-            .as_ref()
-            .map(|r| format!("Update Available (v{})", r.version)),
-        _ => None,
-    };
-    let toggle_label = if matches!(status.state, replay_core::EngineState::WaitingForTarget(_)) {
-        "Stop Instant Replay (Waiting for Window)"
-    } else if status.replay_buffering {
-        "Stop Instant Replay"
-    } else {
-        "Start Instant Replay"
-    };
-    let show_switch_main_monitor = cfg.target.is_window() && !status.is_recording;
-    let fmt_menu_key = |label: &str, detail: Option<&str>, key: &str| -> String {
-        let key = key.trim();
-        match (detail, key.is_empty()) {
-            (Some(d), false) => format!("{label} ({d} · {key})"),
-            (Some(d), true) => format!("{label} ({d})"),
-            (None, false) => format!("{label} ({key})"),
-            (None, true) => label.to_string(),
-        }
-    };
-    let rec_label = if status.is_recording {
-        if status.recording_starting {
-            fmt_menu_key("■ Stop Recording", Some("Starting…"), &cfg.record_hotkey)
-        } else {
-            let rec_dur = format!("REC {}", format_rec_duration(status.recording_elapsed_secs));
-            fmt_menu_key("■ Stop Recording", Some(&rec_dur), &cfg.record_hotkey)
-        }
-    } else {
-        fmt_menu_key("● Start Recording", None, &cfg.record_hotkey)
-    };
-    let toggle_overlay_label = fmt_menu_key("Toggle Overlay", None, &cfg.overlay_hotkey);
-    let short_dur = format!("{}s", cfg.short_clip_secs);
-    let short_label = fmt_menu_key("Save Short Clip", Some(&short_dur), &cfg.short_clip_hotkey);
-    let long_secs = cfg.effective_long_clip_secs();
-    let long_dur = if long_secs >= 60 && long_secs % 60 == 0 {
-        format!("{}m", long_secs / 60)
-    } else {
-        format!("{long_secs}s")
-    };
-    let save_label = fmt_menu_key("Save Long Clip", Some(&long_dur), &cfg.save_hotkey);
-    let shot_label = fmt_menu_key("Take Screenshot", None, &cfg.screenshot_hotkey);
-    let mark_label = fmt_menu_key("Add Bookmark", None, &cfg.bookmark_hotkey);
+    let excluded = state.exclude_from_capture.load(Ordering::SeqCst);
+    // Query installed companion extensions once per open so 250ms live ticks do zero disk I/O.
+    let extensions = (state.callbacks.on_query_extensions)();
+    let state_for_snap = Arc::clone(state);
+    crate::tray_menu::show_tray_menu(
+        excluded,
+        move || {
+            let status = state_for_snap.handle.status();
+            let cfg = state_for_snap.handle.config();
+            let upd = state_for_snap.handle.updater();
+            TrayMenuSnapshot::from_engine(&status, &cfg, &upd, extensions.clone())
+        },
+        move |action| dispatch_tray_menu_action(hwnd, action),
+    );
+}
 
-    // SAFETY: Standard Win32 popup menu anchored at current cursor position.
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
-        let overlay_w = to_wide_z(&toggle_overlay_label);
-        let cope_overlay_label =
-            fmt_menu_key("Toggle Companion Overlay", None, &cfg.cope_overlay_hotkey);
-        let cope_overlay_w = to_wide_z(&cope_overlay_label);
-        let cope_lock_label = if cfg.cope_overlay_hotkey.trim().is_empty() {
-            "Lock / Unlock Companion Overlay Click-Through"
-        } else {
-            "Lock / Unlock Companion Overlay Click-Through (Alt+Shift+C)"
-        };
-        let cope_lock_w = to_wide_z(cope_lock_label);
-        let settings_w = to_wide_z("Open Settings Window");
-        let clips_w = to_wide_z("Open Clips & Screenshots");
-        let replays_w = to_wide_z("Open Match Analytics [Experimental]");
-        let short_w = to_wide_z(&short_label);
-        let save_w = to_wide_z(&save_label);
-        let rec_w = to_wide_z(&rec_label);
-        let shot_w = to_wide_z(&shot_label);
-        let mark_w = to_wide_z(&mark_label);
-        let toggle_w = to_wide_z(toggle_label);
-        let switch_main_w = to_wide_z("Switch Capture to Main Monitor");
-        let folder_w = to_wide_z("Open Clips Folder");
-        let logs_w = to_wide_z("Open Logs Folder");
-        let diag_w = to_wide_z("Export Diagnostics (.zip)");
-        let quit_w = to_wide_z("Quit");
-        let update_w = update_menu_label.as_deref().map(to_wide_z);
-
-        if let Some(ref uw) = update_w {
-            let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATE_ACTION, PCWSTR(uw.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+fn dispatch_tray_menu_action(hwnd: HWND, action: TrayMenuAction) {
+    let Some(state) = TRAY_STATE.get() else {
+        return;
+    };
+    info!(?action, "tray menu action selected");
+    match action {
+        TrayMenuAction::StartReplay => {
+            if !state.handle.status().replay_buffering {
+                let _ = state.handle.send(EngineCommand::StartReplay);
+            }
         }
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_TOGGLE_OVERLAY,
-            PCWSTR(overlay_w.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_TOGGLE_COPE_OVERLAY,
-            PCWSTR(cope_overlay_w.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_TOGGLE_COPE_LOCK,
-            PCWSTR(cope_lock_w.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_OPEN_SETTINGS,
-            PCWSTR(settings_w.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_CLIPS, PCWSTR(clips_w.as_ptr()));
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_OPEN_REPLAYS,
-            PCWSTR(replays_w.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_TOGGLE_RECORDING,
-            PCWSTR(rec_w.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SHORT_CLIP, PCWSTR(short_w.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SAVE_CLIP, PCWSTR(save_w.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SCREENSHOT, PCWSTR(shot_w.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_BOOKMARK, PCWSTR(mark_w.as_ptr()));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_TOGGLE_REPLAY,
-            PCWSTR(toggle_w.as_ptr()),
-        );
-        if show_switch_main_monitor {
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                MENU_SWITCH_MAIN_MONITOR,
-                PCWSTR(switch_main_w.as_ptr()),
+        TrayMenuAction::StopReplay => {
+            if state.handle.status().replay_buffering {
+                let _ = state.handle.send(EngineCommand::StopReplay);
+            }
+        }
+        TrayMenuAction::UpdateAction => {
+            if matches!(
+                state.handle.updater().phase,
+                replay_core::UpdaterPhase::ReadyToRestart { .. }
+            ) {
+                if (state.callbacks.on_start_update_download)().is_err() {
+                    (state.callbacks.on_open_app_window)("app");
+                }
+            } else {
+                (state.callbacks.on_open_app_window)("app");
+            }
+        }
+        TrayMenuAction::SwitchMainMonitor => {
+            let mut next = state.handle.config();
+            next.target = replay_core::CaptureTarget::PrimaryMonitor;
+            let _ = state
+                .handle
+                .send(EngineCommand::ApplyConfig(Box::new(next)));
+        }
+        TrayMenuAction::ToggleRecording => dispatch_toggle_recording(&state.handle),
+        TrayMenuAction::ShortClip => dispatch_short_save(&state.handle),
+        TrayMenuAction::LongClip => dispatch_manual_save(&state.handle),
+        TrayMenuAction::Screenshot => dispatch_screenshot(&state.handle),
+        TrayMenuAction::Bookmark => dispatch_bookmark(&state.handle),
+        TrayMenuAction::ToggleOverlay => (state.callbacks.on_toggle_hud)(),
+        TrayMenuAction::OpenClips => (state.callbacks.on_open_app_window)("library"),
+        TrayMenuAction::OpenSettings => (state.callbacks.on_open_app_window)("quality"),
+        TrayMenuAction::OpenExtensionReview => (state.callbacks.on_open_extension_review)(),
+        TrayMenuAction::ToggleExtensionOverlay => (state.callbacks.on_toggle_cope_overlay)(),
+        TrayMenuAction::ToggleExtensionOverlayLock => (state.callbacks.on_toggle_cope_lock)(),
+        TrayMenuAction::OpenExtensions => (state.callbacks.on_open_app_window)("extensions"),
+        TrayMenuAction::OpenClipsFolder => {
+            let dir = state.handle.config().clips_dir;
+            let _ = std::fs::create_dir_all(&dir);
+            open_in_windows_shell(&dir);
+        }
+        TrayMenuAction::OpenLogsFolder => {
+            let dir = default_logs_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            open_in_windows_shell(&dir);
+        }
+        TrayMenuAction::ExportDiagnostics => (state.callbacks.on_export_diagnostics)(),
+        TrayMenuAction::Quit => {
+            trigger_daemon_quit_from_window(
+                hwnd,
+                "tray menu Quit selected; shutting down daemon cleanly",
             );
         }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_FOLDER, PCWSTR(folder_w.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_LOGS, PCWSTR(logs_w.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_EXPORT_DIAG, PCWSTR(diag_w.as_ptr()));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(quit_w.as_ptr()));
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
     }
 }
 
@@ -704,22 +612,28 @@ pub fn open_url_in_browser(url: &str) {
 
 /// Open a folder in File Explorer or launch a clip in the default Windows media player.
 pub fn open_in_windows_shell(path: &Path) {
-    if path.is_dir() {
-        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
-        return;
-    }
     let verb = to_wide_z("open");
     let target = to_wide_z(&path.to_string_lossy());
-    // SAFETY: Standard Win32 `ShellExecuteW` with NUL-terminated UTF-16 paths.
-    unsafe {
-        let _ = ShellExecuteW(
+    // SAFETY: Standard Win32 `ShellExecuteW` with NUL-terminated UTF-16 paths; properly foregrounds
+    // Explorer windows/tabs for directories as well as launching media files.
+    let res = unsafe {
+        ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(target.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
-        );
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        if path.is_dir() {
+            if let Err(err) = std::process::Command::new("explorer.exe").arg(path).spawn() {
+                warn!(path = %path.display(), error = %err, "failed to open folder in File Explorer");
+            }
+        } else {
+            warn!(path = %path.display(), code = res.0 as isize, "ShellExecuteW failed to open path");
+        }
     }
 }
 
@@ -932,7 +846,9 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_TRAY_ICON => {
             let ev = (lparam.0 as u32) & 0xFFFF;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                if let Some(state) = TRAY_STATE.get() {
+                if crate::tray_menu::was_recently_open(Duration::from_millis(220)) {
+                    crate::tray_menu::hide_menu();
+                } else if let Some(state) = TRAY_STATE.get() {
                     (state.callbacks.on_toggle_hud)();
                 }
             } else if ev == WM_RBUTTONUP {
@@ -940,78 +856,12 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_COMMAND => {
-            let cmd_id = wparam.0 & 0xFFFF;
-            if let Some(state) = TRAY_STATE.get() {
-                match cmd_id {
-                    MENU_UPDATE_ACTION => {
-                        if matches!(
-                            state.handle.updater().phase,
-                            replay_core::UpdaterPhase::ReadyToRestart { .. }
-                        ) {
-                            if (state.callbacks.on_start_update_download)().is_err() {
-                                (state.callbacks.on_open_app_window)("app");
-                            }
-                        } else {
-                            (state.callbacks.on_open_app_window)("app");
-                        }
-                    }
-                    MENU_TOGGLE_OVERLAY => (state.callbacks.on_toggle_hud)(),
-                    MENU_TOGGLE_COPE_OVERLAY => (state.callbacks.on_toggle_cope_overlay)(),
-                    MENU_TOGGLE_COPE_LOCK => (state.callbacks.on_toggle_cope_lock)(),
-                    MENU_OPEN_SETTINGS => (state.callbacks.on_open_app_window)("quality"),
-                    MENU_OPEN_CLIPS => (state.callbacks.on_open_app_window)("library"),
-                    MENU_OPEN_REPLAYS => (state.callbacks.on_open_app_window)("replays"),
-                    MENU_TOGGLE_RECORDING => dispatch_toggle_recording(&state.handle),
-                    MENU_SHORT_CLIP => dispatch_short_save(&state.handle),
-                    MENU_SAVE_CLIP => dispatch_manual_save(&state.handle),
-                    MENU_SCREENSHOT => dispatch_screenshot(&state.handle),
-                    MENU_BOOKMARK => dispatch_bookmark(&state.handle),
-                    MENU_TOGGLE_REPLAY => {
-                        let running = state.handle.status().replay_buffering;
-                        let _ = state.handle.send(if running {
-                            EngineCommand::StopReplay
-                        } else {
-                            EngineCommand::StartReplay
-                        });
-                    }
-                    MENU_SWITCH_MAIN_MONITOR => {
-                        let mut next = state.handle.config();
-                        next.target = replay_core::CaptureTarget::PrimaryMonitor;
-                        let _ = state
-                            .handle
-                            .send(EngineCommand::ApplyConfig(Box::new(next)));
-                    }
-                    MENU_OPEN_FOLDER => {
-                        let dir = state.handle.config().clips_dir;
-                        let _ = std::fs::create_dir_all(&dir);
-                        open_in_windows_shell(&dir);
-                    }
-                    MENU_OPEN_LOGS => {
-                        let dir = default_logs_dir();
-                        let _ = std::fs::create_dir_all(&dir);
-                        open_in_windows_shell(&dir);
-                    }
-                    MENU_EXPORT_DIAG => {
-                        (state.callbacks.on_export_diagnostics)();
-                    }
-                    MENU_QUIT => {
-                        trigger_daemon_quit_from_window(
-                            hwnd,
-                            "tray menu Quit selected; shutting down daemon cleanly",
-                        );
-                    }
-                    _ => {}
-                }
-            }
-            LRESULT(0)
-        }
         WM_APP_UPDATE_CONFIG => {
             register_all_hotkeys(hwnd);
             if let Some(state) = TRAY_STATE.get() {
-                (state.callbacks.on_set_capture_excluded)(
-                    state.exclude_from_capture.load(Ordering::SeqCst),
-                );
+                let excluded = state.exclude_from_capture.load(Ordering::SeqCst);
+                crate::tray_menu::set_capture_excluded(excluded);
+                (state.callbacks.on_set_capture_excluded)(excluded);
             }
             LRESULT(0)
         }
@@ -1022,6 +872,7 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_APP_QUIT => {
+            crate::tray_menu::destroy_menu_window();
             // SAFETY: Clean shutdown requested by `TrayGuard::stop`.
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -1047,6 +898,7 @@ unsafe extern "system" fn tray_wnd_proc(
             }
         }
         WM_DESTROY => {
+            crate::tray_menu::destroy_menu_window();
             // SAFETY: Ends the tray message loop cleanly.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -1076,6 +928,7 @@ const fn classify_lifecycle_message(msg: u32, wparam: usize) -> TrayWindowLifecy
 }
 
 fn trigger_daemon_quit_from_window(hwnd: HWND, reason: &'static str) {
+    crate::tray_menu::destroy_menu_window();
     if let Some(state) = TRAY_STATE.get() {
         info!("{reason}");
         state.handle.request_quit();

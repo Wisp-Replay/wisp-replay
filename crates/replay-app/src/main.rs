@@ -20,6 +20,7 @@ mod startup;
 mod telemetry;
 mod toast;
 mod tray;
+mod tray_menu;
 mod uninstall;
 mod updater;
 mod valorant_autoclip_tap;
@@ -1244,6 +1245,38 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
                     hud.show();
                 }
             }),
+            on_open_extension_review: {
+                let cbus = companion_bus_for_overlay.clone();
+                Arc::new(move || {
+                    let ext_dir = companion_ipc::default_extensions_dir();
+                    let extensions =
+                        wisp_ipc::discover_extensions(&ext_dir, wisp_ipc::PROTOCOL_VERSION);
+                    let runnable = |e: &&wisp_ipc::DiscoveredExtension| {
+                        e.protocol_compatible
+                            && (cbus.is_companion_registered(&e.manifest.id)
+                                || e.manifest.executable_path.is_file())
+                    };
+                    let target = extensions
+                        .iter()
+                        .find(|e| runnable(e) && e.manifest.has_capability("analytics"))
+                        .or_else(|| {
+                            extensions
+                                .iter()
+                                .find(|e| runnable(e) && e.manifest.has_capability("clip-review"))
+                        });
+                    if let Some(ext) = target {
+                        let _ = companion_ipc::dispatch_or_spawn_companion(
+                            &cbus,
+                            &ext_dir,
+                            &ext.manifest.id,
+                            wisp_ipc::CompanionAction::OpenReview,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                })
+            },
             on_toggle_cope_overlay: {
                 let cbus = companion_bus_for_overlay.clone();
                 Arc::new(move || {
@@ -1258,7 +1291,7 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
                 })
             },
             on_toggle_cope_lock: {
-                let cbus = companion_bus_for_overlay;
+                let cbus = companion_bus_for_overlay.clone();
                 Arc::new(move || {
                     companion_ipc::dispatch_companion_by_capability(
                         &cbus,
@@ -1268,6 +1301,40 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
                         None,
                         None,
                     );
+                })
+            },
+            on_query_extensions: {
+                let cbus = companion_bus_for_overlay;
+                Arc::new(move || {
+                    let ext_dir = companion_ipc::default_extensions_dir();
+                    let extensions =
+                        wisp_ipc::discover_extensions(&ext_dir, wisp_ipc::PROTOCOL_VERSION);
+                    let runnable = |e: &&wisp_ipc::DiscoveredExtension| {
+                        e.protocol_compatible
+                            && (cbus.is_companion_registered(&e.manifest.id)
+                                || e.manifest.executable_path.is_file())
+                    };
+                    let review_ext = extensions
+                        .iter()
+                        .find(|e| runnable(e) && e.manifest.has_capability("analytics"))
+                        .or_else(|| {
+                            extensions
+                                .iter()
+                                .find(|e| runnable(e) && e.manifest.has_capability("clip-review"))
+                        })
+                        .map(|e| (e.manifest.id.clone(), e.manifest.display_name.clone()));
+                    let overlay_ext = extensions
+                        .iter()
+                        .find(|e| runnable(e) && e.manifest.has_capability("overlay"))
+                        .map(|e| e.manifest.display_name.clone());
+                    let any_connected = extensions
+                        .iter()
+                        .any(|e| runnable(&e) && cbus.is_companion_registered(&e.manifest.id));
+                    crate::tray_menu::TrayExtensionInfo {
+                        review_extension: review_ext,
+                        overlay_extension_name: overlay_ext,
+                        any_connected,
+                    }
                 })
             },
             on_open_app_window: open_app_window,

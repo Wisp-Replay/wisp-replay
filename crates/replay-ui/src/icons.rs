@@ -1,8 +1,8 @@
 //! Unified Rune Icons + stroke-matched custom icon renderer for Wisp.
 //!
-//! All 53 icons (50 official Rune Icons + 3 custom stroke-matched icons:
+//! All 64 icons (61 official Rune Icons + 3 custom stroke-matched icons:
 //! `Skull`, `Crosshair`, `Maximize`) share a single pre-baked 8-bit grayscale
-//! alpha-mask sprite atlas (`assets/runeicons_atlas.png`, ~12 KB, 0 runtime SVG
+//! alpha-mask sprite atlas (`assets/runeicons_atlas.png`, ~14 KB, 0 runtime SVG
 //! parsing cost, 1 GPU texture).
 //!
 //! Because the atlas stores a pure monochrome alpha mask, any icon can be tinted
@@ -13,6 +13,8 @@
 //! Rune Icons (`https://www.runeicons.com/`, `https://github.com/Runeicons/runeicons`)
 //! are licensed under the Apache License, Version 2.0.
 
+use std::sync::OnceLock;
+
 use crate::theme::{IconFill, active_theme};
 use egui::{
     Align2, Color32, ColorImage, Context, CornerRadius, FontId, Id, Mesh, Painter, Pos2, Rect,
@@ -21,14 +23,15 @@ use egui::{
 };
 
 const ATLAS_PNG_BYTES: &[u8] = include_bytes!("../assets/runeicons_atlas.png");
+const WISP_LOGO_PNG_BYTES: &[u8] = include_bytes!("../assets/wisp_logo.png");
 
 const ATLAS_COLS: u32 = 8;
-const ATLAS_ROWS: u32 = 7;
+const ATLAS_ROWS: u32 = 8;
 const CELL_INNER: u32 = 48;
 const CELL_PAD: u32 = 2;
 const CELL_STRIDE: u32 = CELL_INNER + 2 * CELL_PAD; // 52 px
 const ATLAS_W: u32 = ATLAS_COLS * CELL_STRIDE; // 416 px
-const ATLAS_H: u32 = ATLAS_ROWS * CELL_STRIDE; // 364 px
+const ATLAS_H: u32 = ATLAS_ROWS * CELL_STRIDE; // 416 px
 const GAME_ATLAS_PNG_BYTES: &[u8] = include_bytes!("../assets/game_logo_atlas.png");
 const GAME_ATLAS_COLS: u32 = 8;
 const GAME_ATLAS_CELL: u32 = 64;
@@ -93,12 +96,24 @@ pub enum WispIcon {
     Sparkles = 45,
     Archive = 46,
     Monitor = 47,
-    // Row 6: Diagnostics, Add, Games, Time, Save
+    // Row 6: Diagnostics, Add, Games, Time, Save, Tray & Overlays
     ShieldCheck = 48,
     Plus = 49,
     Video = 50,
     Clock = 51,
     Save = 52,
+    PanelTop = 53,
+    Layers = 54,
+    Lock = 55,
+    // Row 7: System Tray Controls & Utility Actions
+    CircleStop = 56,
+    SquareStop = 57,
+    History = 58,
+    ChartLine = 59,
+    FileText = 60,
+    Download = 61,
+    LogOut = 62,
+    Package = 63,
 }
 
 impl WispIcon {
@@ -157,6 +172,17 @@ impl WispIcon {
         Self::Video,
         Self::Clock,
         Self::Save,
+        Self::PanelTop,
+        Self::Layers,
+        Self::Lock,
+        Self::CircleStop,
+        Self::SquareStop,
+        Self::History,
+        Self::ChartLine,
+        Self::FileText,
+        Self::Download,
+        Self::LogOut,
+        Self::Package,
     ];
 
     /// Normalized UV rectangle in the sprite atlas, strictly inset past the 2px safety gutter.
@@ -593,6 +619,271 @@ pub fn icon_tinted_button(
     )
 }
 
+struct CachedAlphaAtlas {
+    width: usize,
+    alpha: Vec<u8>,
+}
+
+fn cached_alpha_atlas() -> &'static CachedAlphaAtlas {
+    static CACHE: OnceLock<CachedAlphaAtlas> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let decoder = png::Decoder::new(std::io::Cursor::new(ATLAS_PNG_BYTES));
+        let mut reader = decoder
+            .read_info()
+            .expect("embedded runeicons_atlas.png must have a valid PNG header");
+        let mut buf = vec![
+            0_u8;
+            reader
+                .output_buffer_size()
+                .expect("atlas PNG output buffer size must fit in usize")
+        ];
+        let info = reader
+            .next_frame(&mut buf)
+            .expect("embedded runeicons_atlas.png must decode cleanly");
+        assert_eq!(info.width, ATLAS_W, "atlas width mismatch");
+        assert_eq!(info.height, ATLAS_H, "atlas height mismatch");
+        let px_count = (info.width * info.height) as usize;
+        let alpha = match info.color_type {
+            png::ColorType::Grayscale => buf[..px_count].to_vec(),
+            png::ColorType::Rgba => buf[..px_count * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3])
+                .collect(),
+            other => panic!("unexpected atlas PNG color type: {other:?}"),
+        };
+        CachedAlphaAtlas {
+            width: info.width as usize,
+            alpha,
+        }
+    })
+}
+
+struct CachedLogoRgba {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+}
+
+fn cached_wisp_logo_rgba() -> &'static CachedLogoRgba {
+    static CACHE: OnceLock<CachedLogoRgba> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let decoder = png::Decoder::new(std::io::Cursor::new(WISP_LOGO_PNG_BYTES));
+        let mut reader = decoder
+            .read_info()
+            .expect("embedded wisp_logo.png must have a valid PNG header");
+        let mut buf = vec![
+            0_u8;
+            reader
+                .output_buffer_size()
+                .expect("wisp_logo.png output buffer size must fit in usize")
+        ];
+        let info = reader
+            .next_frame(&mut buf)
+            .expect("embedded wisp_logo.png must decode cleanly");
+        let px_count = (info.width * info.height) as usize;
+        let rgba = match info.color_type {
+            png::ColorType::Rgba => buf[..px_count * 4].to_vec(),
+            png::ColorType::Rgb => {
+                let mut out = Vec::with_capacity(px_count * 4);
+                for p in buf[..px_count * 3].as_chunks::<3>().0 {
+                    out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+                }
+                out
+            }
+            other => panic!("unexpected wisp_logo.png color type: {other:?}"),
+        };
+        CachedLogoRgba {
+            width: info.width as usize,
+            height: info.height as usize,
+            rgba,
+        }
+    })
+}
+
+/// Software-composite a tinted [`WispIcon`] directly into a top-down 32-bit BGRA surface
+/// (`dst_bgra.len() >= dst_w * dst_h * 4`) using exact area-box filtering from the embedded
+/// 48×48 Rune Icons alpha mask. Keeps Win32 DirectComposition overlays crisp at every DPI
+/// without requiring an `egui` or OpenGL context.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_icon_bgra(
+    dst_bgra: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    dst_x: i32,
+    dst_y: i32,
+    dst_size: i32,
+    icon: WispIcon,
+    rgb: (u8, u8, u8),
+    opacity: u8,
+) {
+    if dst_size <= 0 || opacity == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let expected = dst_w.saturating_mul(dst_h).saturating_mul(4);
+    if dst_bgra.len() < expected {
+        return;
+    }
+
+    let atlas = cached_alpha_atlas();
+    let idx = icon as u32;
+    let cell_x0 = ((idx % ATLAS_COLS) * CELL_STRIDE + CELL_PAD) as f32;
+    let cell_y0 = ((idx / ATLAS_COLS) * CELL_STRIDE + CELL_PAD) as f32;
+    let inner = CELL_INNER as f32;
+    let scale = inner / dst_size as f32;
+
+    let x_start = dst_x.max(0);
+    let y_start = dst_y.max(0);
+    let x_end = (dst_x + dst_size).min(dst_w as i32);
+    let y_end = (dst_y + dst_size).min(dst_h as i32);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+
+    let (sr, sg, sb) = (f32::from(rgb.0), f32::from(rgb.1), f32::from(rgb.2));
+    let op_mul = f32::from(opacity) / 255.0;
+
+    for py in y_start..y_end {
+        let sy0 = cell_y0 + (py - dst_y) as f32 * scale;
+        let sy1 = (sy0 + scale).min(cell_y0 + inner);
+        let iy0 = (sy0.floor() as usize).min(ATLAS_H as usize - 1);
+        let iy1 = (sy1.ceil() as usize).min(ATLAS_H as usize).max(iy0 + 1);
+
+        let row_off = (py as usize) * dst_w * 4;
+        for px in x_start..x_end {
+            let sx0 = cell_x0 + (px - dst_x) as f32 * scale;
+            let sx1 = (sx0 + scale).min(cell_x0 + inner);
+            let ix0 = (sx0.floor() as usize).min(ATLAS_W as usize - 1);
+            let ix1 = (sx1.ceil() as usize).min(ATLAS_W as usize).max(ix0 + 1);
+
+            let mut acc = 0.0_f32;
+            let mut weight = 0.0_f32;
+            for iy in iy0..iy1 {
+                let wy = ((iy as f32 + 1.0).min(sy1) - (iy as f32).max(sy0)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let src_row = iy * atlas.width;
+                for ix in ix0..ix1 {
+                    let wx = ((ix as f32 + 1.0).min(sx1) - (ix as f32).max(sx0)).max(0.0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    acc += f32::from(atlas.alpha[src_row + ix]) * w;
+                    weight += w;
+                }
+            }
+            if weight <= 0.0 {
+                continue;
+            }
+            let a = (acc / (weight * 255.0)) * op_mul;
+            if a <= 0.002 {
+                continue;
+            }
+            let inv = 1.0 - a;
+            let off = row_off + (px as usize) * 4;
+            dst_bgra[off] = (sb * a + f32::from(dst_bgra[off]) * inv).round() as u8;
+            dst_bgra[off + 1] = (sg * a + f32::from(dst_bgra[off + 1]) * inv).round() as u8;
+            dst_bgra[off + 2] = (sr * a + f32::from(dst_bgra[off + 2]) * inv).round() as u8;
+        }
+    }
+}
+
+/// Software-composite the official embedded Wisp brand mark (`wisp_logo.png`) directly into a
+/// top-down 32-bit BGRA surface with exact area-box downsampling.
+pub fn blit_wisp_logo_bgra(
+    dst_bgra: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    dst_x: i32,
+    dst_y: i32,
+    dst_size: i32,
+) {
+    if dst_size <= 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let expected = dst_w.saturating_mul(dst_h).saturating_mul(4);
+    if dst_bgra.len() < expected {
+        return;
+    }
+    let logo = cached_wisp_logo_rgba();
+    let scale_x = logo.width as f32 / dst_size as f32;
+    let scale_y = logo.height as f32 / dst_size as f32;
+
+    let x_start = dst_x.max(0);
+    let y_start = dst_y.max(0);
+    let x_end = (dst_x + dst_size).min(dst_w as i32);
+    let y_end = (dst_y + dst_size).min(dst_h as i32);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+
+    for py in y_start..y_end {
+        let sy0 = (py - dst_y) as f32 * scale_y;
+        let sy1 = (sy0 + scale_y).min(logo.height as f32);
+        let iy0 = (sy0.floor() as usize).min(logo.height - 1);
+        let iy1 = (sy1.ceil() as usize).min(logo.height).max(iy0 + 1);
+
+        let row_off = (py as usize) * dst_w * 4;
+        for px in x_start..x_end {
+            let sx0 = (px - dst_x) as f32 * scale_x;
+            let sx1 = (sx0 + scale_x).min(logo.width as f32);
+            let ix0 = (sx0.floor() as usize).min(logo.width - 1);
+            let ix1 = (sx1.ceil() as usize).min(logo.width).max(ix0 + 1);
+
+            let mut acc_r = 0.0_f32;
+            let mut acc_g = 0.0_f32;
+            let mut acc_b = 0.0_f32;
+            let mut acc_a = 0.0_f32;
+            let mut weight = 0.0_f32;
+            for iy in iy0..iy1 {
+                let wy = ((iy as f32 + 1.0).min(sy1) - (iy as f32).max(sy0)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let src_row = iy * logo.width;
+                for ix in ix0..ix1 {
+                    let wx = ((ix as f32 + 1.0).min(sx1) - (ix as f32).max(sx0)).max(0.0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    let idx = (src_row + ix) * 4;
+                    let pa = f32::from(logo.rgba[idx + 3]) / 255.0;
+                    acc_r += f32::from(logo.rgba[idx]) * pa * w;
+                    acc_g += f32::from(logo.rgba[idx + 1]) * pa * w;
+                    acc_b += f32::from(logo.rgba[idx + 2]) * pa * w;
+                    acc_a += pa * w;
+                    weight += w;
+                }
+            }
+            if weight <= 0.0 {
+                continue;
+            }
+            let a = (acc_a / weight).clamp(0.0, 1.0);
+            if a <= 0.002 {
+                continue;
+            }
+            let pr = acc_r / weight;
+            let pg = acc_g / weight;
+            let pb = acc_b / weight;
+            let inv = 1.0 - a;
+            let off = row_off + (px as usize) * 4;
+            dst_bgra[off] = (pb + f32::from(dst_bgra[off]) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst_bgra[off + 1] = (pg + f32::from(dst_bgra[off + 1]) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst_bgra[off + 2] = (pr + f32::from(dst_bgra[off + 2]) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,5 +965,54 @@ mod tests {
             });
             assert!(lit, "game logo slot {slot} is empty");
         }
+    }
+
+    #[test]
+    fn bgra_icon_and_logo_blitters_composite_and_clip_safely() {
+        let mut buf = vec![0_u8; 32 * 32 * 4];
+        blit_icon_bgra(
+            &mut buf,
+            32,
+            32,
+            8,
+            8,
+            16,
+            WispIcon::Download,
+            (112, 116, 255),
+            255,
+        );
+        let tinted_pixels = buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0)
+            .count();
+        assert!(
+            tinted_pixels >= 20,
+            "expected visible composited icon pixels"
+        );
+
+        // Partially out-of-bounds blit must clip cleanly without panicking.
+        blit_icon_bgra(
+            &mut buf,
+            32,
+            32,
+            -6,
+            24,
+            16,
+            WispIcon::LogOut,
+            (255, 255, 255),
+            255,
+        );
+
+        let mut logo_buf = vec![0_u8; 24 * 24 * 4];
+        blit_wisp_logo_bgra(&mut logo_buf, 24, 24, 2, 2, 20);
+        let logo_pixels = logo_buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 10 || p[1] > 10 || p[2] > 10)
+            .count();
+        assert!(logo_pixels >= 100, "expected visible composited Wisp logo");
     }
 }

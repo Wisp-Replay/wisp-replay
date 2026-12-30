@@ -416,26 +416,6 @@ impl ControlApp {
                     }
                 },
             );
-
-            obs_divider(ui);
-
-            split_setting_row(
-                ui,
-                160.0,
-                |ui| {
-                    field_label(ui, "TELEMETRY RAIL AUTO-HIDE");
-                    ui.label(
-                        RichText::new(
-                            "Automatically hides the 268 px Right Telemetry Rail on Match Analytics & Theater Mode for +35% canvas width. Toggle anytime from the titlebar live chip.",
-                        )
-                        .font(FontId::proportional(11.5))
-                        .color(TEXT_LABEL),
-                    );
-                },
-                |ui| {
-                    status_pill(ui, "AUTO · +268 PX", EMERALD_BG, EMERALD_BORDER, EMERALD);
-                },
-            );
         });
 
         ui.add_space(12.0);

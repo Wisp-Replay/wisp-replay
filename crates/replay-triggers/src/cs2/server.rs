@@ -6,11 +6,12 @@
 //! idle. Accepted connections are dispatched to a bounded concurrent reader worker pool with a
 //! strict total request read deadline so slow, partial, or trickle clients cannot head-of-line
 //! block valid GSI traffic, while parsed authenticated payloads are funneled over a bounded
-//! channel to a single ordered state-tracker consumer.
+//! channel to a single ordered state-tracker consumer that rejects stale out-of-order snapshots.
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -27,6 +28,8 @@ use super::steam::{discover_cs2_install_dir, ensure_gsi_cfg, remove_gsi_cfg};
 
 /// Maximum accepted HTTP request size (`512 KiB`; normal CS2 GSI payloads are `2–8 KiB`).
 const MAX_HTTP_REQUEST_BYTES: usize = 512 * 1024;
+/// Maximum accepted HTTP header block size (`16 KiB`; normal Valve GSI headers are `< 512 B`).
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 /// Maximum concurrent HTTP reader workers servicing accepted loopback connections.
 const MAX_CONCURRENT_READERS: usize = 16;
 /// Bounded queue depth between authenticated reader workers and the single state-tracker consumer.
@@ -40,6 +43,9 @@ const HTTP_READ_SLICE_TIMEOUT: Duration = Duration::from_millis(100);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 /// Reader worker stack size (256 KiB is ample for HTTP header + JSON parsing).
 const READER_WORKER_STACK_BYTES: usize = 256 * 1024;
+/// Drop out-of-order packets whose `provider.timestamp` lags behind the latest applied timestamp
+/// within this window, while still re-anchoring if the local wall clock jumps backward by > 60s.
+const STALE_PROVIDER_TIMESTAMP_WINDOW_SECS: u64 = 60;
 /// If no CS2 heartbeat arrives for 45 seconds (GSI heartbeat is 15s), transition status back to `Ready`.
 const CONNECTED_STALE_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -50,6 +56,7 @@ const HTTP_403_FORBIDDEN: &[u8] =
     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const HTTP_413_TOO_LARGE: &[u8] =
     b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const HTTP_431_HEADERS_TOO_LARGE: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const HTTP_503_OVERLOADED: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
@@ -66,18 +73,25 @@ struct SharedState {
     directives: VecDeque<Cs2AutoClipDirective>,
 }
 
+struct PendingConnection {
+    accept_seq: u64,
+    stream: TcpStream,
+}
+
 struct ParsedGsiRequest {
+    accept_seq: u64,
     payload: GsiPayload,
     stream: TcpStream,
 }
 
 struct ReaderPoolState {
     closed: bool,
-    pending: VecDeque<TcpStream>,
+    pending: VecDeque<PendingConnection>,
     busy_workers: usize,
     spawned_workers: usize,
     active_streams: Vec<(u64, TcpStream)>,
     next_conn_id: u64,
+    next_worker_id: u64,
 }
 
 struct ReaderPool {
@@ -110,6 +124,7 @@ impl ReaderPool {
                 spawned_workers: 0,
                 active_streams: Vec::with_capacity(cap),
                 next_conn_id: 1,
+                next_worker_id: 1,
             }),
             available: Condvar::new(),
             workers: Mutex::new(Vec::with_capacity(cap)),
@@ -122,10 +137,11 @@ impl ReaderPool {
     /// can immediately reject excess connections without blocking `accept()`.
     fn dispatch(
         self: &Arc<Self>,
+        accept_seq: u64,
         stream: TcpStream,
         payload_tx: &SyncSender<ParsedGsiRequest>,
     ) -> Result<(), TcpStream> {
-        let worker_idx = {
+        let worker_id = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.closed {
                 return Ok(());
@@ -134,33 +150,36 @@ impl ReaderPool {
             if in_flight >= self.max_readers {
                 return Err(stream);
             }
-            st.pending.push_back(stream);
+            st.pending
+                .push_back(PendingConnection { accept_seq, stream });
             let idle_workers = st.spawned_workers.saturating_sub(st.busy_workers);
             let should_spawn =
                 st.pending.len() > idle_workers && st.spawned_workers < self.max_readers;
-            let idx = if should_spawn {
+            let id = if should_spawn {
                 st.spawned_workers += 1;
-                Some(st.spawned_workers)
+                let id = st.next_worker_id;
+                st.next_worker_id = st.next_worker_id.wrapping_add(1);
+                Some(id)
             } else {
                 None
             };
             self.available.notify_one();
-            idx
+            id
         };
 
-        if let Some(idx) = worker_idx {
+        if let Some(id) = worker_id {
             let pool = Arc::clone(self);
             let tx = payload_tx.clone();
             match thread::Builder::new()
-                .name(format!("cs2-gsi-reader-{idx}"))
+                .name(format!("cs2-gsi-reader-{id}"))
                 .stack_size(READER_WORKER_STACK_BYTES)
                 .spawn(move || run_reader_worker(pool, tx))
             {
                 Ok(handle) => {
-                    self.workers
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(handle);
+                    let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+                    // Keep the join-handle vector strictly bounded if a worker ever exited early.
+                    workers.retain(|h| !h.is_finished());
+                    workers.push(handle);
                 }
                 Err(err) => {
                     warn!(error = %err, "failed to spawn CS2 GSI reader worker");
@@ -173,8 +192,8 @@ impl ReaderPool {
                             None
                         }
                     };
-                    if let Some(orphaned_stream) = orphaned {
-                        reject_overloaded(orphaned_stream);
+                    if let Some(orphaned_conn) = orphaned {
+                        reject_overloaded(orphaned_conn.stream);
                     }
                 }
             }
@@ -215,6 +234,41 @@ impl ReaderPool {
     fn in_flight(&self) -> usize {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.pending.len().saturating_add(st.busy_workers)
+    }
+
+    #[cfg(test)]
+    fn spawned_workers(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawned_workers
+    }
+}
+
+/// Ensures `spawned_workers` is always decremented on any worker thread exit (normal shutdown,
+/// consumer channel disconnect, or unexpected panic) so `idle_workers` can never be inflated.
+struct WorkerLifetimeGuard<'a> {
+    pool: &'a ReaderPool,
+}
+
+impl Drop for WorkerLifetimeGuard<'_> {
+    fn drop(&mut self) {
+        let orphaned: Vec<PendingConnection> = {
+            let mut st = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.spawned_workers = st.spawned_workers.saturating_sub(1);
+            if st.spawned_workers == 0 && !st.closed {
+                st.pending.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for conn in orphaned {
+            reject_overloaded(conn.stream);
+        }
     }
 }
 
@@ -263,6 +317,7 @@ pub struct Cs2GsiServer {
     managed_cs2_root: Option<PathBuf>,
     addr: Option<SocketAddr>,
     stop: Arc<AtomicBool>,
+    listener_exited: Arc<AtomicBool>,
     pool: Option<Arc<ReaderPool>>,
     shared: Arc<Mutex<SharedState>>,
     join: Option<JoinHandle<()>>,
@@ -392,6 +447,7 @@ impl Cs2GsiServer {
             directives: VecDeque::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
+        let listener_exited = Arc::new(AtomicBool::new(false));
 
         let (pool, join) = if let Some(listener) = listener {
             let pool = ReaderPool::new(
@@ -402,15 +458,19 @@ impl Cs2GsiServer {
             );
             let pool_bg = Arc::clone(&pool);
             let stop_bg = Arc::clone(&stop);
+            let exited_bg = Arc::clone(&listener_exited);
             let shared_bg = Arc::clone(&shared);
             let handle = thread::Builder::new()
                 .name("cs2-gsi-listener".into())
                 .spawn(move || {
-                    run_listener_loop(listener, bound_port, clock, stop_bg, pool_bg, shared_bg);
+                    run_listener_loop(
+                        listener, bound_port, clock, stop_bg, exited_bg, pool_bg, shared_bg,
+                    );
                 })
                 .expect("failed to spawn cs2-gsi-listener thread");
             (Some(pool), Some(handle))
         } else {
+            listener_exited.store(true, Ordering::Release);
             (None, None)
         };
 
@@ -421,6 +481,7 @@ impl Cs2GsiServer {
             managed_cs2_root,
             addr,
             stop,
+            listener_exited,
             pool,
             shared,
             join,
@@ -451,6 +512,11 @@ impl Cs2GsiServer {
     #[cfg(test)]
     fn in_flight_readers(&self) -> usize {
         self.pool.as_ref().map_or(0, |p| p.in_flight())
+    }
+
+    #[cfg(test)]
+    fn spawned_workers(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.spawned_workers())
     }
 
     /// Current live GSI status (automatically falls back to `Ready` if CS2 stops sending heartbeats).
@@ -499,7 +565,9 @@ impl Cs2GsiServer {
             pool.begin_shutdown();
         }
         if let Some(j) = self.join.take() {
-            if let Some(addr) = self.addr {
+            if !self.listener_exited.load(Ordering::Acquire)
+                && let Some(addr) = self.addr
+            {
                 let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(120));
             }
             let _ = j.join();
@@ -532,6 +600,7 @@ fn run_listener_loop(
     bound_port: u16,
     clock: Cs2QpcClock,
     stop: Arc<AtomicBool>,
+    listener_exited: Arc<AtomicBool>,
     pool: Arc<ReaderPool>,
     shared: Arc<Mutex<SharedState>>,
 ) {
@@ -544,6 +613,7 @@ fn run_listener_loop(
 
     info!(port = bound_port, "CS2 GSI localhost listener started");
 
+    let mut next_accept_seq: u64 = 1;
     for incoming in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -555,7 +625,9 @@ fn run_listener_loop(
             break;
         }
         let _ = stream.set_nodelay(true);
-        if let Err(excess_stream) = pool.dispatch(stream, &payload_tx)
+        let accept_seq = next_accept_seq;
+        next_accept_seq = next_accept_seq.wrapping_add(1).max(1);
+        if let Err(excess_stream) = pool.dispatch(accept_seq, stream, &payload_tx)
             && !stop.load(Ordering::SeqCst)
         {
             debug!(
@@ -568,6 +640,7 @@ fn run_listener_loop(
 
     // Drop the listener socket and our sender clone, join every reader worker so all remaining
     // sender clones drop, and finally join the ordered consumer so active clips flush cleanly.
+    listener_exited.store(true, Ordering::Release);
     drop(listener);
     drop(payload_tx);
     pool.shutdown_and_join();
@@ -579,21 +652,23 @@ fn run_listener_loop(
 }
 
 fn run_reader_worker(pool: Arc<ReaderPool>, payload_tx: SyncSender<ParsedGsiRequest>) {
+    let _lifetime_guard = WorkerLifetimeGuard { pool: &pool };
+
     loop {
-        let (mut stream, conn_id) = {
+        let (conn, conn_id) = {
             let mut st = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if st.closed {
                     return;
                 }
-                if let Some(stream) = st.pending.pop_front() {
+                if let Some(conn) = st.pending.pop_front() {
                     st.busy_workers += 1;
                     let conn_id = st.next_conn_id;
                     st.next_conn_id = st.next_conn_id.wrapping_add(1);
-                    if let Ok(cloned) = stream.try_clone() {
+                    if let Ok(cloned) = conn.stream.try_clone() {
                         st.active_streams.push((conn_id, cloned));
                     }
-                    break (stream, conn_id);
+                    break (conn, conn_id);
                 }
                 st = pool
                     .available
@@ -607,8 +682,26 @@ fn run_reader_worker(pool: Arc<ReaderPool>, payload_tx: SyncSender<ParsedGsiRequ
             pool: &pool,
             conn_id,
         };
+        let disconnected = handle_reader_connection(&pool, conn, stream_guard, &payload_tx);
+        if disconnected {
+            return;
+        }
+    }
+}
+
+/// Process one accepted connection inside `catch_unwind` so an unexpected panic can never kill
+/// the worker thread or leak `busy_workers` / `active_streams` slots.
+///
+/// Returns `true` only if the downstream consumer channel disconnected (shutdown).
+fn handle_reader_connection(
+    pool: &ReaderPool,
+    mut conn: PendingConnection,
+    stream_guard: ActiveStreamGuard<'_>,
+    payload_tx: &SyncSender<ParsedGsiRequest>,
+) -> bool {
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let parsed_json = read_http_json_request(
-            &mut stream,
+            &mut conn.stream,
             &pool.expected_token,
             pool.read_deadline,
             &pool.stop,
@@ -617,21 +710,45 @@ fn run_reader_worker(pool: Arc<ReaderPool>, payload_tx: SyncSender<ParsedGsiRequ
         drop(stream_guard);
 
         let Some(body) = parsed_json else {
-            continue;
+            return false;
         };
         let Some(payload) = GsiPayload::from_json(&body) else {
-            let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
-            let _ = stream.write_all(HTTP_200_OK);
-            continue;
+            let _ = conn.stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
+            let _ = conn.stream.write_all(HTTP_200_OK);
+            return false;
         };
-        match payload_tx.try_send(ParsedGsiRequest { payload, stream }) {
-            Ok(()) => {}
+        match payload_tx.try_send(ParsedGsiRequest {
+            accept_seq: conn.accept_seq,
+            payload,
+            stream: conn.stream,
+        }) {
+            Ok(()) => false,
             Err(TrySendError::Full(req)) => {
                 debug!("CS2 GSI payload channel saturated; rejecting request with 503");
                 reject_overloaded(req.stream);
+                false
             }
-            Err(TrySendError::Disconnected(_)) => return,
+            Err(TrySendError::Disconnected(_)) => true,
         }
+    }));
+
+    match outcome {
+        Ok(disconnected) => disconnected,
+        Err(_) => {
+            warn!(
+                "CS2 GSI reader worker recovered from unexpected panic while handling connection"
+            );
+            false
+        }
+    }
+}
+
+fn is_stale_provider_timestamp(last_ts: Option<u64>, next_ts: Option<u64>) -> bool {
+    match (last_ts, next_ts) {
+        (Some(last), Some(ts)) => {
+            ts < last && last.saturating_sub(ts) <= STALE_PROVIDER_TIMESTAMP_WINDOW_SECS
+        }
+        _ => false,
     }
 }
 
@@ -646,8 +763,32 @@ fn run_consumer_loop(
         .unwrap_or_else(PoisonError::into_inner)
         .lookback_secs;
     let mut tracker = Cs2GsiTracker::new(initial_lookback);
+    let mut last_applied_accept_seq: u64 = 0;
+    let mut last_provider_timestamp: Option<u64> = None;
 
     while let Ok(mut req) = rx.recv() {
+        let stale_by_seq = req.accept_seq < last_applied_accept_seq;
+        let stale_by_ts =
+            is_stale_provider_timestamp(last_provider_timestamp, req.payload.provider_timestamp);
+
+        if stale_by_seq || stale_by_ts {
+            debug!(
+                accept_seq = req.accept_seq,
+                last_applied_accept_seq,
+                provider_timestamp = ?req.payload.provider_timestamp,
+                last_provider_timestamp = ?last_provider_timestamp,
+                "ignoring stale out-of-order CS2 GSI payload"
+            );
+            let _ = req.stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
+            let _ = req.stream.write_all(HTTP_200_OK);
+            continue;
+        }
+
+        last_applied_accept_seq = req.accept_seq;
+        if let Some(ts) = req.payload.provider_timestamp {
+            last_provider_timestamp = Some(ts);
+        }
+
         let now_qpc = clock();
         let (cfg, lookback) = {
             let st = shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -698,9 +839,58 @@ fn run_consumer_loop(
     }
 }
 
+/// Parse HTTP/1.1 request headers strictly:
+/// - Require a valid UTF-8 `POST` request line.
+/// - Reject malformed header lines without `:`, `Transfer-Encoding`, missing/non-numeric
+///   `Content-Length`, and duplicate conflicting `Content-Length` headers (`400 Bad Request`).
+/// - Reject decimal `Content-Length` values that overflow `usize` (`413 Payload Too Large`).
+fn parse_http_headers(head_bytes: &[u8]) -> Result<(usize, bool), &'static [u8]> {
+    let head = std::str::from_utf8(head_bytes).map_err(|_| HTTP_400_BAD_REQUEST)?;
+    let mut lines = head.lines();
+    let req_line = lines.next().ok_or(HTTP_400_BAD_REQUEST)?;
+    let mut req_parts = req_line.split_ascii_whitespace();
+    let method = req_parts.next().ok_or(HTTP_400_BAD_REQUEST)?;
+    let _target = req_parts.next().ok_or(HTTP_400_BAD_REQUEST)?;
+    let version = req_parts.next().ok_or(HTTP_400_BAD_REQUEST)?;
+    if method != "POST" || !version.starts_with("HTTP/1.") || req_parts.next().is_some() {
+        return Err(HTTP_400_BAD_REQUEST);
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut expects_continue = false;
+    for line in lines {
+        let (k, v) = line.split_once(':').ok_or(HTTP_400_BAD_REQUEST)?;
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() {
+            return Err(HTTP_400_BAD_REQUEST);
+        }
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(HTTP_400_BAD_REQUEST);
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HTTP_400_BAD_REQUEST);
+            }
+            let parsed = val.parse::<usize>().map_err(|_| HTTP_413_TOO_LARGE)?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(HTTP_400_BAD_REQUEST);
+            }
+            content_length = Some(parsed);
+        } else if key.eq_ignore_ascii_case("expect") && val.eq_ignore_ascii_case("100-continue") {
+            expects_continue = true;
+        }
+    }
+
+    let body_len = content_length.ok_or(HTTP_400_BAD_REQUEST)?;
+    Ok((body_len, expects_continue))
+}
+
 /// Read one HTTP/1.1 POST request with JSON body within a strict total wall-clock `read_deadline`,
-/// validate `auth.token`, and send error responses (`413 Payload Too Large`, `400 Bad Request`,
-/// or `403 Forbidden`) on failure.
+/// validate framing and `auth.token`, and send error responses (`431 Request Header Fields Too
+/// Large`, `413 Payload Too Large`, `400 Bad Request`, or `403 Forbidden`) on failure.
 ///
 /// On success, returns the parsed JSON body while leaving `200 OK` to the ordered state-tracker
 /// consumer so state updates commit before closing the connection.
@@ -750,6 +940,9 @@ pub(crate) fn read_http_json_request(
             }
             Err(_) => return None,
         };
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
 
         let prev_len = raw.len();
         raw.extend_from_slice(&chunk[..n]);
@@ -762,24 +955,21 @@ pub(crate) fn read_http_json_request(
             let scan_start = prev_len.saturating_sub(3);
             if let Some(rel_pos) = raw[scan_start..].windows(4).position(|w| w == b"\r\n\r\n") {
                 let pos = scan_start + rel_pos;
-                let head = std::str::from_utf8(&raw[..pos]).ok()?;
-                let mut cl: Option<usize> = None;
-                let mut expects_continue = false;
-                for line in head.lines().skip(1) {
-                    if let Some((k, v)) = line.split_once(':') {
-                        let key = k.trim();
-                        let val = v.trim();
-                        if key.eq_ignore_ascii_case("content-length") {
-                            cl = val.parse::<usize>().ok();
-                        } else if key.eq_ignore_ascii_case("expect")
-                            && val.eq_ignore_ascii_case("100-continue")
-                        {
-                            expects_continue = true;
-                        }
-                    }
+                if pos > MAX_HTTP_HEADER_BYTES {
+                    let _ = stream.write_all(HTTP_431_HEADERS_TOO_LARGE);
+                    return None;
                 }
-                let body_len = cl?;
-                let hdr_end = pos.checked_add(4)?;
+                let (body_len, expects_continue) = match parse_http_headers(&raw[..pos]) {
+                    Ok(parsed) => parsed,
+                    Err(err_resp) => {
+                        let _ = stream.write_all(err_resp);
+                        return None;
+                    }
+                };
+                let Some(hdr_end) = pos.checked_add(4) else {
+                    let _ = stream.write_all(HTTP_413_TOO_LARGE);
+                    return None;
+                };
                 let Some(total_len) = hdr_end
                     .checked_add(body_len)
                     .filter(|&n| n <= MAX_HTTP_REQUEST_BYTES)
@@ -792,6 +982,9 @@ pub(crate) fn read_http_json_request(
                 }
                 header_end = Some(hdr_end);
                 content_length = Some(body_len);
+            } else if raw.len() > MAX_HTTP_HEADER_BYTES {
+                let _ = stream.write_all(HTTP_431_HEADERS_TOO_LARGE);
+                return None;
             }
         }
 
@@ -824,6 +1017,7 @@ pub(crate) fn read_http_json_request(
 mod tests {
     use super::*;
     use replay_core::HNS_PER_SECOND;
+    use std::sync::Barrier;
     use std::sync::atomic::AtomicI64;
 
     const TEST_TOKEN: &str = "test_token_42";
@@ -857,6 +1051,20 @@ mod tests {
         req
     }
 
+    fn build_live_payload(
+        map: &str,
+        round: u32,
+        round_kills: u32,
+        match_kills: u32,
+        timestamp: Option<u64>,
+    ) -> Vec<u8> {
+        let ts_field = timestamp.map_or_else(String::new, |t| format!(r#","timestamp":{t}"#));
+        format!(
+            r#"{{"auth":{{"token":"{TEST_TOKEN}"}},"provider":{{"steamid":"76561198000000001"{ts_field}}},"map":{{"name":"{map}","mode":"competitive","phase":"live","round":{round}}},"round":{{"phase":"live"}},"player":{{"steamid":"76561198000000001","state":{{"health":100,"round_kills":{round_kills},"round_killhs":0}},"weapons":{{"w0":{{"name":"weapon_ak47","type":"Rifle","state":"active"}}}},"match_stats":{{"kills":{match_kills},"deaths":0,"mvps":0}}}}}}"#
+        )
+        .into_bytes()
+    }
+
     fn post_raw(addr: SocketAddr, req_chunks: &[&[u8]]) -> String {
         let mut s = TcpStream::connect(addr).expect("connect to GSI server");
         let _ = s.set_nodelay(true);
@@ -867,6 +1075,16 @@ mod tests {
                 thread::sleep(Duration::from_millis(25));
             }
         }
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    }
+
+    fn send_single_raw(addr: SocketAddr, bytes: &[u8]) -> String {
+        let mut s = TcpStream::connect(addr).expect("connect to GSI server");
+        let _ = s.set_nodelay(true);
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let _ = s.write_all(bytes);
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
         resp
@@ -1010,14 +1228,7 @@ mod tests {
         // 3rd concurrent connection must be rejected immediately with 503 Service Unavailable.
         let body = br#"{"auth":{"token":"test_token_42"},"provider":{"steamid":"1"}}"#;
         let req = build_post(body);
-        let mut excess = TcpStream::connect(addr).expect("connect excess client");
-        let _ = excess.set_nodelay(true);
-        excess
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        let _ = excess.write_all(&req);
-        let mut resp_503 = String::new();
-        let _ = excess.read_to_string(&mut resp_503);
+        let resp_503 = send_single_raw(addr, &req);
         assert!(
             resp_503.starts_with("HTTP/1.1 503 Service Unavailable"),
             "expected 503 when pool is full, got: {resp_503:?}"
@@ -1028,7 +1239,7 @@ mod tests {
         drop(stalled_a);
         drop(stalled_b);
 
-        // Now verify a trickle slow-loris client (1 byte every 40ms, continuously resetting any
+        // Verify a trickle slow-loris client (1 byte every 40ms, continuously resetting any
         // per-read idle timeout) is still evicted by the 250ms total wall-clock deadline.
         let mut trickle = TcpStream::connect(addr).expect("connect trickle client");
         let _ = trickle.set_nodelay(true);
@@ -1074,15 +1285,12 @@ mod tests {
             let mut s = TcpStream::connect(addr).unwrap();
             let _ = s.write_all(b"POST / HTTP/1.1\r\nContent-Length: 500\r\n\r\n{\"truncated\":");
         }
-        let resp_400 = post_raw(
+        let resp_400 = send_single_raw(
             addr,
-            &[b"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\n{not_json!"],
+            b"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\n{not_json!",
         );
         assert!(resp_400.starts_with("HTTP/1.1 400 Bad Request"));
-        let resp_413 = post_raw(
-            addr,
-            &[b"POST / HTTP/1.1\r\nContent-Length: 9999999\r\n\r\n"],
-        );
+        let resp_413 = send_single_raw(addr, b"POST / HTTP/1.1\r\nContent-Length: 9999999\r\n\r\n");
         assert!(resp_413.starts_with("HTTP/1.1 413 Payload Too Large"));
         assert!(server.drain_directives().is_empty());
 
@@ -1099,6 +1307,260 @@ mod tests {
         );
         assert!(
             matches!(&dirs[1], Cs2AutoClipDirective::UpsertClip { trigger, .. } if trigger.label == "cs2-kill")
+        );
+
+        server.stop(false);
+    }
+
+    #[test]
+    fn hostile_http_framing_rejected_without_leaking_reader_slots() {
+        let (_now_secs, clock) = test_clock(100);
+        let server =
+            Cs2GsiServer::start_with_limits(test_cfg(), 60, clock, 2, Duration::from_secs(5));
+        let addr = server.local_addr().expect("ephemeral port bound");
+
+        // 1. Conflicting duplicate Content-Length headers -> 400 Bad Request.
+        let resp_dup_cl = send_single_raw(
+            addr,
+            b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 10\r\n\r\n{}",
+        );
+        assert!(
+            resp_dup_cl.starts_with("HTTP/1.1 400 Bad Request"),
+            "duplicate conflicting Content-Length: {resp_dup_cl:?}"
+        );
+
+        // 2. Integer overflow Content-Length (beyond u64/usize::MAX) -> 413 Payload Too Large.
+        let resp_overflow = send_single_raw(
+            addr,
+            b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999999999999999999999999999\r\n\r\n",
+        );
+        assert!(
+            resp_overflow.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "overflow Content-Length: {resp_overflow:?}"
+        );
+
+        // 3. Malformed/negative/signed/comma Content-Length values -> 400 Bad Request.
+        for bad_cl in [
+            b"POST / HTTP/1.1\r\nContent-Length: -5\r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nContent-Length: +10\r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nContent-Length: 2, 2\r\n\r\n{}".as_slice(),
+            b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}"
+                .as_slice(),
+            b"GET / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+            b"POST / HTTP/1.1\r\nBrokenHeaderWithoutColon\r\nContent-Length: 2\r\n\r\n{}"
+                .as_slice(),
+            b"POST / HTTP/1.1\r\nX-Bad: \xff\xfe\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+        ] {
+            let resp = send_single_raw(addr, bad_cl);
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request"),
+                "expected 400 for hostile framing, got: {resp:?}"
+            );
+        }
+
+        // 4. Oversized header block (> 16 KiB without CRLFCRLF) -> 431 Request Header Fields Too Large.
+        let mut huge_hdr = b"POST / HTTP/1.1\r\nX-Pad: ".to_vec();
+        huge_hdr.resize(MAX_HTTP_HEADER_BYTES + 2048, b'A');
+        let resp_431 = send_single_raw(addr, &huge_hdr);
+        assert!(
+            resp_431.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "expected 431 for oversized headers, got: {resp_431:?}"
+        );
+
+        // All reader slots must be cleanly released and healthy requests still succeed.
+        wait_for_in_flight(&server, 0, Duration::from_secs(1));
+        let valid_body = build_live_payload("de_nuke", 1, 0, 0, Some(1000));
+        let resp_ok = send_single_raw(addr, &build_post(&valid_body));
+        assert!(resp_ok.starts_with("HTTP/1.1 200 OK"));
+        assert!(matches!(
+            server.status(),
+            Cs2GsiStatus::Connected { ref map, round: 2, .. } if map == "Nuke"
+        ));
+
+        server.stop(false);
+    }
+
+    #[test]
+    fn full_16_slot_saturation_rejects_excess_and_shuts_down_promptly() {
+        let (_now_secs, clock) = test_clock(100);
+        // Full production 16-slot pool with a 30s read deadline so shutdown MUST actively interrupt
+        // all 16 stalled/trickle workers rather than waiting for timeouts.
+        let server = Cs2GsiServer::start_with_limits(
+            test_cfg(),
+            60,
+            clock,
+            MAX_CONCURRENT_READERS,
+            Duration::from_secs(30),
+        );
+        let addr = server.local_addr().expect("ephemeral port bound");
+
+        let trickle_done = Arc::new(AtomicBool::new(false));
+        let mut stalled = Vec::with_capacity(12);
+        for _ in 0..12 {
+            stalled.push(open_partial_client(addr));
+        }
+
+        let mut trickle_handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let mut s = TcpStream::connect(addr).expect("connect trickle client");
+            let _ = s.set_nodelay(true);
+            s.write_all(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4096\r\n\r\n")
+                .expect("write trickle headers");
+            let done_c = Arc::clone(&trickle_done);
+            trickle_handles.push(thread::spawn(move || {
+                while !done_c.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(25));
+                    if s.write_all(b" ").is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        wait_for_in_flight(&server, MAX_CONCURRENT_READERS, Duration::from_secs(2));
+        assert_eq!(server.spawned_workers(), MAX_CONCURRENT_READERS);
+
+        // Excess connections beyond all 16 busy slots must get immediate 503 rejections.
+        let probe_req = build_post(&build_live_payload("de_mirage", 1, 0, 0, Some(1000)));
+        for _ in 0..2 {
+            let resp = send_single_raw(addr, &probe_req);
+            assert!(
+                resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+                "expected 503 at 16-slot saturation, got: {resp:?}"
+            );
+        }
+
+        let pool_ref = Arc::clone(server.pool.as_ref().expect("pool initialized"));
+        let t0 = Instant::now();
+        server.stop(false);
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "server.stop() hung under full 16-slot saturation ({elapsed:?})"
+        );
+        assert_eq!(
+            pool_ref.spawned_workers(),
+            0,
+            "all 16 reader workers must exit and drop their lifetime guard before stop() returns"
+        );
+        assert_eq!(pool_ref.in_flight(), 0);
+
+        trickle_done.store(true, Ordering::Relaxed);
+        drop(stalled);
+        for h in trickle_handles {
+            let _ = h.join();
+        }
+    }
+
+    #[test]
+    fn overlapping_concurrent_valid_gsi_burst_never_corrupts_tracker_state() {
+        let (now_secs, clock) = test_clock(300);
+        let server = Cs2GsiServer::start(test_cfg(), 60, clock, false);
+        let addr = server.local_addr().expect("ephemeral port bound");
+
+        // 1. Seed round 3 (0-based round=2), 0 kills, timestamp=1000.
+        let base_req = build_post(&build_live_payload("de_mirage", 2, 0, 0, Some(1000)));
+        assert!(send_single_raw(addr, &base_req).starts_with("HTTP/1.1 200 OK"));
+        assert!(server.drain_directives().is_empty());
+
+        // 2. Open an earlier connection (accept_seq A) carrying kill=1 (ts=1001) and pause mid-body.
+        let stale_req = build_post(&build_live_payload("de_mirage", 2, 1, 1, Some(1001)));
+        let split = stale_req.len() - 16;
+        let mut stale_stream = TcpStream::connect(addr).expect("connect stale client");
+        let _ = stale_stream.set_nodelay(true);
+        stale_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stale_stream.write_all(&stale_req[..split]).unwrap();
+        stale_stream.flush().unwrap();
+        wait_for_in_flight(&server, 1, Duration::from_secs(1));
+
+        // 3. While A is still in flight, send a newer connection (accept_seq B) with kill=2 (ts=1002).
+        now_secs.store(305, Ordering::SeqCst);
+        let newer_req = build_post(&build_live_payload("de_mirage", 2, 2, 2, Some(1002)));
+        assert!(send_single_raw(addr, &newer_req).starts_with("HTTP/1.1 200 OK"));
+        let dirs_b = server.drain_directives();
+        assert_eq!(
+            dirs_b.len(),
+            2,
+            "newer kill=2 snapshot should emit bookmark + clip"
+        );
+
+        // 4. Finish sending the stale earlier connection A (kill=1, ts=1001).
+        stale_stream.write_all(&stale_req[split..]).unwrap();
+        stale_stream.flush().unwrap();
+        let mut resp_stale = String::new();
+        let _ = stale_stream.read_to_string(&mut resp_stale);
+        assert!(resp_stale.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            server.drain_directives().is_empty(),
+            "stale out-of-order snapshot must not emit directives"
+        );
+
+        // 5. Send a heartbeat with kill=2 (ts=1003): if stale A had rewound prev_round_kills to 1,
+        // this heartbeat would falsely emit a duplicate kill!
+        now_secs.store(306, Ordering::SeqCst);
+        let hb_req = build_post(&build_live_payload("de_mirage", 2, 2, 2, Some(1003)));
+        assert!(send_single_raw(addr, &hb_req).starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            server.drain_directives().is_empty(),
+            "heartbeat after stale overlap must not emit duplicate kill directives"
+        );
+
+        // 6. Also verify an older provider.timestamp arriving on a NEWER TCP connection is dropped
+        // (e.g., if two client connections raced during connect() before accept()).
+        let late_older_ts = build_post(&build_live_payload("de_mirage", 1, 0, 0, Some(999)));
+        assert!(send_single_raw(addr, &late_older_ts).starts_with("HTTP/1.1 200 OK"));
+        assert!(matches!(
+            server.status(),
+            Cs2GsiStatus::Connected { ref map, round: 3, .. } if map == "Mirage"
+        ));
+
+        // 7. Concurrent burst of 12 valid authenticated POSTs across threads on round 4 (0-based 3).
+        now_secs.store(320, Ordering::SeqCst);
+        let burst_n = 12usize;
+        let barrier = Arc::new(Barrier::new(burst_n));
+        let mut handles = Vec::with_capacity(burst_n);
+        for i in 0..burst_n {
+            let b = Arc::clone(&barrier);
+            let kills = (i / 3) as u32; // 0..=3 within round 4
+            let ts = 1010 + i as u64;
+            let req = build_post(&build_live_payload(
+                "de_mirage",
+                3,
+                kills,
+                2 + kills,
+                Some(ts),
+            ));
+            handles.push(thread::spawn(move || {
+                b.wait();
+                send_single_raw(addr, &req)
+            }));
+        }
+        for h in handles {
+            let resp = h.join().expect("burst worker thread");
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK"),
+                "expected 200 OK in concurrent burst, got: {resp:?}"
+            );
+        }
+
+        wait_for_in_flight(&server, 0, Duration::from_secs(1));
+        assert!(matches!(
+            server.status(),
+            Cs2GsiStatus::Connected { ref map, round: 4, .. } if map == "Mirage"
+        ));
+        let burst_dirs = server.drain_directives();
+        let bookmark_count = burst_dirs
+            .iter()
+            .filter(|d| matches!(d, Cs2AutoClipDirective::AddBookmark { .. }))
+            .count();
+        assert!(
+            bookmark_count <= 3,
+            "monotonic timestamp + accept_seq guard must prevent duplicate kill bookmarks (got {bookmark_count})"
         );
 
         server.stop(false);

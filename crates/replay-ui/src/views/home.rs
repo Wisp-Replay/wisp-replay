@@ -884,7 +884,7 @@ impl ControlApp {
     }
 
     pub(crate) fn ensure_home_telemetry_cache(&mut self, now: SystemTime) -> &CachedHomeTelemetry {
-        let clips_meta_rev = self.library_meta_rev.get();
+        let clips_meta_rev = self.library_meta.rev();
         let clips_len = self.clips.len();
         let unix_hour = system_time_unix_hour(now);
         let cache_hit = self.home_telemetry_cache.as_ref().is_some_and(|c| {

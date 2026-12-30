@@ -1082,6 +1082,70 @@ fn looks_like_basic_auth_credential(tok: &str) -> bool {
             .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
 }
 
+/// Returns `true` iff `tok` is an exact, closed `[REDACTED]` or `[REDACTED_<TAG>]`
+/// placeholder containing only uppercase ASCII letters, digits, and underscores in `<TAG>`
+/// (no whitespace, newlines, delimiters, or trailing suffix chars after `]`).
+#[inline]
+fn is_redacted_placeholder(tok: &str) -> bool {
+    let Some(inner) = tok
+        .strip_prefix("[REDACTED")
+        .and_then(|s| s.strip_suffix(']'))
+    else {
+        return false;
+    };
+    if inner.is_empty() {
+        return true;
+    }
+    let Some(tag) = inner.strip_prefix('_') else {
+        return false;
+    };
+    !tag.is_empty()
+        && tag.len() <= 48
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && tag.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+#[inline]
+fn is_bearer_token_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b'}' | b']' | b')')
+}
+
+#[inline]
+fn is_named_secret_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'&' | b',' | b'}' | b']' | b';' | b')')
+}
+
+/// Scan a bounded unquoted value span starting at `start` up to the first delimiter byte.
+/// Balanced `[`..`]` pairs opened inside the value are included as part of the value so both
+/// valid `[REDACTED...]` placeholders and concatenated suffixes like `[REDACTED]real_secret_tail`
+/// are captured in full without consuming an enclosing outer `]`, while ALWAYS stopping at
+/// whitespace, newlines, or any other delimiter.
+#[inline]
+fn scan_unquoted_value_end(bytes: &[u8], start: usize, is_delim: fn(u8) -> bool) -> usize {
+    let mut end = start;
+    let mut bracket_depth = 0_usize;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b == b'[' {
+            bracket_depth += 1;
+            end += 1;
+            continue;
+        }
+        if b == b']' && bracket_depth > 0 {
+            bracket_depth -= 1;
+            end += 1;
+            continue;
+        }
+        if is_delim(b) {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
 enum BearerOrBasicMatch {
     SkipClean(usize),
     Redact {
@@ -1116,23 +1180,17 @@ fn try_match_bearer_or_basic(input: &str, bytes: &[u8], i: usize) -> Option<Bear
     while tok_start < bytes.len() && (bytes[tok_start] == b' ' || bytes[tok_start] == b'\t') {
         tok_start += 1;
     }
-    // Keep scrubbing idempotent: never re-redact an existing `[REDACTED...]` placeholder.
-    if input[tok_start..].starts_with("[REDACTED")
-        && let Some(close_rel) = input[tok_start..].find(']')
-    {
-        return Some(BearerOrBasicMatch::SkipClean(tok_start + close_rel + 1));
-    }
-    let mut tok_end = tok_start;
-    while tok_end < bytes.len()
-        && !bytes[tok_end].is_ascii_whitespace()
-        && !matches!(bytes[tok_end], b'"' | b'\'' | b',' | b'}' | b']' | b')')
-    {
-        tok_end += 1;
-    }
+    let tok_end = scan_unquoted_value_end(bytes, tok_start, is_bearer_token_delim);
     if tok_end == tok_start {
         return None;
     }
     let tok = &input[tok_start..tok_end];
+    // Keep scrubbing idempotent ONLY for exact, closed `[REDACTED...]` placeholders
+    // immediately terminated by EOF or a bearer delimiter (never crossing whitespace/newlines
+    // or skipping concatenated suffix chars like `[REDACTED]real_secret_tail`).
+    if is_redacted_placeholder(tok) {
+        return Some(BearerOrBasicMatch::SkipClean(tok_end));
+    }
     if scheme_len == 6 {
         // Always redact `Bearer <token>` fail-closed; preserve specific Wisp token placeholder
         // when the Bearer token itself is a pure `wisp_at_*` / `wisp_rt_*` token.
@@ -1153,9 +1211,13 @@ fn try_match_bearer_or_basic(input: &str, bytes: &[u8], i: usize) -> Option<Bear
             replacement,
         });
     }
-    // Redact `Basic <cred>` when under an explicit auth header or matching RFC 7617 Base64
-    // credential shape; preserve benign names like `Microsoft Basic Render Driver`.
-    if has_explicit_auth_header_prefix(&input[..i]) || looks_like_basic_auth_credential(tok) {
+    // Redact `Basic <cred>` when under an explicit auth header, matching RFC 7617 Base64
+    // credential shape, or carrying a malformed/suffixed `[REDACTED...` prefix; preserve benign
+    // names like `Microsoft Basic Render Driver`.
+    if has_explicit_auth_header_prefix(&input[..i])
+        || looks_like_basic_auth_credential(tok)
+        || tok.starts_with("[REDACTED")
+    {
         return Some(BearerOrBasicMatch::Redact {
             val_start: tok_start,
             val_end: tok_end,
@@ -1340,7 +1402,7 @@ fn try_match_named_secret_field(input: &str, bytes: &[u8], i: usize) -> Option<N
         let quote = bytes[j];
         j += 1;
         let val_start = j;
-        while j < bytes.len() && bytes[j] != quote && bytes[j] != b'\n' {
+        while j < bytes.len() && bytes[j] != quote && bytes[j] != b'\n' && bytes[j] != b'\r' {
             j += 1;
         }
         if j > val_start {
@@ -1349,7 +1411,7 @@ fn try_match_named_secret_field(input: &str, bytes: &[u8], i: usize) -> Option<N
             } else {
                 j
             };
-            if &input[val_start..j] == "[REDACTED]" {
+            if is_redacted_placeholder(&input[val_start..j]) {
                 return Some(NamedSecretMatch::SkipClean(advance_to));
             }
             return Some(NamedSecretMatch::Redact {
@@ -1362,22 +1424,15 @@ fn try_match_named_secret_field(input: &str, bytes: &[u8], i: usize) -> Option<N
     }
 
     let val_start = j;
-    if input[val_start..].starts_with("[REDACTED")
-        && let Some(close_rel) = input[val_start..].find(']')
-    {
-        return Some(NamedSecretMatch::SkipClean(val_start + close_rel + 1));
-    }
-    while j < bytes.len()
-        && !bytes[j].is_ascii_whitespace()
-        && !matches!(bytes[j], b'&' | b',' | b'}' | b']' | b';' | b')')
-    {
-        j += 1;
-    }
-    if j > val_start {
+    let val_end = scan_unquoted_value_end(bytes, val_start, is_named_secret_delim);
+    if val_end > val_start {
+        if is_redacted_placeholder(&input[val_start..val_end]) {
+            return Some(NamedSecretMatch::SkipClean(val_end));
+        }
         return Some(NamedSecretMatch::Redact {
             val_start,
-            val_end: j,
-            advance_to: j,
+            val_end,
+            advance_to: val_end,
         });
     }
     None
@@ -1496,6 +1551,15 @@ fn open_shared_append_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+fn open_shared_truncate_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .share_mode(LOG_FILE_SHARE_MODE)
+        .open(path)
+}
+
 fn query_handle_file_info(file: &File) -> io::Result<(u64, u32)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `file.as_raw_handle()` is a valid open Win32 file handle for the duration of this call.
@@ -1534,7 +1598,7 @@ impl BoundedRotatingLogFile {
             let _xproc = mutex.lock(LOG_MUTEX_WAIT_MS)?;
             let current_bytes = fs::metadata(&active_path).map_or(0, |m| m.len());
             if current_bytes > max_bytes {
-                rotate_or_truncate(&active_path, &prev_path, max_bytes);
+                rotate_or_truncate(&active_path, &prev_path, max_bytes)?;
                 if let Some(ref g) = generation {
                     let _ = g.bump();
                 }
@@ -1595,16 +1659,22 @@ impl BoundedRotatingLogFile {
         if current_bytes.saturating_add(payload.len() as u64) > self.max_bytes {
             // Close our own handle before rotating so rename never contends with ourselves.
             self.file = None;
-            rotate_or_truncate(&self.active_path, &self.prev_path, self.max_bytes);
+            rotate_or_truncate(&self.active_path, &self.prev_path, self.max_bytes)?;
             let next_gen = self
                 .generation
                 .as_ref()
                 .map_or(self.observed_gen.wrapping_add(1), SharedLogGeneration::bump);
-            let mut fresh = open_shared_append_file(&self.active_path)?;
-            fresh.write_all(payload)?;
-            fresh.flush()?;
-            self.file = Some(fresh);
             self.observed_gen = next_gen;
+            // Reopen with `truncate(true)` (fail-closed) while preserving `FILE_SHARE_DELETE`
+            // so a failed rotation/truncation can never silently append past `max_bytes`.
+            {
+                let mut fresh = open_shared_truncate_file(&self.active_path)?;
+                fresh.write_all(payload)?;
+                fresh.flush()?;
+            }
+            // Re-establish the persistent `FILE_APPEND_DATA` handle for subsequent writes so
+            // sibling processes sharing `active_path` always append atomically at EOF.
+            self.file = Some(open_shared_append_file(&self.active_path)?);
             return Ok(());
         }
 
@@ -1618,7 +1688,7 @@ impl BoundedRotatingLogFile {
     }
 }
 
-fn rotate_or_truncate(active_path: &Path, prev_path: &Path, max_bytes: u64) {
+fn rotate_or_truncate(active_path: &Path, prev_path: &Path, max_bytes: u64) -> io::Result<()> {
     // If the active file itself somehow exceeded `max_bytes` before rotation (e.g. legacy file),
     // clamp what lands in `prev_path` to its last `max_bytes` UTF-8-safe tail.
     let active_len = fs::metadata(active_path).map_or(0, |m| m.len());
@@ -1634,42 +1704,27 @@ fn rotate_or_truncate(active_path: &Path, prev_path: &Path, max_bytes: u64) {
                 if let Ok(n) = src.read(&mut buf) {
                     buf.truncate(n);
                     let tail = utf8_tail_slice(&buf, max_bytes as usize);
-                    if let Ok(mut dst) = OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .share_mode(LOG_FILE_SHARE_MODE)
-                        .open(prev_path)
-                    {
+                    if let Ok(mut dst) = open_shared_truncate_file(prev_path) {
                         let _ = dst.write_all(tail);
                         let _ = dst.flush();
                     }
                 }
             }
         }
-        let _ = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .share_mode(LOG_FILE_SHARE_MODE)
-            .open(active_path);
-        return;
+        let _ = open_shared_truncate_file(active_path)?;
+        return Ok(());
     }
 
     // Prefer atomic POSIX-semantics rename directly over `prev_path` (works on Windows 10/11 NTFS
     // even if a sibling process still holds a `FILE_SHARE_DELETE` handle to the prior `prev_path`).
     if fs::rename(active_path, prev_path).is_ok() {
-        return;
+        return Ok(());
     }
     let _ = fs::remove_file(prev_path);
     if fs::rename(active_path, prev_path).is_err() {
-        let _ = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .share_mode(LOG_FILE_SHARE_MODE)
-            .open(active_path);
+        let _ = open_shared_truncate_file(active_path)?;
     }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -2576,5 +2631,252 @@ mod tests {
                 "second scrub pass must be zero-alloc Cow::Borrowed for `{actual}`"
             );
         }
+    }
+
+    #[test]
+    fn unclosed_and_suffixed_redacted_placeholders_never_blind_scrubbers_or_leak_tails() {
+        // 1. Unclosed `token=[REDACTED` and `Bearer [REDACTED` (plus `Basic [REDACTED` and quoted
+        //    variants) followed on a later line by secrets, paths, emails, UUIDs, and a later
+        //    `[section]` or `]` MUST still redact EVERY secret/path on subsequent lines and fields.
+        let unclosed_cases = [
+            concat!(
+                "token=[REDACTED\n",
+                "path=C:\\Users\\AliceSecret\\AppData\\Local\\Wisp\\cfg.toml\n",
+                "access=wisp_at_leakToken12345 email=alice.leaked@example.com ",
+                "id=a504de2a-5aac-5b1c-968a-be06b31dca02\n",
+                "Authorization: Bearer subsequent_bearer_secret_77\n",
+                "[section]\n",
+            ),
+            concat!(
+                "Authorization: Bearer [REDACTED\n",
+                "path=C:\\Users\\AliceSecret\\Videos\\clip.mp4\n",
+                "refresh=wisp_rt_leakRefresh67890 mail=alice.leaked@example.com ",
+                "puuid_val=a504de2a-5aac-5b1c-968a-be06b31dca02\n",
+                "trailing_bracket]\n",
+            ),
+            concat!(
+                "Authorization: Basic [REDACTED\n",
+                "path=C:\\Users\\AliceSecret\\Documents\\notes.txt ",
+                "wisp_at_leakToken12345 alice.leaked@example.com ",
+                "a504de2a-5aac-5b1c-968a-be06b31dca02 ]\n",
+            ),
+            concat!(
+                "{\"token\":\"[REDACTED\r\n",
+                "path=C:\\Users\\AliceSecret\\Desktop\\dump.log ",
+                "wisp_at_leakToken12345 alice.leaked@example.com ",
+                "a504de2a-5aac-5b1c-968a-be06b31dca02 [section]\n",
+            ),
+            concat!(
+                "{\"token\":\"[REDACTED\",\"path\":\"C:\\\\Users\\\\AliceSecret\\\\wisp.toml\",",
+                "\"tok\":\"wisp_at_leakToken12345\",\"mail\":\"alice.leaked@example.com\",",
+                "\"sub\":\"a504de2a-5aac-5b1c-968a-be06b31dca02\",\"tag\":\"[ok]\"}",
+            ),
+            concat!(
+                "token=[REDACTED path=C:\\Users\\AliceSecret\\a.txt ",
+                "wisp_at_leakToken12345 alice.leaked@example.com ",
+                "a504de2a-5aac-5b1c-968a-be06b31dca02 [end]",
+            ),
+            concat!(
+                "Bearer [REDACTED path=C:\\Users\\AliceSecret\\a.txt ",
+                "wisp_at_leakToken12345 alice.leaked@example.com ",
+                "a504de2a-5aac-5b1c-968a-be06b31dca02 ]",
+            ),
+        ];
+
+        for sample in unclosed_cases {
+            let cleaned = scrub_sensitive_text(sample);
+            for leaked in [
+                "AliceSecret",
+                "wisp_at_leakToken12345",
+                "wisp_rt_leakRefresh67890",
+                "alice.leaked@example.com",
+                "a504de2a-5aac-5b1c-968a-be06b31dca02",
+                "subsequent_bearer_secret_77",
+            ] {
+                assert!(
+                    !cleaned.contains(leaked),
+                    "unclosed `[REDACTED` blinded scrubber and leaked `{leaked}`:\ninput:\n{sample}\ncleaned:\n{cleaned}"
+                );
+            }
+            assert!(
+                cleaned.contains("%USERPROFILE%"),
+                "Windows user profile path must still be normalized:\n{cleaned}"
+            );
+            assert!(
+                cleaned.contains("[REDACTED_EMAIL]"),
+                "email must still be redacted:\n{cleaned}"
+            );
+            assert!(
+                cleaned.contains("[REDACTED_PUUID]"),
+                "UUID must still be redacted:\n{cleaned}"
+            );
+            let second = scrub_sensitive_text_cow(&cleaned);
+            assert_eq!(second.as_ref(), cleaned, "second pass must be idempotent");
+            assert!(
+                matches!(second, Cow::Borrowed(_)),
+                "second pass on scrubbed output must be zero-alloc Cow::Borrowed: {cleaned}"
+            );
+        }
+
+        // 2. Concatenated suffixes after `]` MUST be redacted (never skipped at the first `]`).
+        let suffix_cases: &[(&str, &str)] = &[
+            ("token=[REDACTED]real_secret_tail", "token=[REDACTED]"),
+            (
+                "token=[REDACTED]real_secret_tail, other=ok",
+                "token=[REDACTED], other=ok",
+            ),
+            (
+                "token=[REDACTED_TOKEN]real_secret_tail&ok=1",
+                "token=[REDACTED]&ok=1",
+            ),
+            (
+                "token=[REDACTED][REDACTED]real_secret_tail",
+                "token=[REDACTED]",
+            ),
+            (
+                "Authorization: Bearer [REDACTED]real_secret_tail",
+                "Authorization: Bearer [REDACTED]",
+            ),
+            (
+                "Bearer [REDACTED_TOKEN]real_secret_tail, ok=1",
+                "Bearer [REDACTED], ok=1",
+            ),
+            (
+                "Authorization: Basic [REDACTED]real_secret_tail",
+                "Authorization: Basic [REDACTED]",
+            ),
+            ("Basic [REDACTED]real_secret_tail", "Basic [REDACTED]"),
+            (
+                r#"{"token":"[REDACTED]real_secret_tail","ok":true}"#,
+                r#"{"token":"[REDACTED]","ok":true}"#,
+            ),
+            (
+                "[log token=[REDACTED]real_secret_tail]",
+                "[log token=[REDACTED]]",
+            ),
+            (
+                "[log Bearer [REDACTED]real_secret_tail]",
+                "[log Bearer [REDACTED]]",
+            ),
+        ];
+        for &(input, expected) in suffix_cases {
+            let cleaned = scrub_sensitive_text(input);
+            assert!(
+                !cleaned.contains("real_secret_tail"),
+                "concatenated suffix leaked for `{input}` -> `{cleaned}`"
+            );
+            assert_eq!(
+                cleaned, expected,
+                "unexpected redaction for suffixed placeholder `{input}`"
+            );
+            let second = scrub_sensitive_text_cow(&cleaned);
+            assert_eq!(second.as_ref(), cleaned);
+            assert!(
+                matches!(second, Cow::Borrowed(_)),
+                "second pass must be zero-alloc Cow::Borrowed for `{cleaned}`"
+            );
+        }
+
+        // 3. Valid closed placeholders remain strictly idempotent with zero heap allocations.
+        let valid_placeholders = [
+            "token=[REDACTED]",
+            "token=[REDACTED_TOKEN]",
+            "Bearer [REDACTED_TOKEN]",
+            "Bearer [REDACTED_WISP_ACCESS_TOKEN]",
+            "Authorization: Bearer [REDACTED]",
+            "Authorization: Basic [REDACTED]",
+            "token=[REDACTED], other=ok",
+            "token=[REDACTED]&other=ok",
+            "[log token=[REDACTED]]",
+            "[log Bearer [REDACTED_TOKEN]]",
+            r#"{"token":"[REDACTED]","access_token":"[REDACTED_WISP_ACCESS_TOKEN]","auth_token":"[REDACTED_TOKEN]"}"#,
+            "hdr=\"Bearer [REDACTED_TOKEN]\"",
+        ];
+        for valid in valid_placeholders {
+            let cow = scrub_sensitive_text_cow(valid);
+            assert!(
+                matches!(cow, Cow::Borrowed(_)),
+                "valid closed placeholder `{valid}` must stay zero-alloc Cow::Borrowed, got `{cow}`"
+            );
+            assert_eq!(cow.as_ref(), valid);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn rotation_truncation_failure_fails_closed_without_exceeding_max_bytes() {
+        let tmp = std::env::temp_dir().join(format!("wisp_rot_failclosed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let active = tmp.join("wisp.log");
+        let prev_dir = tmp.join("wisp.prev.log");
+        // Make `prev_path` a directory so `fs::rename(active, prev)` and `remove_file(prev)` fail,
+        // forcing the in-place truncation fallback path.
+        fs::create_dir_all(&prev_dir).unwrap();
+
+        let cap = 128_u64;
+        let mut log = BoundedRotatingLogFile::open(active.clone(), prev_dir.clone(), cap).unwrap();
+        let initial =
+            b"INFO baseline_entry_padding_0123456789abcdefghijklmnopqrstuvwxyz_0123456789\n";
+        assert!(initial.len() as u64 <= cap);
+        log.write_bounded(initial).unwrap();
+        assert_eq!(fs::metadata(&active).unwrap().len(), initial.len() as u64);
+
+        // 1. When rename fails (`prev_path` is a dir) AND truncation succeeds, `active_path`
+        //    is truncated cleanly and stays strictly within `cap`.
+        let next_line =
+            b"INFO truncated_in_place_0123456789abcdefghijklmnopqrstuvwxyz_0123456789\n";
+        log.write_bounded(next_line).unwrap();
+        assert_eq!(fs::read(&active).unwrap(), next_line);
+        assert!(fs::metadata(&active).unwrap().len() <= cap);
+
+        // 2. When BOTH rename (`prev_path` is a dir) AND truncation (`active_path` is read-only)
+        //    fail, `write_bounded` MUST fail closed and NEVER append past `cap`.
+        let mut perms = fs::metadata(&active).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&active, perms).unwrap();
+
+        let overflow = b"INFO must_fail_closed_0123456789abcdefghijklmnopqrstuvwxyz_0123456789\n";
+        let err = log
+            .write_bounded(overflow)
+            .expect_err("rotation must fail closed when both rename and truncation fail");
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::Other
+            ),
+            "unexpected error kind on fail-closed rotation: {err:?}"
+        );
+        assert_eq!(
+            fs::read(&active).unwrap(),
+            next_line,
+            "failed rotation must not append past max_bytes"
+        );
+        assert!(fs::metadata(&active).unwrap().len() <= cap);
+
+        // 3. Startup `open()` on an oversized, non-truncatable active file must also fail closed.
+        let mut rw = fs::metadata(&active).unwrap().permissions();
+        rw.set_readonly(false);
+        fs::set_permissions(&active, rw).unwrap();
+        fs::write(&active, vec![b'A'; (cap as usize) * 2]).unwrap();
+        let mut ro2 = fs::metadata(&active).unwrap().permissions();
+        ro2.set_readonly(true);
+        fs::set_permissions(&active, ro2).unwrap();
+
+        let open_err = BoundedRotatingLogFile::open(active.clone(), prev_dir.clone(), cap)
+            .err()
+            .expect("open() must fail closed if oversized active log cannot be truncated");
+        assert!(matches!(
+            open_err.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::Other
+        ));
+
+        // Restore write permission so temp directory cleanup succeeds cleanly.
+        let mut cleanup_perms = fs::metadata(&active).unwrap().permissions();
+        cleanup_perms.set_readonly(false);
+        fs::set_permissions(&active, cleanup_perms).unwrap();
+        drop(log);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

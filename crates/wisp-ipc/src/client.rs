@@ -43,6 +43,31 @@ fn is_retryable_disconnect(err: &std::io::Error) -> bool {
     )
 }
 
+/// Returns `true` only for RPCs that are safe to re-send automatically after bytes have already
+/// been written to a reused socket. Non-idempotent mutating RPCs (`TriggerManualClip`,
+/// `OpenClipAt`, `LaunchCompanion`, `ReportReady`, `SubscribeEvents`) must never be re-sent
+/// post-write because the daemon may have already executed the side effect before the connection
+/// dropped.
+const fn is_idempotent_rpc(request: &CompanionRequest) -> bool {
+    match request {
+        CompanionRequest::Hello { .. }
+        | CompanionRequest::Ping
+        | CompanionRequest::ListClips { .. }
+        | CompanionRequest::GetClipMeta { .. }
+        | CompanionRequest::PublishPlayhead { .. } => true,
+        CompanionRequest::ReportReady { .. }
+        | CompanionRequest::SubscribeEvents { .. }
+        | CompanionRequest::OpenClipAt { .. }
+        | CompanionRequest::TriggerManualClip { .. }
+        | CompanionRequest::LaunchCompanion { .. } => false,
+    }
+}
+
+struct ExchangeError {
+    err: IpcError,
+    bytes_written: bool,
+}
+
 fn unwrap_error_response(resp: CompanionResponse) -> Result<CompanionResponse, IpcError> {
     if let CompanionResponse::Error { code, message } = resp {
         return Err(IpcError::Protocol { code, message });
@@ -160,7 +185,9 @@ impl CompanionClient {
     }
 
     /// Open a persistent authenticated RPC session that reuses one `TCP_NODELAY` connection
-    /// across multiple sequential requests and transparently reconnects after EOF/server restart.
+    /// across multiple sequential requests. Idempotent RPCs transparently reconnect once on
+    /// EOF/reset; mutating RPCs reconnect only before bytes are written if the cached stream is
+    /// already known-closed.
     pub fn connect_session(&self) -> Result<CompanionSession, IpcError> {
         CompanionSession::connect(self.addr, self.token.clone(), self.timeout)
     }
@@ -324,7 +351,14 @@ impl CompanionClient {
 }
 
 /// Persistent authenticated loopback RPC session that reuses a single `TCP_NODELAY` connection
-/// across sequential requests and transparently reconnects once on EOF/reset.
+/// across sequential requests.
+///
+/// Post-write automatic reconnect-and-retry on EOF/reset is restricted strictly to idempotent RPCs
+/// (`Hello`, `Ping`, `ListClips`, `GetClipMeta`, `PublishPlayhead`). Non-idempotent mutating RPCs
+/// (`TriggerManualClip`, `OpenClipAt`, `LaunchCompanion`, `ReportReady`) probe the cached stream
+/// before writing and only reconnect if the cached stream is already known-closed or fails before
+/// any bytes are written; once bytes have been written, a socket drop clears the cached stream and
+/// returns the error cleanly without risking duplicate execution.
 #[derive(Debug)]
 pub struct CompanionSession {
     addr: SocketAddr,
@@ -354,20 +388,91 @@ impl CompanionSession {
         Ok(())
     }
 
-    fn exchange_once(&mut self, encoded_frame: &[u8]) -> Result<CompanionResponse, IpcError> {
+    /// Non-blocking pre-write probe used before non-idempotent RPCs: if the peer has already
+    /// closed or reset the cached socket, drop it before writing any bytes so a fresh connection
+    /// is opened cleanly.
+    fn drop_cached_stream_if_closed(&mut self) {
+        let should_drop = {
+            let Some(reader) = self.reader.as_ref() else {
+                return;
+            };
+            if !reader.buffer().is_empty() {
+                return;
+            }
+            let stream = reader.get_ref();
+            if stream.set_nonblocking(true).is_err() {
+                true
+            } else {
+                let mut byte = [0_u8; 1];
+                let closed = match stream.peek(&mut byte) {
+                    Ok(0) => true,
+                    Ok(_) => false,
+                    Err(err)
+                        if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                    {
+                        false
+                    }
+                    Err(_) => true,
+                };
+                if stream.set_nonblocking(false).is_err() {
+                    true
+                } else {
+                    closed
+                }
+            }
+        };
+        if should_drop {
+            self.reader = None;
+        }
+    }
+
+    fn exchange_once(&mut self, encoded_frame: &[u8]) -> Result<CompanionResponse, ExchangeError> {
         let reader = match self.reader.as_mut() {
             Some(r) => r,
             None => {
-                let stream = connect_stream(self.addr, self.timeout)?;
+                let stream =
+                    connect_stream(self.addr, self.timeout).map_err(|err| ExchangeError {
+                        err,
+                        bytes_written: false,
+                    })?;
                 self.reader
                     .insert(BufReader::with_capacity(RPC_READ_BUF_BYTES, stream))
             }
         };
-        let send_and_recv = (|| -> Result<CompanionResponse, IpcError> {
+        let send_and_recv = (|| -> Result<CompanionResponse, ExchangeError> {
             let writer = reader.get_mut();
-            writer.write_all(encoded_frame)?;
-            writer.flush()?;
-            read_json_frame(reader)
+            let mut written = 0_usize;
+            while written < encoded_frame.len() {
+                match writer.write(&encoded_frame[written..]) {
+                    Ok(0) => {
+                        return Err(ExchangeError {
+                            err: IpcError::Io(std::io::Error::new(
+                                ErrorKind::WriteZero,
+                                "failed to write whole companion IPC frame",
+                            )),
+                            bytes_written: written > 0,
+                        });
+                    }
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        return Err(ExchangeError {
+                            err: IpcError::Io(err),
+                            bytes_written: written > 0,
+                        });
+                    }
+                }
+            }
+            if let Err(err) = writer.flush() {
+                return Err(ExchangeError {
+                    err: IpcError::Io(err),
+                    bytes_written: true,
+                });
+            }
+            read_json_frame(reader).map_err(|err| ExchangeError {
+                err,
+                bytes_written: true,
+            })
         })();
 
         match send_and_recv {
@@ -375,7 +480,7 @@ impl CompanionSession {
                 if matches!(
                     resp,
                     CompanionResponse::Error {
-                        code: ErrorCode::Unauthorized,
+                        code: ErrorCode::Unauthorized | ErrorCode::Busy,
                         ..
                     }
                 ) {
@@ -383,30 +488,48 @@ impl CompanionSession {
                 }
                 Ok(resp)
             }
-            Err(err) => {
+            Err(exchange_err) => {
                 self.reader = None;
-                Err(err)
+                Err(exchange_err)
             }
         }
     }
 
     /// Execute one authenticated request-response exchange, reusing the open TCP connection when
-    /// available and transparently reconnecting once if a reused connection hits EOF/reset.
+    /// available.
+    ///
+    /// Automatically reconnects and retries once on EOF/reset for idempotent RPCs (`Hello`,
+    /// `Ping`, `ListClips`, `GetClipMeta`, `PublishPlayhead`). For non-idempotent mutating RPCs
+    /// (`TriggerManualClip`, `OpenClipAt`, `LaunchCompanion`, `ReportReady`), only reconnects
+    /// before bytes are written when the cached stream is already known-closed; if the socket
+    /// drops after bytes were written, the cached stream is cleared and the error is returned
+    /// without re-sending.
     pub fn request(&mut self, request: CompanionRequest) -> Result<CompanionResponse, IpcError> {
+        let idempotent = is_idempotent_rpc(&request);
         let env = CompanionEnvelopeReq {
             token: self.token.clone(),
             request,
         };
         let encoded_frame = encode_json_frame(&env)?;
+
+        if !idempotent {
+            self.drop_cached_stream_if_closed();
+        }
         let was_reused = self.reader.is_some();
 
         match self.exchange_once(&encoded_frame) {
             Ok(resp) => unwrap_error_response(resp),
-            Err(IpcError::Io(ref io_err)) if was_reused && is_retryable_disconnect(io_err) => {
-                let resp = self.exchange_once(&encoded_frame)?;
+            Err(ExchangeError {
+                err: IpcError::Io(ref io_err),
+                bytes_written,
+            }) if was_reused
+                && is_retryable_disconnect(io_err)
+                && (idempotent || !bytes_written) =>
+            {
+                let resp = self.exchange_once(&encoded_frame).map_err(|e| e.err)?;
                 unwrap_error_response(resp)
             }
-            Err(err) => Err(err),
+            Err(ExchangeError { err, .. }) => Err(err),
         }
     }
 

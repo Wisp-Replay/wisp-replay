@@ -6,14 +6,13 @@
 //! and generic extension manifest discovery (`%LOCALAPPDATA%\Wisp\extensions\<id>.json`) with
 //! zero hardcoded proprietary references.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::io::{BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -54,19 +53,219 @@ const SUBSCRIBER_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 /// Idle read timeout for persistent authenticated RPC connections.
 const RPC_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Bounded socket read slice on persistent RPC connections so `CompanionServerGuard::stop()`
+/// unblocks idle handler threads promptly on Windows (where `shutdown()` does not interrupt an
+/// in-progress blocking `recv()`), while still honoring `RPC_IDLE_READ_TIMEOUT` between requests.
+const RPC_IDLE_READ_SLICE: Duration = Duration::from_millis(200);
+
 /// Write timeout for RPC responses.
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Buffered reader capacity per persistent RPC connection.
 const RPC_READ_BUF_BYTES: usize = 8 * 1024;
 
+/// Maximum number of buffered critical lifecycle frames (`PrepareUpdate`, `ShutdownRequested`)
+/// per subscriber before treating the peer as permanently stalled and disconnecting it.
+const CRITICAL_QUEUE_CAPACITY: usize = 16;
+
 /// Hard cap on concurrent RPC connections so a misbehaving local process cannot spawn unbounded threads.
 const MAX_CONCURRENT_RPC_CONNS: usize = 64;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FramePriority {
+    /// High-frequency transient frames (`PlayheadTick`) that may be evicted when a critical
+    /// lifecycle signal arrives.
+    Droppable,
+    /// Standard event frames (`ClipSaved`, `BookmarkAdded`, `GameSession*`, `CompanionActionRequested`).
+    Normal,
+    /// Maintenance lifecycle signals (`PrepareUpdate`, `ShutdownRequested`).
+    Critical,
+}
+
+const fn event_priority(event: &CompanionEvent) -> FramePriority {
+    match event {
+        CompanionEvent::PlayheadTick { .. } => FramePriority::Droppable,
+        CompanionEvent::PrepareUpdate { .. } | CompanionEvent::ShutdownRequested { .. } => {
+            FramePriority::Critical
+        }
+        CompanionEvent::ClipSaved { .. }
+        | CompanionEvent::GameSessionStarted { .. }
+        | CompanionEvent::GameSessionEnded { .. }
+        | CompanionEvent::BookmarkAdded { .. }
+        | CompanionEvent::CompanionActionRequested { .. } => FramePriority::Normal,
+    }
+}
+
+struct QueuedFrame {
+    bytes: Arc<[u8]>,
+    priority: FramePriority,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EnqueueError {
+    Full,
+    Disconnected,
+}
+
+struct QueueInner {
+    normal: VecDeque<QueuedFrame>,
+    normal_bytes: usize,
+    critical: VecDeque<Arc<[u8]>>,
+    closed: bool,
+    aborted: bool,
+}
+
+struct SubscriberQueue {
+    inner: Mutex<QueueInner>,
+    cv: Condvar,
+}
+
+impl SubscriberQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(QueueInner {
+                normal: VecDeque::new(),
+                normal_bytes: 0,
+                critical: VecDeque::new(),
+                closed: false,
+                aborted: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn enqueue_normal(
+        &self,
+        frame: Arc<[u8]>,
+        priority: FramePriority,
+        queue_capacity: usize,
+        queue_max_bytes: usize,
+    ) -> Result<(), EnqueueError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.aborted || guard.closed {
+            return Err(EnqueueError::Disconnected);
+        }
+        let frame_len = frame.len();
+        if guard.normal.len() >= queue_capacity
+            || guard.normal_bytes.saturating_add(frame_len) > queue_max_bytes
+        {
+            guard.aborted = true;
+            guard.normal.clear();
+            guard.normal_bytes = 0;
+            guard.critical.clear();
+            self.cv.notify_one();
+            return Err(EnqueueError::Full);
+        }
+        let was_empty = guard.normal.is_empty() && guard.critical.is_empty();
+        guard.normal.push_back(QueuedFrame {
+            bytes: frame,
+            priority,
+        });
+        guard.normal_bytes = guard.normal_bytes.saturating_add(frame_len);
+        if was_empty {
+            self.cv.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Guarantee delivery of `PrepareUpdate` / `ShutdownRequested` even when the normal queue is
+    /// saturated with `PlayheadTick` or other traffic, while strictly preserving monotonic
+    /// sequence order. If even the dedicated critical lane overflows, abort and disconnect the
+    /// stalled subscriber immediately.
+    fn enqueue_critical(
+        &self,
+        frame: Arc<[u8]>,
+        queue_capacity: usize,
+        queue_max_bytes: usize,
+    ) -> Result<(), EnqueueError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.aborted || guard.closed {
+            return Err(EnqueueError::Disconnected);
+        }
+        let was_empty = guard.normal.is_empty() && guard.critical.is_empty();
+
+        // Drop stale high-frequency `PlayheadTick` backlog first so critical lifecycle events
+        // never sit behind dense scrub traffic.
+        if !guard.normal.is_empty() {
+            guard
+                .normal
+                .retain(|f| f.priority != FramePriority::Droppable);
+            guard.normal_bytes = guard.normal.iter().map(|f| f.bytes.len()).sum();
+        }
+
+        let frame_len = frame.len();
+        let fits_in_normal = guard.critical.is_empty()
+            && !guard.normal.is_empty()
+            && guard.normal.len() < queue_capacity
+            && guard.normal_bytes.saturating_add(frame_len) <= queue_max_bytes;
+
+        if fits_in_normal {
+            guard.normal.push_back(QueuedFrame {
+                bytes: frame,
+                priority: FramePriority::Critical,
+            });
+            guard.normal_bytes = guard.normal_bytes.saturating_add(frame_len);
+        } else {
+            let promoted_count = guard
+                .normal
+                .iter()
+                .filter(|f| f.priority == FramePriority::Critical)
+                .count();
+            if guard.critical.len() + promoted_count >= CRITICAL_QUEUE_CAPACITY {
+                guard.aborted = true;
+                guard.normal.clear();
+                guard.normal_bytes = 0;
+                guard.critical.clear();
+                self.cv.notify_one();
+                return Err(EnqueueError::Full);
+            }
+            let inner = &mut *guard;
+            for queued in inner.normal.drain(..) {
+                if queued.priority == FramePriority::Critical {
+                    inner.critical.push_back(queued.bytes);
+                }
+            }
+            inner.normal_bytes = 0;
+            inner.critical.push_back(frame);
+        }
+
+        if was_empty {
+            self.cv.notify_one();
+        }
+        Ok(())
+    }
+
+    fn close_for_drain(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        self.cv.notify_one();
+    }
+
+    fn abort(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.aborted = true;
+        guard.normal.clear();
+        guard.normal_bytes = 0;
+        guard.critical.clear();
+        self.cv.notify_one();
+    }
+}
+
 struct Subscriber {
     filter: Vec<String>,
-    tx: Option<SyncSender<Arc<[u8]>>>,
-    queued_bytes: Arc<AtomicUsize>,
+    queue: Arc<SubscriberQueue>,
     shutdown_stream: Option<TcpStream>,
     finished: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -79,6 +278,7 @@ impl Subscriber {
 }
 
 struct RetiredWriter {
+    queue: Arc<SubscriberQueue>,
     shutdown_stream: Option<TcpStream>,
     finished: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -122,9 +322,20 @@ impl BusState {
         }
     }
 
-    fn take_finished_retired(guard: &mut BusInner) -> Vec<JoinHandle<()>> {
+    fn take_finished_writers(guard: &mut BusInner) -> Vec<JoinHandle<()>> {
         let mut finished_joins = Vec::new();
         let mut idx = 0;
+        while idx < guard.subscribers.len() {
+            if guard.subscribers[idx].finished.load(Ordering::Acquire) {
+                let mut sub = guard.subscribers.swap_remove(idx);
+                if let Some(join) = sub.join.take() {
+                    finished_joins.push(join);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        idx = 0;
         while idx < guard.retired_writers.len() {
             if guard.retired_writers[idx].finished.load(Ordering::Acquire) {
                 let mut retired = guard.retired_writers.swap_remove(idx);
@@ -153,18 +364,20 @@ impl BusState {
             return;
         }
 
-        // Drop all SyncSenders first so healthy subscriber writer threads drain queued frames
-        // (including `PrepareUpdate` and `ShutdownRequested`) cleanly before closing the socket.
+        // Close all active subscriber queues for graceful drain first so healthy writer threads
+        // flush queued frames (including `PrepareUpdate` and `ShutdownRequested`) before closing.
         let mut pending: Vec<RetiredWriter> = Vec::with_capacity(active.len() + retired.len());
         for mut sub in active {
-            drop(sub.tx.take());
+            sub.queue.close_for_drain();
             pending.push(RetiredWriter {
+                queue: sub.queue,
                 shutdown_stream: sub.shutdown_stream.take(),
                 finished: sub.finished,
                 join: sub.join.take(),
             });
         }
         for writer in retired {
+            writer.queue.abort();
             if let Some(ref stream) = writer.shutdown_stream {
                 let _ = stream.shutdown(Shutdown::Both);
             }
@@ -192,10 +405,11 @@ impl BusState {
 
         // Forcibly unblock any stalled subscriber writer sockets that did not drain in time.
         for writer in &pending {
-            if !writer.finished.load(Ordering::Acquire)
-                && let Some(ref stream) = writer.shutdown_stream
-            {
-                let _ = stream.shutdown(Shutdown::Both);
+            if !writer.finished.load(Ordering::Acquire) {
+                writer.queue.abort();
+                if let Some(ref stream) = writer.shutdown_stream {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
             }
         }
 
@@ -216,18 +430,19 @@ impl Drop for BusState {
 fn subscriber_writer_loop(
     mut stream: TcpStream,
     initial_ack_frame: Vec<u8>,
-    rx: Receiver<Arc<[u8]>>,
-    queued_bytes: Arc<AtomicUsize>,
+    queue: Arc<SubscriberQueue>,
     finished: Arc<AtomicBool>,
     state: Arc<BusState>,
 ) {
     struct FinishGuard {
+        queue: Arc<SubscriberQueue>,
         finished: Arc<AtomicBool>,
         state: Arc<BusState>,
     }
 
     impl Drop for FinishGuard {
         fn drop(&mut self) {
+            self.queue.abort();
             self.finished.store(true, Ordering::Release);
             {
                 let _guard = self
@@ -240,7 +455,11 @@ fn subscriber_writer_loop(
         }
     }
 
-    let _finish_guard = FinishGuard { finished, state };
+    let _finish_guard = FinishGuard {
+        queue: Arc::clone(&queue),
+        finished,
+        state,
+    };
 
     // Always transmit `Subscribed` before any queued event frames. Because the subscriber was
     // already registered in `BusInner` before this thread started, no event published after the
@@ -252,46 +471,70 @@ fn subscriber_writer_loop(
 
     let mut batch: Vec<u8> = Vec::new();
 
-    while let Ok(first) = rx.recv() {
-        queued_bytes.fetch_sub(first.len(), Ordering::AcqRel);
-        // Write single frames immediately (zero extra copy, zero coalescing delay).
-        // When a burst is already queued, coalesce consecutive frames up to 64 KiB into one syscall.
-        match rx.try_recv() {
-            Err(TryRecvError::Empty) => {
-                if stream.write_all(&first).is_err() {
-                    break;
-                }
+    loop {
+        let (single, should_break) = {
+            let mut guard = queue
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            while guard.critical.is_empty()
+                && guard.normal.is_empty()
+                && !guard.closed
+                && !guard.aborted
+            {
+                guard = queue
+                    .cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            Err(TryRecvError::Disconnected) => {
-                let _ = stream.write_all(&first);
+
+            if guard.aborted {
                 break;
             }
-            Ok(second) => {
-                queued_bytes.fetch_sub(second.len(), Ordering::AcqRel);
+
+            let first = if let Some(frame) = guard.critical.pop_front() {
+                frame
+            } else if let Some(frame) = guard.normal.pop_front() {
+                guard.normal_bytes = guard.normal_bytes.saturating_sub(frame.bytes.len());
+                frame.bytes
+            } else {
+                // `guard.closed` is true and both queues are empty.
+                break;
+            };
+
+            // Write single frames immediately (zero extra copy, zero coalescing delay).
+            // When a burst is already queued, coalesce consecutive frames up to 64 KiB into one syscall.
+            if guard.critical.is_empty() && guard.normal.is_empty() {
+                (Some(first), guard.closed)
+            } else {
                 batch.clear();
                 batch.extend_from_slice(&first);
-                batch.extend_from_slice(&second);
-                let mut disconnected = false;
                 while batch.len() < SUBSCRIBER_BATCH_MAX_BYTES {
-                    match rx.try_recv() {
-                        Ok(next) => {
-                            queued_bytes.fetch_sub(next.len(), Ordering::AcqRel);
-                            batch.extend_from_slice(&next);
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
+                    if let Some(next) = guard.critical.pop_front() {
+                        batch.extend_from_slice(&next);
+                    } else if let Some(next) = guard.normal.pop_front() {
+                        guard.normal_bytes = guard.normal_bytes.saturating_sub(next.bytes.len());
+                        batch.extend_from_slice(&next.bytes);
+                    } else {
+                        break;
                     }
                 }
-                if stream.write_all(&batch).is_err() {
-                    break;
-                }
-                if disconnected {
-                    break;
-                }
+                let drained_and_closed =
+                    guard.closed && guard.critical.is_empty() && guard.normal.is_empty();
+                (None, drained_and_closed)
             }
+        };
+
+        let write_res = match single {
+            Some(ref frame) => stream.write_all(frame),
+            None => stream.write_all(&batch),
+        };
+        if write_res.is_err() {
+            break;
+        }
+        if should_break {
+            break;
         }
     }
 
@@ -345,11 +588,26 @@ impl CompanionEventBus {
             .len()
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn retired_writer_count(&self) -> usize {
+        self.state
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retired_writers
+            .len()
+    }
+
     /// Broadcast an event non-blockingly to all matching live subscribers, serializing the frame
     /// once and immediately pruning any stalled or disconnected subscribers.
+    ///
+    /// Critical lifecycle events (`PrepareUpdate`, `ShutdownRequested`) evict queued
+    /// `PlayheadTick` backlog and use a dedicated priority lane so saturated queues never miss a
+    /// shutdown signal; permanently stalled peers are disconnected immediately.
     pub fn publish(&self, event: CompanionEvent) {
         let mut streams_to_abort: Vec<TcpStream> = Vec::new();
-        let finished_joins: Vec<JoinHandle<()>>;
+        let mut finished_joins: Vec<JoinHandle<()>>;
 
         {
             let mut guard = self
@@ -357,7 +615,7 @@ impl CompanionEventBus {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            finished_joins = BusState::take_finished_retired(&mut guard);
+            finished_joins = BusState::take_finished_writers(&mut guard);
 
             if guard.subscribers.is_empty() {
                 drop(guard);
@@ -376,6 +634,7 @@ impl CompanionEventBus {
                 return;
             }
 
+            let priority = event_priority(&event);
             let seq = self.state.seq.fetch_add(1, Ordering::SeqCst) + 1;
             let frame = CompanionResponse::Event { seq, event };
             let encoded: Arc<[u8]> = match encode_json_frame(&frame) {
@@ -390,8 +649,8 @@ impl CompanionEventBus {
                 }
             };
 
+            let queue_capacity = guard.queue_capacity;
             let queue_max_bytes = guard.queue_max_bytes;
-            let frame_len = encoded.len();
             let mut pruned: Vec<RetiredWriter> = Vec::new();
             let mut idx = 0;
             while idx < guard.subscribers.len() {
@@ -399,51 +658,49 @@ impl CompanionEventBus {
                     idx += 1;
                     continue;
                 }
-                let sub_ref = &guard.subscribers[idx];
-                let prev_bytes = sub_ref.queued_bytes.fetch_add(frame_len, Ordering::AcqRel);
-                let send_res = if prev_bytes.saturating_add(frame_len) > queue_max_bytes {
-                    sub_ref.queued_bytes.fetch_sub(frame_len, Ordering::AcqRel);
-                    Err(TrySendError::Full(()))
-                } else {
-                    match sub_ref.tx.as_ref() {
-                        Some(tx) => match tx.try_send(Arc::clone(&encoded)) {
-                            Ok(()) => Ok(()),
-                            Err(TrySendError::Full(_)) => {
-                                sub_ref.queued_bytes.fetch_sub(frame_len, Ordering::AcqRel);
-                                Err(TrySendError::Full(()))
-                            }
-                            Err(TrySendError::Disconnected(_)) => {
-                                sub_ref.queued_bytes.fetch_sub(frame_len, Ordering::AcqRel);
-                                Err(TrySendError::Disconnected(()))
-                            }
-                        },
-                        None => {
-                            sub_ref.queued_bytes.fetch_sub(frame_len, Ordering::AcqRel);
-                            Err(TrySendError::Disconnected(()))
-                        }
+                let enqueue_res = match priority {
+                    FramePriority::Critical => guard.subscribers[idx].queue.enqueue_critical(
+                        Arc::clone(&encoded),
+                        queue_capacity,
+                        queue_max_bytes,
+                    ),
+                    FramePriority::Droppable | FramePriority::Normal => {
+                        guard.subscribers[idx].queue.enqueue_normal(
+                            Arc::clone(&encoded),
+                            priority,
+                            queue_capacity,
+                            queue_max_bytes,
+                        )
                     }
                 };
-                match send_res {
+                match enqueue_res {
                     Ok(()) => {
                         idx += 1;
                     }
                     Err(err) => {
-                        if matches!(err, TrySendError::Full(())) {
+                        if matches!(err, EnqueueError::Full) {
                             debug!(
                                 topic,
                                 "disconnecting stalled companion subscriber after queue overflow"
                             );
                         }
-                        let mut sub = guard.subscribers.remove(idx);
-                        drop(sub.tx.take());
+                        let mut sub = guard.subscribers.swap_remove(idx);
+                        sub.queue.abort();
                         if let Some(stream) = sub.shutdown_stream.take() {
                             streams_to_abort.push(stream);
                         }
-                        pruned.push(RetiredWriter {
-                            shutdown_stream: None,
-                            finished: sub.finished,
-                            join: sub.join.take(),
-                        });
+                        if sub.finished.load(Ordering::Acquire) {
+                            if let Some(join) = sub.join.take() {
+                                finished_joins.push(join);
+                            }
+                        } else {
+                            pruned.push(RetiredWriter {
+                                queue: sub.queue,
+                                shutdown_stream: None,
+                                finished: sub.finished,
+                                join: sub.join.take(),
+                            });
+                        }
                     }
                 }
             }
@@ -535,17 +792,8 @@ impl CompanionEventBus {
             return;
         };
 
-        let queue_capacity = {
-            let guard = self
-                .state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.queue_capacity
-        };
-        let (tx, rx) = mpsc::sync_channel::<Arc<[u8]>>(queue_capacity);
-        let queued_bytes = Arc::new(AtomicUsize::new(0));
-        let queued_bytes_bg = Arc::clone(&queued_bytes);
+        let queue = Arc::new(SubscriberQueue::new());
+        let queue_bg = Arc::clone(&queue);
         let finished = Arc::new(AtomicBool::new(false));
         let finished_bg = Arc::clone(&finished);
         let state_bg = Arc::clone(&self.state);
@@ -559,15 +807,14 @@ impl CompanionEventBus {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let joins = BusState::take_finished_retired(&mut guard);
+            let joins = BusState::take_finished_writers(&mut guard);
             let join = match thread::Builder::new()
                 .name("wisp-companion-sub".into())
                 .spawn(move || {
                     subscriber_writer_loop(
                         stream,
                         initial_ack_frame,
-                        rx,
-                        queued_bytes_bg,
+                        queue_bg,
                         finished_bg,
                         state_bg,
                     );
@@ -585,8 +832,7 @@ impl CompanionEventBus {
             };
             guard.subscribers.push(Subscriber {
                 filter,
-                tx: Some(tx),
-                queued_bytes,
+                queue,
                 shutdown_stream: Some(shutdown_stream),
                 finished,
                 join: Some(join),
@@ -668,6 +914,28 @@ fn handle_client_connection(
     let mut reader = BufReader::with_capacity(RPC_READ_BUF_BYTES, stream);
     loop {
         if stop.load(Ordering::Acquire) {
+            break;
+        }
+        // Wait for the next frame up to `RPC_IDLE_READ_TIMEOUT`, re-checking `stop` every
+        // `RPC_IDLE_READ_SLICE` so graceful shutdown never stalls on idle persistent sessions.
+        let idle_start = Instant::now();
+        let has_frame = loop {
+            match reader.fill_buf() {
+                Ok([]) => break false,
+                Ok(_) => break true,
+                Err(ref err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(ref err)
+                    if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    if stop.load(Ordering::Acquire) || idle_start.elapsed() >= RPC_IDLE_READ_TIMEOUT
+                    {
+                        break false;
+                    }
+                }
+                Err(_) => break false,
+            }
+        };
+        if !has_frame || stop.load(Ordering::Acquire) {
             break;
         }
         let req: CompanionEnvelopeReq = match read_json_frame(&mut reader) {
@@ -761,7 +1029,7 @@ impl CompanionServerGuard {
                         continue;
                     };
                     let _ = stream.set_nodelay(true);
-                    let _ = stream.set_read_timeout(Some(RPC_IDLE_READ_TIMEOUT));
+                    let _ = stream.set_read_timeout(Some(RPC_IDLE_READ_SLICE));
                     let _ = stream.set_write_timeout(Some(RPC_WRITE_TIMEOUT));
 
                     let active_count = reap_finished_conns(&active_conns_bg);
@@ -1402,7 +1670,13 @@ mod tests {
         let (_, ev2) = events.next_event().expect("shutdown event");
         assert_eq!(ev2.topic_name(), "shutdown-requested");
 
+        let t_stop = Instant::now();
         server.stop();
+        assert!(
+            t_stop.elapsed() < Duration::from_secs(2),
+            "server.stop() must not stall on open idle persistent sessions (took {:?})",
+            t_stop.elapsed()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1533,7 +1807,13 @@ mod tests {
         let mut bad_session = bad_client.connect_session().expect("connect bad session");
         assert!(bad_session.ping().is_err());
 
+        let t_stop = Instant::now();
         server.stop();
+        assert!(
+            t_stop.elapsed() < Duration::from_secs(2),
+            "server.stop() must not stall on open idle persistent sessions (took {:?})",
+            t_stop.elapsed()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1584,6 +1864,254 @@ mod tests {
         );
         // After draining final frames, the server closes the stream cleanly.
         assert!(events.next_event().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subscriber_queue_guarantees_critical_lifecycle_events_under_saturated_normal_queue() {
+        let queue = SubscriberQueue::new();
+        let make_frame = |tag: &str| -> Arc<[u8]> { Arc::from(tag.as_bytes().to_vec()) };
+
+        // 1. Saturate normal queue to exact capacity (4/4) with droppable PlayheadTick frames.
+        for i in 0..4 {
+            assert_eq!(
+                queue.enqueue_normal(
+                    make_frame(&format!("playhead-{i}")),
+                    FramePriority::Droppable,
+                    4,
+                    1024
+                ),
+                Ok(())
+            );
+        }
+
+        // Critical PrepareUpdate + ShutdownRequested must evict stale PlayheadTick backlog and succeed.
+        assert_eq!(
+            queue.enqueue_critical(make_frame("prepare-update"), 4, 1024),
+            Ok(())
+        );
+        assert_eq!(
+            queue.enqueue_critical(make_frame("shutdown-requested"), 4, 1024),
+            Ok(())
+        );
+
+        {
+            let mut inner = queue.inner.lock().unwrap();
+            assert!(
+                inner.normal.is_empty(),
+                "PlayheadTick backlog must be evicted"
+            );
+            assert_eq!(inner.normal_bytes, 0);
+            let drained: Vec<String> = inner
+                .critical
+                .drain(..)
+                .map(|b| String::from_utf8(b.to_vec()).unwrap())
+                .collect();
+            assert_eq!(drained, vec!["prepare-update", "shutdown-requested"]);
+        }
+
+        // 2. When normal queue has non-droppable frames AND saturates, existing Critical frames
+        //    queued in `normal` must be promoted ahead of the new Critical frame without loss.
+        assert_eq!(
+            queue.enqueue_normal(make_frame("clip-1"), FramePriority::Normal, 2, 1024),
+            Ok(())
+        );
+        assert_eq!(
+            queue.enqueue_critical(make_frame("prepare-2"), 2, 1024),
+            Ok(())
+        );
+        assert_eq!(
+            queue.enqueue_critical(make_frame("shutdown-2"), 2, 1024),
+            Ok(())
+        );
+        {
+            let mut inner = queue.inner.lock().unwrap();
+            assert!(inner.normal.is_empty());
+            let drained: Vec<String> = inner
+                .critical
+                .drain(..)
+                .map(|b| String::from_utf8(b.to_vec()).unwrap())
+                .collect();
+            assert_eq!(drained, vec!["prepare-2", "shutdown-2"]);
+        }
+
+        // 3. Overflowing CRITICAL_QUEUE_CAPACITY must return Full and abort the stalled queue.
+        for i in 0..CRITICAL_QUEUE_CAPACITY {
+            assert_eq!(
+                queue.enqueue_critical(make_frame(&format!("crit-{i}")), 2, 1024),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            queue.enqueue_critical(make_frame("crit-overflow"), 2, 1024),
+            Err(EnqueueError::Full)
+        );
+        assert!(queue.inner.lock().unwrap().aborted);
+    }
+
+    #[test]
+    fn critical_shutdown_events_under_saturated_queue_deliver_or_disconnect_without_hanging() {
+        let dir = unique_tmp_dir("critical_shutdown");
+        let bus = CompanionEventBus::with_subscriber_limits(4, 32 * 1024);
+        let handle = test_handle(dir.clone());
+        let token = "77776666555544443333222211110000".to_string();
+        let mut server = CompanionServerGuard::start(
+            token.clone(),
+            InstallFlavor::Oss,
+            handle,
+            bus.clone(),
+            None,
+        )
+        .expect("start server");
+
+        let client =
+            CompanionClient::new(server.port(), token).with_timeout(Duration::from_secs(3));
+
+        // Subscriber 1: paused reader during a PlayheadTick burst, then reads lifecycle signals.
+        let mut burst_sub = client
+            .subscribe_events(vec![
+                "playhead-tick".into(),
+                "prepare-update".into(),
+                "shutdown-requested".into(),
+            ])
+            .expect("subscribe burst");
+        burst_sub
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        // Subscriber 2: permanently stalled peer that never reads.
+        let _stalled = client
+            .subscribe_events(vec![
+                "playhead-tick".into(),
+                "prepare-update".into(),
+                "shutdown-requested".into(),
+            ])
+            .expect("subscribe stalled");
+
+        assert_eq!(bus.subscriber_count(), 2);
+
+        // Push a dense burst of PlayheadTick frames that saturates the 4-frame queue without
+        // blocking, then immediately publish PrepareUpdate + ShutdownRequested and stop the server.
+        let clip_path = PathBuf::from("C:\\Clips\\scrub.mp4");
+        for i in 0..4_u64 {
+            bus.publish(CompanionEvent::PlayheadTick {
+                clip_id: "scrub".into(),
+                clip_path: clip_path.clone(),
+                position_ms: i * 16,
+                playing: true,
+            });
+        }
+
+        let t_pub = Instant::now();
+        bus.broadcast_prepare_update(42, "upgrade");
+        bus.broadcast_shutdown("upgrade");
+        assert!(
+            t_pub.elapsed() < Duration::from_millis(200),
+            "critical lifecycle publish must stay non-blocking"
+        );
+
+        // Server shutdown must drain healthy subscribers and forcibly close stalled peers promptly.
+        let t_stop = Instant::now();
+        server.stop();
+        assert!(
+            t_stop.elapsed() < Duration::from_secs(2),
+            "server.stop() must not hang on stalled subscriber during shutdown"
+        );
+        assert_eq!(bus.subscriber_count(), 0);
+        assert_eq!(bus.retired_writer_count(), 0);
+
+        // Verify the readable subscriber received BOTH PrepareUpdate and ShutdownRequested in
+        // strictly monotonic sequence order (even if intermediate PlayheadTicks were evicted).
+        let mut prev_seq = 0_u64;
+        let mut saw_prepare = false;
+        let mut saw_shutdown = false;
+        while let Ok((seq, ev)) = burst_sub.next_event() {
+            assert!(seq > prev_seq, "out-of-order seq {seq} <= {prev_seq}");
+            prev_seq = seq;
+            match ev {
+                CompanionEvent::PrepareUpdate {
+                    request_id: 42,
+                    ref reason,
+                } if reason == "upgrade" => saw_prepare = true,
+                CompanionEvent::ShutdownRequested { ref reason } if reason == "upgrade" => {
+                    saw_shutdown = true;
+                }
+                CompanionEvent::PlayheadTick { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(saw_prepare, "PrepareUpdate must be delivered");
+        assert!(saw_shutdown, "ShutdownRequested must be delivered");
+
+        drop(_stalled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abrupt_subscriber_disconnect_cleans_up_writer_thread() {
+        let dir = unique_tmp_dir("abrupt_disconnect");
+        let bus = CompanionEventBus::new();
+        let handle = test_handle(dir.clone());
+        let token = "12341234123412341234123412341234".to_string();
+        let mut server = CompanionServerGuard::start(
+            token.clone(),
+            InstallFlavor::Oss,
+            handle,
+            bus.clone(),
+            None,
+        )
+        .expect("start server");
+
+        let client =
+            CompanionClient::new(server.port(), token).with_timeout(Duration::from_secs(3));
+        let sub = client
+            .subscribe_events(vec!["playhead-tick".into()])
+            .expect("subscribe");
+        assert_eq!(bus.subscriber_count(), 1);
+
+        // Abruptly close the client socket without waiting for any events.
+        drop(sub);
+
+        // Publish frames until the writer thread observes the closed peer socket, exits, and is
+        // reaped by the bus (both `subscribers` and `retired_writers` drop to 0 without leaking).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut pos = 0_u64;
+        while (bus.subscriber_count() > 0 || bus.retired_writer_count() > 0)
+            && Instant::now() < deadline
+        {
+            bus.publish(CompanionEvent::PlayheadTick {
+                clip_id: "disconnect-test".into(),
+                clip_path: PathBuf::from("C:\\Clips\\disconnect.mp4"),
+                position_ms: pos,
+                playing: false,
+            });
+            pos += 1;
+            thread::yield_now();
+        }
+        assert_eq!(
+            bus.subscriber_count(),
+            0,
+            "abruptly disconnected subscriber must be removed"
+        );
+        assert_eq!(
+            bus.retired_writer_count(),
+            0,
+            "exited writer thread JoinHandle must be reaped with zero leaks"
+        );
+
+        // Also verify an idle abrupt disconnect (zero publishes after drop) shuts down cleanly.
+        let idle_sub = client
+            .subscribe_events(vec!["playhead-tick".into()])
+            .expect("subscribe idle");
+        assert_eq!(bus.subscriber_count(), 1);
+        drop(idle_sub);
+
+        let t_stop = Instant::now();
+        server.stop();
+        assert!(t_stop.elapsed() < Duration::from_secs(2));
+        assert_eq!(bus.subscriber_count(), 0);
+        assert_eq!(bus.retired_writer_count(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

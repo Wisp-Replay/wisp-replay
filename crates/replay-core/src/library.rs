@@ -376,6 +376,9 @@ impl LibraryMetadata {
     /// Look up stored game-event metadata & `.vrf` calibration for `filename`.
     #[must_use]
     pub fn clip_meta(&self, filename: &str) -> Option<&ClipEventMeta> {
+        if let Some(meta) = self.clips.get(filename) {
+            return Some(meta);
+        }
         self.clips
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(filename))

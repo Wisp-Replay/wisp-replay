@@ -7,7 +7,7 @@ impl ControlApp {
     pub(crate) fn render_pinned_clip_player(
         &mut self,
         ui: &mut egui::Ui,
-        visible_clips: &[ClipEntry],
+        cached_view: &CachedClipLibraryView,
         total_avail_h: f32,
         full_height_pane: bool,
     ) {
@@ -44,6 +44,7 @@ impl ControlApp {
                         j.cancel_flag.load(Ordering::Relaxed),
                     )
                 });
+            let visible_clips = cached_view.visible_clips.as_slice();
             let preview_clip_meta = self
                 .active_preview
                 .as_ref()
@@ -51,12 +52,10 @@ impl ControlApp {
             let cur_vis_idx = self
                 .active_preview
                 .as_ref()
-                .and_then(|p| visible_clips.iter().position(|c| c.path == p.path));
-            let prev_clip_entry = cur_vis_idx
-                .and_then(|i| i.checked_sub(1))
-                .and_then(|i| visible_clips.get(i))
-                .cloned();
-            let next_clip_entry = cur_vis_idx.and_then(|i| visible_clips.get(i + 1)).cloned();
+                .and_then(|p| cached_view.visible_index_by_path.get(&p.path).copied());
+            let prev_vis_idx = cur_vis_idx.and_then(|i| i.checked_sub(1));
+            let next_vis_idx =
+                cur_vis_idx.and_then(|i| (i + 1 < visible_clips.len()).then_some(i + 1));
 
             let mut active_trim = self.active_preview.as_ref().and_then(|p| {
                 self.trim_modal
@@ -91,7 +90,7 @@ impl ControlApp {
                 .map(|e| (e.manifest.id.clone(), e.manifest.display_name.clone()));
             let is_theater = self.player_theater_mode;
             let player_shortcuts_allowed = !self.has_blocking_modal();
-            if let Some(ref preview) = self.active_preview {
+            if let Some(ref mut preview) = self.active_preview {
                 let snap = preview.session.snapshot();
                 let is_fav = self.library_meta.is_favourite(&preview.name);
                 let dur = active_trim
@@ -571,7 +570,6 @@ impl ControlApp {
                                     toggle_play_now = true;
                                 },
                             );
-                            let effective_bookmarks = preview.bookmarks.clone();
                             if toggle_play_now {
                                 preview.session.set_playing(!snap.is_playing);
                             }
@@ -580,7 +578,7 @@ impl ControlApp {
                             // directly draggable `[` START and `]` END trim handles).
                             ui.add_space(4.0);
                             let bar_w = ui.available_width();
-                            let has_markers = !effective_bookmarks.is_empty();
+                            let has_markers = !preview.bookmarks().is_empty();
                             let bar_h = if has_markers {
                                 if is_trimming_here { 42.0 } else { 34.0 }
                             } else if is_trimming_here {
@@ -716,14 +714,16 @@ impl ControlApp {
                                 );
                             }
 
-                            let clicked_marker_secs = paint_timeline_event_markers(
-                                ui,
-                                bar_rect,
-                                track_rect,
-                                dur,
-                                &effective_bookmarks,
-                                "player_tl",
-                            );
+                            let clicked_marker_secs = {
+                                let cached_markers = preview.timeline_markers(dur);
+                                paint_timeline_event_markers(
+                                    ui,
+                                    bar_rect,
+                                    track_rect,
+                                    cached_markers,
+                                    "player_tl",
+                                )
+                            };
                             if let Some(seek_t) = clicked_marker_secs {
                                 seek_to_secs = Some(seek_t);
                             }
@@ -842,12 +842,12 @@ impl ControlApp {
                                         .seek((live_pts + 5.0).min(f64::from(dur)));
                                 }
                                 if !is_trimming_here {
-                                    for (entry, icon, tip) in [
-                                        (&prev_clip_entry, WispIcon::StepBack, "Previous clip"),
-                                        (&next_clip_entry, WispIcon::StepForward, "Next clip"),
+                                    for (entry_idx, icon, tip) in [
+                                        (prev_vis_idx, WispIcon::StepBack, "Previous clip"),
+                                        (next_vis_idx, WispIcon::StepForward, "Next clip"),
                                     ] {
                                         if ui
-                                            .add_enabled_ui(entry.is_some(), |ui| {
+                                            .add_enabled_ui(entry_idx.is_some(), |ui| {
                                                 icon_only_button(
                                                     ui,
                                                     icon,
@@ -860,7 +860,8 @@ impl ControlApp {
                                             .inner
                                             .on_hover_text(tip)
                                             .clicked()
-                                            && let Some(c) = entry
+                                            && let Some(idx) = entry_idx
+                                            && let Some(c) = visible_clips.get(idx)
                                         {
                                             step_clip_target = Some((
                                                 c.path.clone(),
@@ -1218,7 +1219,7 @@ impl ControlApp {
                                     panel,
                                     pos,
                                     dur,
-                                    &effective_bookmarks,
+                                    preview.bookmarks(),
                                     trim_span_f32,
                                     snap.is_playing,
                                     remix_export_busy_name.is_some(),
@@ -1272,7 +1273,7 @@ impl ControlApp {
                                 }
                             }
 
-                            if !effective_bookmarks.is_empty() {
+                            if !preview.bookmarks().is_empty() {
                                 ui.add_space(5.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("player_bookmarks_scroll")
@@ -1286,7 +1287,7 @@ impl ControlApp {
                                                     .strong()
                                                     .color(TEXT_SECONDARY),
                                             );
-                                            for bm in &effective_bookmarks {
+                                            for bm in preview.bookmarks() {
                                                 let kind = classify_timeline_marker(&bm.label);
                                                 let (icon, icon_fill, fg, bg, bd) =
                                                     timeline_marker_chip_style(kind, &ui_theme);
@@ -1842,11 +1843,32 @@ pub(crate) fn highlight_tag_priority(tag: &str) -> u8 {
 }
 
 pub(crate) fn build_clip_groups(clips: &[ClipEntry], lib_meta: &LibraryMetadata) -> Vec<ClipGroup> {
+    // Build a one-shot lowercase lookup index so grouping N clips is O(N) instead of O(N^2)
+    // when looking up case-insensitive clip metadata.
+    let meta_by_lower: HashMap<String, &ClipEventMeta> = if lib_meta.clips.is_empty() {
+        HashMap::new()
+    } else {
+        lib_meta
+            .clips
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .collect()
+    };
+    let lookup_meta = |name: &str| -> Option<&ClipEventMeta> {
+        if lib_meta.clips.is_empty() {
+            return None;
+        }
+        lib_meta
+            .clips
+            .get(name)
+            .or_else(|| meta_by_lower.get(&name.to_ascii_lowercase()).copied())
+    };
+
     let mut order: Vec<String> = Vec::new();
     let mut buckets: HashMap<String, Vec<ClipEntry>> = HashMap::new();
 
     for clip in clips {
-        let meta = lib_meta.clip_meta(&clip.name);
+        let meta = lookup_meta(&clip.name);
         let date_str =
             parse_clip_date_time(&clip.name).map_or_else(|| "Recent".to_string(), |(d, _)| d);
         let key = if let Some(mid) = meta.and_then(|m| m.match_id.as_deref()) {
@@ -1876,7 +1898,7 @@ pub(crate) fn build_clip_groups(clips: &[ClipEntry], lib_meta: &LibraryMetadata)
         let mut tag_counts: HashMap<String, usize> = HashMap::new();
 
         for c in &items {
-            if let Some(m) = lib_meta.clip_meta(&c.name) {
+            if let Some(m) = lookup_meta(&c.name) {
                 if game_name.is_none() && m.game.is_some() {
                     game_name = m.game.clone();
                 }

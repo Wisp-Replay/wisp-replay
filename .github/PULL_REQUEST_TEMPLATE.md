@@ -15,3 +15,5 @@
 - [ ] Affected docs updated: README *Highlights* / *Command-Line Tools*, `PRIVACY.md`, `docs/architecture.md`, `crates/wisp-ipc/README.md`, `.github/repo-about.json` (see *Keeping the Docs Current* in `CONTRIBUTING.md`)
 - [ ] Tests follow the `CONTRIBUTING.md` keep bar (no temporary proof tests or flaky sleeps)
 - [ ] `wisp-ipc` wire changes (if any) are strictly backward-compatible (`#[serde(default)]`)
+
+<!-- If you used an agent, end with the model and harness that did the work. -->

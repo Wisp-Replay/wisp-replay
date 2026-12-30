@@ -25,6 +25,8 @@ const INERT_PATTERNS = [
   /^PRIVACY\.md$/,
   /^SECURITY\.md$/,
   /^TRADEMARK\.md$/,
+  /^AGENTS\.md$/,
+  /^CLAUDE\.md$/,
   /^LICENSE$/,
   /^docs\//,
   /^\.github\/ISSUE_TEMPLATE\//,

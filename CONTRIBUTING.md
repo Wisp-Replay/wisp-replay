@@ -26,6 +26,7 @@ Every bug report and pull request must include real evidence:
 - **Windows version + GPU model + driver version** (for capture/encode/UI changes).
 - **Clear reproduction steps** (and an exported `Diagnostics (.zip)` from *Settings → App → Export Diagnostics* for bug reports).
 - **Proof that your change works on Windows** (test output, targeted benchmark, or before/after screenshot/video for UI changes).
+- **Coding agents are welcome.** The same evidence rules apply. If an agent did the work, end the PR description with the model and harness that did it. Agents read [`AGENTS.md`](AGENTS.md).
 - **Update `CHANGELOG.md`** under `## [Unreleased]` (`### Added`, `### Changed`, or `### Fixed`) for any user-visible change. The `Docs Check` workflow fails `feat` / `fix` / `perf` PRs without an entry (label `skip-changelog` if nothing user-visible changed).
 - **Update the docs your change affects** in the same PR (see [Keeping the Docs Current](#keeping-the-docs-current)).
 
@@ -42,7 +43,7 @@ Update the docs in the same PR as the code. The `Docs Check` workflow fails `fea
 | Crates, the process model, clip/sidecar paths, or the capture pipeline | `README.md` crate table and `docs/architecture.md` |
 | `crates/wisp-ipc` | `crates/wisp-ipc/README.md` and `docs/architecture.md` |
 | Settings locations or menu names mentioned in docs | Every doc that names the old location |
-| Toolchain or build requirements | `README.md` and this file |
+| Toolchain, build requirements, or local checks | `README.md`, this file, and `AGENTS.md` |
 
 Use plain, literal wording, and only describe features that have shipped. Use Conventional Commit PR titles (`feat:`, `fix:`, `perf:`, `docs:`, `ci:`, `chore:`, `refactor:`, `test:`); the title type decides whether a CHANGELOG entry is required.
 

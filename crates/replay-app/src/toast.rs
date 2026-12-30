@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, DrawTextW, EnumDisplayMonitors, FillRect, FrameRect, GetMonitorInfoW, HDC,
+    DeleteObject, DrawTextW, EnumDisplayMonitors, FillRect, FrameRect, GetMonitorInfoW, HDC, HFONT,
     HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
@@ -36,8 +36,8 @@ use windows_core::BOOL;
 use crate::dcomp_presenter::DCompPresenter;
 use crate::tray::{active_monitor_rects, open_in_windows_shell};
 use crate::win32_util::{
-    DCompPaintGuard, WindowThreadGuard, create_dcomp_popup_window, create_gdi_font, dpi_scale,
-    draw_filled_button, extract_mouse_xy, is_exclusive_d3d_fullscreen,
+    BeginPaintGuard, DibCache, WindowThreadGuard, create_dcomp_popup_window, create_gdi_font,
+    dpi_key, dpi_scale, draw_filled_button, extract_mouse_xy, is_exclusive_d3d_fullscreen,
     move_topmost_window_noactivate, pt_in_rect, request_mouse_leave_tracking, rgb, to_wide_slice,
 };
 
@@ -87,6 +87,79 @@ enum HitZone {
     Folder,
 }
 
+struct ToastFonts {
+    dpi: u32,
+    badge: HFONT,
+    title: HFONT,
+    sub: HFONT,
+    btn: HFONT,
+    close: HFONT,
+}
+
+impl ToastFonts {
+    fn create(scale: f32) -> Self {
+        let sc = |v: f32| -> i32 { (v * scale).round() as i32 };
+        Self {
+            dpi: dpi_key(scale),
+            badge: create_gdi_font(sc(11.0), 700, "Consolas"),
+            title: create_gdi_font(sc(13.5), 600, "Segoe UI"),
+            sub: create_gdi_font(sc(11.0), 400, "Consolas"),
+            btn: create_gdi_font(sc(10.5), 700, "Consolas"),
+            close: create_gdi_font(sc(16.0), 700, "Segoe UI"),
+        }
+    }
+
+    fn ensure(slot: &mut Option<Self>, scale: f32) -> &Self {
+        let dpi = dpi_key(scale);
+        if slot.as_ref().is_none_or(|f| f.dpi != dpi) {
+            *slot = Some(Self::create(scale));
+        }
+        slot.as_ref().expect("ToastFonts initialized")
+    }
+}
+
+impl Drop for ToastFonts {
+    fn drop(&mut self) {
+        // SAFETY: Every HFONT was created via `create_gdi_font` and deselected prior to drop.
+        unsafe {
+            for f in [self.badge, self.title, self.sub, self.btn, self.close] {
+                let _ = DeleteObject(f.into());
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ToastVisualKey {
+    dpi: u32,
+    alpha: u8,
+    hover_zone: HitZone,
+    bar_fill_px: i32,
+}
+
+fn toast_bar_fill_px(remaining_ms: f64, duration_ms: f64, track_w: i32) -> i32 {
+    if track_w <= 0 || duration_ms <= 0.0 {
+        return 0;
+    }
+    let frac = (remaining_ms / duration_ms).clamp(0.0, 1.0);
+    ((track_w as f64) * frac).round() as i32
+}
+
+fn toast_timer_needs_repaint(
+    hovered: bool,
+    dragging: bool,
+    last_painted: Option<ToastVisualKey>,
+    next: ToastVisualKey,
+) -> bool {
+    if last_painted == Some(next) {
+        return false;
+    }
+    // When hovered/dragging, timer does not advance countdown; only repaint if something else
+    // (initial paint, DPI, alpha, or hover zone) differs from the last painted frame.
+    let _ = (hovered, dragging);
+    true
+}
+
 #[derive(Default)]
 struct ToastLocalState {
     active: Option<ToastMessage>,
@@ -105,6 +178,21 @@ struct ToastLocalState {
     primary_rect: RECT,
     folder_rect: RECT,
     dcomp: DCompPresenter,
+    dib: DibCache,
+    fonts: Option<ToastFonts>,
+    last_render_key: Option<ToastVisualKey>,
+    last_track_w: i32,
+}
+
+impl ToastLocalState {
+    /// Release all DirectComposition, GDI DIB, and cached HFONT handles (`0 B` idle RAM).
+    fn release_render_cache(&mut self) {
+        self.dcomp.release();
+        self.dib.release();
+        self.fonts = None;
+        self.last_render_key = None;
+        self.last_track_w = 0;
+    }
 }
 
 thread_local! {
@@ -591,7 +679,7 @@ fn dismiss_toast(hwnd: HWND) {
         st.dragging = false;
         st.drag_moved = false;
         st.last_tick = None;
-        st.dcomp.release();
+        st.release_render_cache();
     });
     // SAFETY: Stops animation timer and hides our own popup HWND.
     unsafe {
@@ -642,6 +730,7 @@ unsafe extern "system" fn toast_wnd_proc(
                     st.last_tick = Some(Instant::now());
                     st.alpha = TOAST_PEAK_ALPHA;
                     st.hover_zone = HitZone::Body;
+                    st.last_render_key = None;
                 });
                 if position_and_show_toast(hwnd, true, force_show) {
                     unsafe {
@@ -666,8 +755,11 @@ unsafe extern "system" fn toast_wnd_proc(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 apply_display_affinity(hwnd, settings.exclude_from_capture);
                 if unsafe { IsWindowVisible(hwnd).as_bool() } {
-                    let force_show = LOCAL_STATE
-                        .with(|cell| cell.borrow().active.as_ref().is_some_and(|a| a.force_show));
+                    let force_show = LOCAL_STATE.with(|cell| {
+                        let mut st = cell.borrow_mut();
+                        st.last_render_key = None;
+                        st.active.as_ref().is_some_and(|a| a.force_show)
+                    });
                     if !position_and_show_toast(hwnd, false, force_show) {
                         dismiss_toast(hwnd);
                     }
@@ -677,7 +769,11 @@ unsafe extern "system" fn toast_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_ANIM_ID {
+                let scale = dpi_scale(hwnd);
+                let dpi = dpi_key(scale);
+                let default_track_w = ((TOAST_LOGICAL_W * scale).round() as i32 - 2).max(1);
                 let mut should_hide = false;
+                let mut needs_repaint = false;
                 LOCAL_STATE.with(|cell| {
                     let mut st = cell.borrow_mut();
                     if st.active.is_none() {
@@ -707,10 +803,27 @@ unsafe extern "system" fn toast_wnd_proc(
                     if target_alpha != st.alpha {
                         st.alpha = target_alpha;
                     }
+                    let track_w = if st.last_track_w > 0 {
+                        st.last_track_w
+                    } else {
+                        default_track_w
+                    };
+                    let next_key = ToastVisualKey {
+                        dpi,
+                        alpha: st.alpha,
+                        hover_zone: st.hover_zone,
+                        bar_fill_px: toast_bar_fill_px(st.remaining_ms, st.duration_ms, track_w),
+                    };
+                    needs_repaint = toast_timer_needs_repaint(
+                        st.hovered,
+                        st.dragging,
+                        st.last_render_key,
+                        next_key,
+                    );
                 });
                 if should_hide {
                     dismiss_toast(hwnd);
-                } else {
+                } else if needs_repaint {
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -863,6 +976,7 @@ unsafe extern "system" fn toast_wnd_proc(
                         st.remaining_ms = st.duration_ms.max(5000.0);
                         st.last_tick = Some(Instant::now());
                         st.alpha = 255;
+                        st.last_render_key = None;
                     }
                     st.drag_moved = false;
                 }
@@ -903,7 +1017,7 @@ unsafe extern "system" fn toast_wnd_proc(
         }
         WM_DESTROY => {
             LOCAL_STATE.with(|cell| {
-                cell.borrow_mut().dcomp.release();
+                cell.borrow_mut().release_render_cache();
             });
             unsafe {
                 PostQuitMessage(0);
@@ -948,25 +1062,40 @@ fn paint_toast(hwnd: HWND) {
     let scale = dpi_scale(hwnd);
     let sc = |v: f32| -> i32 { (v * scale).round() as i32 };
 
-    let Some(paint) = DCompPaintGuard::begin(hwnd) else {
-        return;
-    };
+    let paint = BeginPaintGuard::begin(hwnd);
     let cr = paint.client_rect();
     let w = paint.width();
     let h = paint.height();
-    let mem_dc = paint.dc();
 
-    // SAFETY: Renders offscreen 32-bit BGRA DIB and presents via DirectComposition Flip-Model MPO;
-    // every allocated GDI object is deselected and deleted before returning.
-    unsafe {
-        LOCAL_STATE.with(|cell| {
-            let mut st = cell.borrow_mut();
+    // SAFETY: Renders offscreen 32-bit BGRA DIB (reused while visible) and presents via
+    // DirectComposition Flip-Model MPO; cached fonts are deselected before returning and freed on dismiss.
+    LOCAL_STATE.with(|cell| {
+        let st = &mut *cell.borrow_mut();
+        let Some(dib) = st.dib.ensure(w, h) else {
+            return;
+        };
+        let mem_dc = dib.dc();
+
+        unsafe {
             let Some(toast) = st.active.clone() else {
                 let bg = CreateSolidBrush(rgb(9, 9, 11));
                 FillRect(mem_dc, &cr, bg);
                 let _ = DeleteObject(bg.into());
+                st.last_render_key = None;
+                let dib_slice = dib.flush_and_pixels();
+                let alpha = st.alpha;
+                let _ = st
+                    .dcomp
+                    .present_bgra(hwnd, dib_slice, w as u32, h as u32, alpha);
                 return;
             };
+
+            let fonts = ToastFonts::ensure(&mut st.fonts, scale);
+            let badge_font = fonts.badge;
+            let title_font = fonts.title;
+            let sub_font = fonts.sub;
+            let btn_font = fonts.btn;
+            let close_font = fonts.close;
 
             let (card_bg, accent, pill_bg, pill_text) = tone_colors(toast.tone);
             let bg_brush = CreateSolidBrush(card_bg);
@@ -987,13 +1116,6 @@ fn paint_toast(hwnd: HWND) {
             FrameRect(mem_dc, &cr, accent_brush);
 
             let _ = SetBkMode(mem_dc, TRANSPARENT);
-
-            // Fonts
-            let badge_font = create_gdi_font(sc(11.0), 700, "Consolas");
-            let title_font = create_gdi_font(sc(13.5), 600, "Segoe UI");
-            let sub_font = create_gdi_font(sc(11.0), 400, "Consolas");
-            let btn_font = create_gdi_font(sc(10.5), 700, "Consolas");
-            let close_font = create_gdi_font(sc(16.0), 700, "Segoe UI");
 
             // ── Top Row: Badge Pill + Title + Close × ────────────────────────────────────────
             let badge_chars = toast.badge.chars().count().clamp(4, 16) as f32;
@@ -1154,12 +1276,8 @@ fn paint_toast(hwnd: HWND) {
             FillRect(mem_dc, &bar_track, track_brush);
             let _ = DeleteObject(track_brush.into());
 
-            let frac = if st.duration_ms > 0.0 {
-                (st.remaining_ms / st.duration_ms).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let fill_w = (((bar_track.right - bar_track.left) as f64) * frac).round() as i32;
+            let track_w = bar_track.right - bar_track.left;
+            let fill_w = toast_bar_fill_px(st.remaining_ms, st.duration_ms, track_w);
             if fill_w > 0 {
                 let bar_fill = RECT {
                     left: bar_track.left,
@@ -1170,20 +1288,20 @@ fn paint_toast(hwnd: HWND) {
                 FillRect(mem_dc, &bar_fill, accent_brush);
             }
 
-            // Restore & release all GDI objects
+            // Restore stock font & release per-paint brush
             SelectObject(mem_dc, old_font);
-            let _ = DeleteObject(badge_font.into());
-            let _ = DeleteObject(title_font.into());
-            let _ = DeleteObject(sub_font.into());
-            let _ = DeleteObject(btn_font.into());
-            let _ = DeleteObject(close_font.into());
             let _ = DeleteObject(accent_brush.into());
-        });
-    }
 
-    let dib_slice = paint.flush_and_pixels();
-    LOCAL_STATE.with(|cell| {
-        let mut st = cell.borrow_mut();
+            st.last_track_w = track_w;
+            st.last_render_key = Some(ToastVisualKey {
+                dpi: dpi_key(scale),
+                alpha: st.alpha,
+                hover_zone: st.hover_zone,
+                bar_fill_px: fill_w,
+            });
+        }
+
+        let dib_slice = dib.flush_and_pixels();
         let alpha = st.alpha;
         let _ = st
             .dcomp
@@ -1316,5 +1434,67 @@ mod tests {
                 rerouted_secondary: false,
             }
         );
+    }
+
+    #[test]
+    fn toast_timer_skips_repaints_while_hovered_or_dragging_and_paints_on_change() {
+        let k0 = ToastVisualKey {
+            dpi: 96,
+            alpha: TOAST_PEAK_ALPHA,
+            hover_zone: HitZone::Body,
+            bar_fill_px: toast_bar_fill_px(4000.0, 5000.0, 418),
+        };
+        // Initial frame must paint.
+        assert!(toast_timer_needs_repaint(false, false, None, k0));
+
+        // While hovered or dragging with unchanged visual state, timer skips 100% of repaints (0 Hz).
+        assert!(!toast_timer_needs_repaint(true, false, Some(k0), k0));
+        assert!(!toast_timer_needs_repaint(false, true, Some(k0), k0));
+
+        // Progress bar advancing by >= 1 pixel triggers repaint.
+        let k_prog = ToastVisualKey {
+            bar_fill_px: toast_bar_fill_px(3967.0, 5000.0, 418),
+            ..k0
+        };
+        assert_ne!(k_prog.bar_fill_px, k0.bar_fill_px);
+        assert!(toast_timer_needs_repaint(false, false, Some(k0), k_prog));
+
+        // Alpha fade or hover zone change triggers repaint.
+        let k_fade = ToastVisualKey { alpha: 180, ..k0 };
+        assert!(toast_timer_needs_repaint(false, false, Some(k0), k_fade));
+        let k_hover = ToastVisualKey {
+            hover_zone: HitZone::Close,
+            ..k0
+        };
+        assert!(toast_timer_needs_repaint(true, false, Some(k0), k_hover));
+    }
+
+    #[test]
+    fn toast_render_cache_reuses_invalidates_on_dpi_and_frees_on_dismiss() {
+        let mut st = ToastLocalState::default();
+        assert!(!st.dib.is_allocated());
+        assert!(st.fonts.is_none());
+
+        let f1 = ToastFonts::ensure(&mut st.fonts, 1.0).title;
+        let f2 = ToastFonts::ensure(&mut st.fonts, 1.0).title;
+        assert_eq!(f1, f2, "identical DPI must reuse cached ToastFonts");
+        assert!(st.dib.ensure(420, 72).is_some());
+        st.last_track_w = 418;
+        st.last_render_key = Some(ToastVisualKey {
+            dpi: 96,
+            alpha: TOAST_PEAK_ALPHA,
+            hover_zone: HitZone::Body,
+            bar_fill_px: 418,
+        });
+
+        let f3 = ToastFonts::ensure(&mut st.fonts, 1.5).title;
+        assert_eq!(st.fonts.as_ref().map(|f| f.dpi), Some(144));
+        assert_ne!(f1, f3, "DPI change must recreate ToastFonts");
+
+        st.release_render_cache();
+        assert!(!st.dib.is_allocated());
+        assert!(st.fonts.is_none());
+        assert!(st.last_render_key.is_none());
+        assert_eq!(st.last_track_w, 0);
     }
 }

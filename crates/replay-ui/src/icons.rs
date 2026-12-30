@@ -13,7 +13,7 @@
 //! Rune Icons (`https://www.runeicons.com/`, `https://github.com/Runeicons/runeicons`)
 //! are licensed under the Apache License, Version 2.0.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use crate::theme::{IconFill, active_theme};
 use egui::{
@@ -747,57 +747,106 @@ fn cached_wisp_logo_rgba() -> &'static CachedLogoRgba {
     })
 }
 
-/// Software-composite a tinted [`WispIcon`] directly into a top-down 32-bit BGRA surface
-/// (`dst_bgra.len() >= dst_w * dst_h * 4`) using exact area-box filtering from the embedded
-/// 48×48 Rune Icons alpha mask. Keeps Win32 DirectComposition overlays crisp at every DPI
-/// without requiring an `egui` or OpenGL context.
-#[allow(clippy::too_many_arguments)]
-pub fn blit_icon_bgra(
-    dst_bgra: &mut [u8],
-    dst_w: usize,
-    dst_h: usize,
-    dst_x: i32,
-    dst_y: i32,
-    dst_size: i32,
-    icon: WispIcon,
-    rgb: (u8, u8, u8),
-    opacity: u8,
-) {
-    if dst_size <= 0 || opacity == 0 || dst_w == 0 || dst_h == 0 {
-        return;
-    }
-    let expected = dst_w.saturating_mul(dst_h).saturating_mul(4);
-    if dst_bgra.len() < expected {
-        return;
+/// Maximum total pixel-buffer bytes retained by the software BGRA icon/logo sprite cache.
+/// Kept strictly below 64 KiB (even including vector/entry metadata) while holding all active
+/// Tray Menu sprites simultaneously across 100%, 150%, and 200% DPI monitors (~40 KiB total).
+const MAX_SPRITE_CACHE_BYTES: usize = 56 * 1024;
+/// Upper bound on cached square sprite dimensions (largest 200% DPI menu sprite is 40×40).
+const MAX_CACHED_SPRITE_SIZE: usize = 64;
+
+struct CachedIconMask {
+    key: (WispIcon, u16),
+    alpha: Box<[u8]>,
+}
+
+struct CachedLogoBitmap {
+    size: u16,
+    /// Premultiplied BGRA pixels `[pb, pg, pr, alpha]`, length `size * size * 4`.
+    premul_bgra: Box<[u8]>,
+}
+
+#[derive(Default)]
+struct SpriteCache {
+    icons: Vec<CachedIconMask>,
+    logos: Vec<CachedLogoBitmap>,
+    total_bytes: usize,
+}
+
+impl SpriteCache {
+    fn evict_to_fit(&mut self, incoming_bytes: usize) {
+        while self.total_bytes.saturating_add(incoming_bytes) > MAX_SPRITE_CACHE_BYTES {
+            if !self.icons.is_empty() {
+                let removed = self.icons.remove(0);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.alpha.len());
+            } else if !self.logos.is_empty() {
+                let removed = self.logos.remove(0);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.premul_bgra.len());
+            } else {
+                break;
+            }
+        }
     }
 
+    fn get_or_insert_icon(&mut self, icon: WispIcon, size: u16) -> &[u8] {
+        let key = (icon, size);
+        if let Some(pos) = self.icons.iter().position(|e| e.key == key) {
+            return &self.icons[pos].alpha;
+        }
+        let mask = sample_icon_alpha_mask(icon, usize::from(size));
+        let len = mask.len();
+        self.evict_to_fit(len);
+        self.total_bytes += len;
+        self.icons.push(CachedIconMask { key, alpha: mask });
+        &self.icons[self.icons.len() - 1].alpha
+    }
+
+    fn get_or_insert_logo(&mut self, size: u16) -> &[u8] {
+        if let Some(pos) = self.logos.iter().position(|e| e.size == size) {
+            return &self.logos[pos].premul_bgra;
+        }
+        let bitmap = sample_logo_premul_bgra(usize::from(size));
+        let len = bitmap.len();
+        self.evict_to_fit(len);
+        self.total_bytes += len;
+        self.logos.push(CachedLogoBitmap {
+            size,
+            premul_bgra: bitmap,
+        });
+        &self.logos[self.logos.len() - 1].premul_bgra
+    }
+}
+
+fn sprite_cache() -> &'static Mutex<SpriteCache> {
+    static CACHE: OnceLock<Mutex<SpriteCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SpriteCache::default()))
+}
+
+#[inline]
+fn div_255_round(x: u32) -> u32 {
+    // Exact round-to-nearest for `x / 255` over `0..=65025` (matches `(x + 127) / 255`).
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Exact area-box downsample of a 48×48 embedded Rune Icon cell into a `size × size` 8-bit alpha mask.
+fn sample_icon_alpha_mask(icon: WispIcon, size: usize) -> Box<[u8]> {
     let atlas = cached_alpha_atlas();
     let idx = icon as u32;
     let cell_x0 = ((idx % ATLAS_COLS) * CELL_STRIDE + CELL_PAD) as f32;
     let cell_y0 = ((idx / ATLAS_COLS) * CELL_STRIDE + CELL_PAD) as f32;
     let inner = CELL_INNER as f32;
-    let scale = inner / dst_size as f32;
+    let scale = inner / size as f32;
 
-    let x_start = dst_x.max(0);
-    let y_start = dst_y.max(0);
-    let x_end = (dst_x + dst_size).min(dst_w as i32);
-    let y_end = (dst_y + dst_size).min(dst_h as i32);
-    if x_start >= x_end || y_start >= y_end {
-        return;
-    }
-
-    let (sr, sg, sb) = (f32::from(rgb.0), f32::from(rgb.1), f32::from(rgb.2));
-    let op_mul = f32::from(opacity) / 255.0;
-
-    for py in y_start..y_end {
-        let sy0 = cell_y0 + (py - dst_y) as f32 * scale;
+    let mut out = vec![0_u8; size * size];
+    for ly in 0..size {
+        let sy0 = cell_y0 + ly as f32 * scale;
         let sy1 = (sy0 + scale).min(cell_y0 + inner);
         let iy0 = (sy0.floor() as usize).min(ATLAS_H as usize - 1);
         let iy1 = (sy1.ceil() as usize).min(ATLAS_H as usize).max(iy0 + 1);
 
-        let row_off = (py as usize) * dst_w * 4;
-        for px in x_start..x_end {
-            let sx0 = cell_x0 + (px - dst_x) as f32 * scale;
+        let dst_row = ly * size;
+        for lx in 0..size {
+            let sx0 = cell_x0 + lx as f32 * scale;
             let sx1 = (sx0 + scale).min(cell_x0 + inner);
             let ix0 = (sx0.floor() as usize).min(ATLAS_W as usize - 1);
             let ix1 = (sx1.ceil() as usize).min(ATLAS_W as usize).max(ix0 + 1);
@@ -820,60 +869,33 @@ pub fn blit_icon_bgra(
                     weight += w;
                 }
             }
-            if weight <= 0.0 {
-                continue;
+            if weight > 0.0 {
+                let a = acc / weight;
+                if a > 0.51 {
+                    out[dst_row + lx] = a.round().clamp(0.0, 255.0) as u8;
+                }
             }
-            let a = (acc / (weight * 255.0)) * op_mul;
-            if a <= 0.002 {
-                continue;
-            }
-            let inv = 1.0 - a;
-            let off = row_off + (px as usize) * 4;
-            dst_bgra[off] = (sb * a + f32::from(dst_bgra[off]) * inv).round() as u8;
-            dst_bgra[off + 1] = (sg * a + f32::from(dst_bgra[off + 1]) * inv).round() as u8;
-            dst_bgra[off + 2] = (sr * a + f32::from(dst_bgra[off + 2]) * inv).round() as u8;
         }
     }
+    out.into_boxed_slice()
 }
 
-/// Software-composite the official embedded Wisp brand mark (`wisp_logo.png`) directly into a
-/// top-down 32-bit BGRA surface with exact area-box downsampling.
-pub fn blit_wisp_logo_bgra(
-    dst_bgra: &mut [u8],
-    dst_w: usize,
-    dst_h: usize,
-    dst_x: i32,
-    dst_y: i32,
-    dst_size: i32,
-) {
-    if dst_size <= 0 || dst_w == 0 || dst_h == 0 {
-        return;
-    }
-    let expected = dst_w.saturating_mul(dst_h).saturating_mul(4);
-    if dst_bgra.len() < expected {
-        return;
-    }
+/// Exact area-box downsample of the embedded Wisp logo into a `size × size` premultiplied BGRA bitmap.
+fn sample_logo_premul_bgra(size: usize) -> Box<[u8]> {
     let logo = cached_wisp_logo_rgba();
-    let scale_x = logo.width as f32 / dst_size as f32;
-    let scale_y = logo.height as f32 / dst_size as f32;
+    let scale_x = logo.width as f32 / size as f32;
+    let scale_y = logo.height as f32 / size as f32;
 
-    let x_start = dst_x.max(0);
-    let y_start = dst_y.max(0);
-    let x_end = (dst_x + dst_size).min(dst_w as i32);
-    let y_end = (dst_y + dst_size).min(dst_h as i32);
-    if x_start >= x_end || y_start >= y_end {
-        return;
-    }
-
-    for py in y_start..y_end {
-        let sy0 = (py - dst_y) as f32 * scale_y;
+    let mut out = vec![0_u8; size * size * 4];
+    for ly in 0..size {
+        let sy0 = ly as f32 * scale_y;
         let sy1 = (sy0 + scale_y).min(logo.height as f32);
         let iy0 = (sy0.floor() as usize).min(logo.height - 1);
         let iy1 = (sy1.ceil() as usize).min(logo.height).max(iy0 + 1);
 
-        let row_off = (py as usize) * dst_w * 4;
-        for px in x_start..x_end {
-            let sx0 = (px - dst_x) as f32 * scale_x;
+        let dst_row = ly * size * 4;
+        for lx in 0..size {
+            let sx0 = lx as f32 * scale_x;
             let sx1 = (sx0 + scale_x).min(logo.width as f32);
             let ix0 = (sx0.floor() as usize).min(logo.width - 1);
             let ix1 = (sx1.ceil() as usize).min(logo.width).max(ix0 + 1);
@@ -911,21 +933,216 @@ pub fn blit_wisp_logo_bgra(
             if a <= 0.002 {
                 continue;
             }
-            let pr = acc_r / weight;
-            let pg = acc_g / weight;
-            let pb = acc_b / weight;
-            let inv = 1.0 - a;
-            let off = row_off + (px as usize) * 4;
-            dst_bgra[off] = (pb + f32::from(dst_bgra[off]) * inv)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            dst_bgra[off + 1] = (pg + f32::from(dst_bgra[off + 1]) * inv)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            dst_bgra[off + 2] = (pr + f32::from(dst_bgra[off + 2]) * inv)
-                .round()
-                .clamp(0.0, 255.0) as u8;
+            let off = dst_row + lx * 4;
+            out[off] = (acc_b / weight).round().clamp(0.0, 255.0) as u8;
+            out[off + 1] = (acc_g / weight).round().clamp(0.0, 255.0) as u8;
+            out[off + 2] = (acc_r / weight).round().clamp(0.0, 255.0) as u8;
+            out[off + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
         }
+    }
+    out.into_boxed_slice()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_alpha_mask_bgra(
+    dst_bgra: &mut [u8],
+    dst_w: usize,
+    mask: &[u8],
+    mask_size: usize,
+    dst_x: i32,
+    dst_y: i32,
+    x_start: i32,
+    y_start: i32,
+    x_end: i32,
+    y_end: i32,
+    rgb: (u8, u8, u8),
+    opacity: u8,
+) {
+    let (sr, sg, sb) = (u32::from(rgb.0), u32::from(rgb.1), u32::from(rgb.2));
+    let op = u32::from(opacity);
+    let src_x0 = (x_start - dst_x) as usize;
+    let span = (x_end - x_start) as usize;
+
+    for py in y_start..y_end {
+        let src_row_start = ((py - dst_y) as usize) * mask_size + src_x0;
+        let dst_row_start = ((py as usize) * dst_w + (x_start as usize)) * 4;
+        let mask_row = &mask[src_row_start..src_row_start + span];
+        let dst_row = &mut dst_bgra[dst_row_start..dst_row_start + span * 4];
+
+        if opacity == 255 {
+            for (i, &ma) in mask_row.iter().enumerate() {
+                if ma == 0 {
+                    continue;
+                }
+                let off = i * 4;
+                if ma == 255 {
+                    dst_row[off] = rgb.2;
+                    dst_row[off + 1] = rgb.1;
+                    dst_row[off + 2] = rgb.0;
+                    continue;
+                }
+                let a = u32::from(ma);
+                let inv = 255 - a;
+                dst_row[off] = div_255_round(sb * a + u32::from(dst_row[off]) * inv) as u8;
+                dst_row[off + 1] = div_255_round(sg * a + u32::from(dst_row[off + 1]) * inv) as u8;
+                dst_row[off + 2] = div_255_round(sr * a + u32::from(dst_row[off + 2]) * inv) as u8;
+            }
+        } else {
+            for (i, &ma) in mask_row.iter().enumerate() {
+                if ma == 0 {
+                    continue;
+                }
+                let a = div_255_round(u32::from(ma) * op);
+                if a == 0 {
+                    continue;
+                }
+                let off = i * 4;
+                let inv = 255 - a;
+                dst_row[off] = div_255_round(sb * a + u32::from(dst_row[off]) * inv) as u8;
+                dst_row[off + 1] = div_255_round(sg * a + u32::from(dst_row[off + 1]) * inv) as u8;
+                dst_row[off + 2] = div_255_round(sr * a + u32::from(dst_row[off + 2]) * inv) as u8;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_premul_bgra(
+    dst_bgra: &mut [u8],
+    dst_w: usize,
+    src_premul: &[u8],
+    src_size: usize,
+    dst_x: i32,
+    dst_y: i32,
+    x_start: i32,
+    y_start: i32,
+    x_end: i32,
+    y_end: i32,
+) {
+    let src_x0 = (x_start - dst_x) as usize;
+    let span = (x_end - x_start) as usize;
+
+    for py in y_start..y_end {
+        let src_row_start = (((py - dst_y) as usize) * src_size + src_x0) * 4;
+        let dst_row_start = ((py as usize) * dst_w + (x_start as usize)) * 4;
+        let src_row = &src_premul[src_row_start..src_row_start + span * 4];
+        let dst_row = &mut dst_bgra[dst_row_start..dst_row_start + span * 4];
+
+        for (sp, dp) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = sp[3];
+            if a == 0 {
+                continue;
+            }
+            if a == 255 {
+                dp[0] = sp[0];
+                dp[1] = sp[1];
+                dp[2] = sp[2];
+                continue;
+            }
+            let inv = 255 - u32::from(a);
+            dp[0] = (u32::from(sp[0]) + div_255_round(u32::from(dp[0]) * inv)).min(255) as u8;
+            dp[1] = (u32::from(sp[1]) + div_255_round(u32::from(dp[1]) * inv)).min(255) as u8;
+            dp[2] = (u32::from(sp[2]) + div_255_round(u32::from(dp[2]) * inv)).min(255) as u8;
+        }
+    }
+}
+
+/// Software-composite a tinted [`WispIcon`] directly into a top-down 32-bit BGRA surface
+/// (`dst_bgra.len() >= dst_w * dst_h * 4`) using pre-downsampled area-box integer alpha masks
+/// cached per `(icon, dst_size)`. Keeps Win32 DirectComposition overlays crisp at every DPI
+/// without requiring an `egui` or OpenGL context.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_icon_bgra(
+    dst_bgra: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    dst_x: i32,
+    dst_y: i32,
+    dst_size: i32,
+    icon: WispIcon,
+    rgb: (u8, u8, u8),
+    opacity: u8,
+) {
+    if dst_size <= 0 || opacity == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let expected = dst_w.saturating_mul(dst_h).saturating_mul(4);
+    if dst_bgra.len() < expected {
+        return;
+    }
+
+    let x_start = dst_x.max(0);
+    let y_start = dst_y.max(0);
+    let x_end = (dst_x + dst_size).min(dst_w as i32);
+    let y_end = (dst_y + dst_size).min(dst_h as i32);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+
+    let size = dst_size as usize;
+    if size <= MAX_CACHED_SPRITE_SIZE {
+        let mut cache = sprite_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mask = cache.get_or_insert_icon(icon, size as u16);
+        composite_alpha_mask_bgra(
+            dst_bgra, dst_w, mask, size, dst_x, dst_y, x_start, y_start, x_end, y_end, rgb, opacity,
+        );
+    } else {
+        let mask = sample_icon_alpha_mask(icon, size);
+        composite_alpha_mask_bgra(
+            dst_bgra, dst_w, &mask, size, dst_x, dst_y, x_start, y_start, x_end, y_end, rgb,
+            opacity,
+        );
+    }
+}
+
+/// Software-composite the official embedded Wisp brand mark (`wisp_logo.png`) directly into a
+/// top-down 32-bit BGRA surface using pre-downsampled area-box premultiplied BGRA bitmaps cached
+/// per `dst_size`.
+pub fn blit_wisp_logo_bgra(
+    dst_bgra: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    dst_x: i32,
+    dst_y: i32,
+    dst_size: i32,
+) {
+    if dst_size <= 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let expected = dst_w.saturating_mul(dst_h).saturating_mul(4);
+    if dst_bgra.len() < expected {
+        return;
+    }
+
+    let x_start = dst_x.max(0);
+    let y_start = dst_y.max(0);
+    let x_end = (dst_x + dst_size).min(dst_w as i32);
+    let y_end = (dst_y + dst_size).min(dst_h as i32);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+
+    let size = dst_size as usize;
+    if size <= MAX_CACHED_SPRITE_SIZE {
+        let mut cache = sprite_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let premul = cache.get_or_insert_logo(size as u16);
+        composite_premul_bgra(
+            dst_bgra, dst_w, premul, size, dst_x, dst_y, x_start, y_start, x_end, y_end,
+        );
+    } else {
+        let premul = sample_logo_premul_bgra(size);
+        composite_premul_bgra(
+            dst_bgra, dst_w, &premul, size, dst_x, dst_y, x_start, y_start, x_end, y_end,
+        );
     }
 }
 
@@ -1059,5 +1276,233 @@ mod tests {
             .filter(|p| p[0] > 10 || p[1] > 10 || p[2] > 10)
             .count();
         assert!(logo_pixels >= 100, "expected visible composited Wisp logo");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_icon_bgra_reference(
+        dst_bgra: &mut [u8],
+        dst_w: usize,
+        dst_h: usize,
+        dst_x: i32,
+        dst_y: i32,
+        dst_size: i32,
+        icon: WispIcon,
+        rgb: (u8, u8, u8),
+        opacity: u8,
+    ) {
+        let atlas = cached_alpha_atlas();
+        let idx = icon as u32;
+        let cell_x0 = ((idx % ATLAS_COLS) * CELL_STRIDE + CELL_PAD) as f32;
+        let cell_y0 = ((idx / ATLAS_COLS) * CELL_STRIDE + CELL_PAD) as f32;
+        let inner = CELL_INNER as f32;
+        let scale = inner / dst_size as f32;
+        let x_start = dst_x.max(0);
+        let y_start = dst_y.max(0);
+        let x_end = (dst_x + dst_size).min(dst_w as i32);
+        let y_end = (dst_y + dst_size).min(dst_h as i32);
+        let (sr, sg, sb) = (f32::from(rgb.0), f32::from(rgb.1), f32::from(rgb.2));
+        let op_mul = f32::from(opacity) / 255.0;
+
+        for py in y_start..y_end {
+            let sy0 = cell_y0 + (py - dst_y) as f32 * scale;
+            let sy1 = (sy0 + scale).min(cell_y0 + inner);
+            let iy0 = (sy0.floor() as usize).min(ATLAS_H as usize - 1);
+            let iy1 = (sy1.ceil() as usize).min(ATLAS_H as usize).max(iy0 + 1);
+            let row_off = (py as usize) * dst_w * 4;
+            for px in x_start..x_end {
+                let sx0 = cell_x0 + (px - dst_x) as f32 * scale;
+                let sx1 = (sx0 + scale).min(cell_x0 + inner);
+                let ix0 = (sx0.floor() as usize).min(ATLAS_W as usize - 1);
+                let ix1 = (sx1.ceil() as usize).min(ATLAS_W as usize).max(ix0 + 1);
+                let mut acc = 0.0_f32;
+                let mut weight = 0.0_f32;
+                for iy in iy0..iy1 {
+                    let wy = ((iy as f32 + 1.0).min(sy1) - (iy as f32).max(sy0)).max(0.0);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    let src_row = iy * atlas.width;
+                    for ix in ix0..ix1 {
+                        let wx = ((ix as f32 + 1.0).min(sx1) - (ix as f32).max(sx0)).max(0.0);
+                        if wx <= 0.0 {
+                            continue;
+                        }
+                        let w = wx * wy;
+                        acc += f32::from(atlas.alpha[src_row + ix]) * w;
+                        weight += w;
+                    }
+                }
+                if weight <= 0.0 {
+                    continue;
+                }
+                let a = (acc / (weight * 255.0)) * op_mul;
+                if a <= 0.002 {
+                    continue;
+                }
+                let inv = 1.0 - a;
+                let off = row_off + (px as usize) * 4;
+                dst_bgra[off] = (sb * a + f32::from(dst_bgra[off]) * inv).round() as u8;
+                dst_bgra[off + 1] = (sg * a + f32::from(dst_bgra[off + 1]) * inv).round() as u8;
+                dst_bgra[off + 2] = (sr * a + f32::from(dst_bgra[off + 2]) * inv).round() as u8;
+            }
+        }
+    }
+
+    fn blit_wisp_logo_bgra_reference(
+        dst_bgra: &mut [u8],
+        dst_w: usize,
+        dst_h: usize,
+        dst_x: i32,
+        dst_y: i32,
+        dst_size: i32,
+    ) {
+        let logo = cached_wisp_logo_rgba();
+        let scale_x = logo.width as f32 / dst_size as f32;
+        let scale_y = logo.height as f32 / dst_size as f32;
+        let x_start = dst_x.max(0);
+        let y_start = dst_y.max(0);
+        let x_end = (dst_x + dst_size).min(dst_w as i32);
+        let y_end = (dst_y + dst_size).min(dst_h as i32);
+
+        for py in y_start..y_end {
+            let sy0 = (py - dst_y) as f32 * scale_y;
+            let sy1 = (sy0 + scale_y).min(logo.height as f32);
+            let iy0 = (sy0.floor() as usize).min(logo.height - 1);
+            let iy1 = (sy1.ceil() as usize).min(logo.height).max(iy0 + 1);
+            let row_off = (py as usize) * dst_w * 4;
+            for px in x_start..x_end {
+                let sx0 = (px - dst_x) as f32 * scale_x;
+                let sx1 = (sx0 + scale_x).min(logo.width as f32);
+                let ix0 = (sx0.floor() as usize).min(logo.width - 1);
+                let ix1 = (sx1.ceil() as usize).min(logo.width).max(ix0 + 1);
+                let mut acc_r = 0.0_f32;
+                let mut acc_g = 0.0_f32;
+                let mut acc_b = 0.0_f32;
+                let mut acc_a = 0.0_f32;
+                let mut weight = 0.0_f32;
+                for iy in iy0..iy1 {
+                    let wy = ((iy as f32 + 1.0).min(sy1) - (iy as f32).max(sy0)).max(0.0);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    let src_row = iy * logo.width;
+                    for ix in ix0..ix1 {
+                        let wx = ((ix as f32 + 1.0).min(sx1) - (ix as f32).max(sx0)).max(0.0);
+                        if wx <= 0.0 {
+                            continue;
+                        }
+                        let w = wx * wy;
+                        let idx = (src_row + ix) * 4;
+                        let pa = f32::from(logo.rgba[idx + 3]) / 255.0;
+                        acc_r += f32::from(logo.rgba[idx]) * pa * w;
+                        acc_g += f32::from(logo.rgba[idx + 1]) * pa * w;
+                        acc_b += f32::from(logo.rgba[idx + 2]) * pa * w;
+                        acc_a += pa * w;
+                        weight += w;
+                    }
+                }
+                if weight <= 0.0 {
+                    continue;
+                }
+                let a = (acc_a / weight).clamp(0.0, 1.0);
+                if a <= 0.002 {
+                    continue;
+                }
+                let pr = acc_r / weight;
+                let pg = acc_g / weight;
+                let pb = acc_b / weight;
+                let inv = 1.0 - a;
+                let off = row_off + (px as usize) * 4;
+                dst_bgra[off] = (pb + f32::from(dst_bgra[off]) * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                dst_bgra[off + 1] = (pg + f32::from(dst_bgra[off + 1]) * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                dst_bgra[off + 2] = (pr + f32::from(dst_bgra[off + 2]) * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn cached_icon_and_logo_blits_match_area_box_reference() {
+        let cases = [
+            (WispIcon::History, 14, (52, 211, 153), 255, 6, 6),
+            (WispIcon::Zap, 15, (165, 174, 255), 255, 10, 12),
+            (WispIcon::ChevronRight, 12, (251, 191, 36), 220, -3, 4),
+            (WispIcon::Settings, 24, (230, 230, 240), 180, 44, 44),
+            (WispIcon::LogOut, 32, (248, 113, 113), 255, 12, 12),
+        ];
+
+        for (icon, size, rgb, opacity, x, y) in cases {
+            let mut fast = vec![24_u8; 64 * 64 * 4];
+            let mut reference = vec![24_u8; 64 * 64 * 4];
+            // Call twice to cover both cache miss and cache hit paths.
+            blit_icon_bgra(&mut fast, 64, 64, x, y, size, icon, rgb, opacity);
+            let mut fast_hit = vec![24_u8; 64 * 64 * 4];
+            blit_icon_bgra(&mut fast_hit, 64, 64, x, y, size, icon, rgb, opacity);
+            assert_eq!(
+                fast, fast_hit,
+                "cache hit must be bit-exact with cache miss"
+            );
+
+            blit_icon_bgra_reference(&mut reference, 64, 64, x, y, size, icon, rgb, opacity);
+            let max_diff = fast
+                .iter()
+                .zip(reference.iter())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "icon {icon:?} size={size} opacity={opacity} exceeded 1 LSB diff: {max_diff}"
+            );
+        }
+
+        for (size, x, y) in [(20, 8, 8), (30, 6, 6), (40, -5, 32)] {
+            let mut fast = vec![18_u8; 64 * 64 * 4];
+            let mut reference = vec![18_u8; 64 * 64 * 4];
+            blit_wisp_logo_bgra(&mut fast, 64, 64, x, y, size);
+            let mut fast_hit = vec![18_u8; 64 * 64 * 4];
+            blit_wisp_logo_bgra(&mut fast_hit, 64, 64, x, y, size);
+            assert_eq!(fast, fast_hit, "logo cache hit must be bit-exact with miss");
+
+            blit_wisp_logo_bgra_reference(&mut reference, 64, 64, x, y, size);
+            let max_diff = fast
+                .iter()
+                .zip(reference.iter())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "logo size={size} exceeded 1 LSB diff against reference: {max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn sprite_cache_stays_strictly_bounded_under_64_kib() {
+        let mut cache = SpriteCache::default();
+        for &size in &[16_u16, 24, 32, 48] {
+            for &icon in WispIcon::ALL {
+                let mask = cache.get_or_insert_icon(icon, size);
+                assert_eq!(mask.len(), usize::from(size) * usize::from(size));
+                assert!(
+                    cache.total_bytes <= MAX_SPRITE_CACHE_BYTES,
+                    "cache exceeded bound: {} > {}",
+                    cache.total_bytes,
+                    MAX_SPRITE_CACHE_BYTES
+                );
+            }
+        }
+        for &size in &[20_u16, 30, 40, 64] {
+            let logo = cache.get_or_insert_logo(size);
+            assert_eq!(logo.len(), usize::from(size) * usize::from(size) * 4);
+            assert!(cache.total_bytes <= MAX_SPRITE_CACHE_BYTES);
+        }
+        const { assert!(MAX_SPRITE_CACHE_BYTES < 64 * 1024) };
     }
 }

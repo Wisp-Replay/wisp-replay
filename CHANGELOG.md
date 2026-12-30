@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Cached pre-downsampled integer icon/logo BGRA sprites (<64 KiB bounded cache), reused GDI offscreen DIBs and DPI-keyed fonts while the daemon Tray Menu, Minimal HUD, and Toast windows are visible (freeing all handles immediately on hide for 0 B idle RAM), and skipped redundant timer repaints when visual state has not changed.
 - Buffered MP4 audio extraction and lossless trim sample I/O in `crates/replay-mux` using tracked offset skipping, single-pass interleaved multi-track reads, and contiguous track payload buffers, eliminating per-sample `seek`/`read_exact` syscalls when exporting or trimming clips.
 - Accelerated live H.264/HEVC keyframe detection and MP4 clip saving/streaming muxing: `contains_idr_nal` and `contains_hevc_keyframe` now run zero-allocation and exit on the first VCL slice NAL instead of scanning full P-frame payloads, Annex-B NAL scanning uses runtime-dispatched AVX2 with a safe portable `u64` SWAR fallback, and MP4 muxing streams length-prefixed NALs directly to the buffered writer without intermediate per-frame copies.
 - Sped up live multi-track QPC audio alignment (`QpcStemAligner`) with a bounded O(1) `VecDeque` ring buffer, chunked `copy_from_slice` ingestion, zero-allocation silent packet tracking, and move-out `drain_ready`, and sped up multi-track export downmixing by hoisting per-block `BTreeMap` lookups per contiguous run and recycling flushed PCM scratch blocks.

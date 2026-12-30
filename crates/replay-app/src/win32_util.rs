@@ -76,6 +76,11 @@ pub(crate) fn dpi_scale(hwnd: HWND) -> f32 {
     if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
 }
 
+/// Quantize a floating-point DPI scale factor into an exact integer DPI cache key (`96`, `120`, `144`, `192`, ...).
+pub(crate) fn dpi_key(scale: f32) -> u32 {
+    (scale * 96.0).round().max(1.0) as u32
+}
+
 /// Return the effective DPI scale factor (`dpi_x / 96.0`) for `hmon`, falling back to
 /// `fallback_hwnd`'s DPI or `1.0`.
 pub(crate) fn monitor_dpi_scale(hmon: HMONITOR, fallback_hwnd: Option<HWND>) -> f32 {
@@ -593,68 +598,85 @@ impl Drop for TopDownDib {
     }
 }
 
-/// RAII `WM_PAINT` session pairing `BeginPaint`/`EndPaint` with an offscreen [`TopDownDib`].
-///
-/// Drops the DIB before calling `EndPaint` so teardown order matches standard Win32 GDI rules.
-pub(crate) struct DCompPaintGuard {
-    hwnd: HWND,
-    ps: PAINTSTRUCT,
+/// Reusable offscreen [`TopDownDib`] slot that preserves GDI handles while an overlay is visible
+/// (recreating only when `(width, height)` changes) and frees 100% of backing memory on [`Self::release`].
+#[derive(Default)]
+pub(crate) struct DibCache {
     dib: Option<TopDownDib>,
 }
 
-impl DCompPaintGuard {
-    pub(crate) fn begin(hwnd: HWND) -> Option<Self> {
+impl DibCache {
+    /// Return a mutable reference to a cached [`TopDownDib`] matching `(width, height)`, recreating
+    /// only when empty or resized.
+    pub(crate) fn ensure(&mut self, width: i32, height: i32) -> Option<&mut TopDownDib> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needs_alloc = self
+            .dib
+            .as_ref()
+            .is_none_or(|d| d.width() != w || d.height() != h);
+        if needs_alloc {
+            self.dib = None;
+            self.dib = TopDownDib::new(w, h);
+        }
+        self.dib.as_mut()
+    }
+
+    /// Release the cached GDI memory DC and DIBSection immediately (`0 B` idle RAM when hidden).
+    pub(crate) fn release(&mut self) {
+        self.dib = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_allocated(&self) -> bool {
+        self.dib.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn size(&self) -> Option<(i32, i32)> {
+        self.dib.as_ref().map(|d| (d.width(), d.height()))
+    }
+}
+
+/// RAII `WM_PAINT` session pairing `BeginPaint`/`EndPaint` with client geometry for cached-DIB
+/// DirectComposition overlays.
+pub(crate) struct BeginPaintGuard {
+    hwnd: HWND,
+    ps: PAINTSTRUCT,
+    width: i32,
+    height: i32,
+}
+
+impl BeginPaintGuard {
+    pub(crate) fn begin(hwnd: HWND) -> Self {
         let mut ps = PAINTSTRUCT::default();
-        // SAFETY: Matches `BeginPaint` with `EndPaint` either immediately on DIB failure or in `Drop`.
+        // SAFETY: Always paired with `EndPaint` in `Drop`.
         unsafe {
             let _hdc = BeginPaint(hwnd, &mut ps);
             let mut client_rect = RECT::default();
             let _ = GetClientRect(hwnd, &mut client_rect);
-            let w = (client_rect.right - client_rect.left).max(1);
-            let h = (client_rect.bottom - client_rect.top).max(1);
-            let Some(dib) = TopDownDib::new(w, h) else {
-                let _ = EndPaint(hwnd, &ps);
-                return None;
-            };
-            Some(Self {
+            let width = (client_rect.right - client_rect.left).max(1);
+            let height = (client_rect.bottom - client_rect.top).max(1);
+            Self {
                 hwnd,
                 ps,
-                dib: Some(dib),
-            })
+                width,
+                height,
+            }
         }
     }
 
-    pub(crate) fn dc(&self) -> HDC {
-        self.dib.as_ref().expect("paint DIB alive").dc()
-    }
-
     pub(crate) fn width(&self) -> i32 {
-        self.dib.as_ref().expect("paint DIB alive").width()
+        self.width
     }
 
     pub(crate) fn height(&self) -> i32 {
-        self.dib.as_ref().expect("paint DIB alive").height()
-    }
-
-    pub(crate) fn flush_and_pixels(&self) -> &[u8] {
-        self.dib
-            .as_ref()
-            .expect("paint DIB alive")
-            .flush_and_pixels()
-    }
-
-    pub(crate) fn flush_and_pixels_mut(&mut self) -> &mut [u8] {
-        self.dib
-            .as_mut()
-            .expect("paint DIB alive")
-            .flush_and_pixels_mut()
+        self.height
     }
 }
 
-impl Drop for DCompPaintGuard {
+impl Drop for BeginPaintGuard {
     fn drop(&mut self) {
-        // Release the offscreen DIB & memory DC before ending the Win32 paint cycle.
-        drop(self.dib.take());
         // SAFETY: Balances `BeginPaint` called in `Self::begin`.
         unsafe {
             let _ = EndPaint(self.hwnd, &self.ps);
@@ -797,6 +819,36 @@ impl Drop for HighResWaitableTimer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dib_cache_reuses_same_size_recreates_on_resize_and_frees_on_release() {
+        let mut cache = DibCache::default();
+        assert!(!cache.is_allocated());
+
+        let (dc1, ptr1) = {
+            let d = cache.ensure(340, 620).expect("alloc initial DIB");
+            (d.dc(), d.flush_and_pixels().as_ptr())
+        };
+        assert_eq!(cache.size(), Some((340, 620)));
+
+        // Identical dimensions must reuse the exact same DC and backing pixel buffer.
+        let (dc2, ptr2) = {
+            let d = cache.ensure(340, 620).expect("reuse DIB");
+            (d.dc(), d.flush_and_pixels().as_ptr())
+        };
+        assert_eq!(dc1, dc2);
+        assert_eq!(ptr1, ptr2);
+
+        // Resizing (e.g. DPI change or banner added) recreates cleanly at the new dimensions.
+        let d3 = cache.ensure(510, 930).expect("resize DIB");
+        assert_eq!((d3.width(), d3.height()), (510, 930));
+        assert_eq!(cache.size(), Some((510, 930)));
+
+        // Release frees the DIB back to 0 B idle RAM.
+        cache.release();
+        assert!(!cache.is_allocated());
+        assert_eq!(cache.size(), None);
+    }
 
     const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT {

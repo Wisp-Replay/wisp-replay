@@ -46,8 +46,8 @@ use windows_core::PCWSTR;
 use crate::continuous_rec::format_rec_duration;
 use crate::dcomp_presenter::DCompPresenter;
 use crate::win32_util::{
-    DCompPaintGuard, create_gdi_font, extract_mouse_xy, pt_in_rect, request_mouse_leave_tracking,
-    rgb, to_wide_slice, to_wide_z,
+    BeginPaintGuard, DibCache, create_gdi_font, dpi_key, extract_mouse_xy, pt_in_rect,
+    request_mouse_leave_tracking, rgb, to_wide_slice, to_wide_z,
 };
 
 const TRAY_MENU_CLASS_NAME: &str = "WispTrayContextMenu";
@@ -759,9 +759,100 @@ fn monitor_info_and_dpi(pt: POINT) -> (RECT, RECT, f32) {
 type SnapshotFn = Box<dyn Fn() -> TrayMenuSnapshot>;
 type DispatchFn = Box<dyn Fn(TrayMenuAction)>;
 
+/// Visual render key for skipping redundant 250ms timer repaints when nothing visible changed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TrayMenuRenderKey {
+    dpi: u32,
+    focused: Option<TrayMenuAction>,
+    replay_buffering: bool,
+    is_running: bool,
+    is_starting: bool,
+    is_waiting_target: bool,
+    is_error: bool,
+    is_recording: bool,
+    recording_starting: bool,
+    recording_elapsed_secs: u64,
+    buffered_secs: u16,
+    target_lookback_secs: u16,
+    lit_ticks: u8,
+    active_codec_label: String,
+    target_fps: u32,
+    active_bookmarks: usize,
+    show_switch_main_monitor: bool,
+    update_banner: Option<UpdateBannerInfo>,
+    short_clip_secs: u16,
+    long_clip_secs: u16,
+    overlay_hotkey: String,
+    cope_overlay_hotkey: String,
+    record_hotkey: String,
+    short_clip_hotkey: String,
+    save_hotkey: String,
+    screenshot_hotkey: String,
+    bookmark_hotkey: String,
+    app_version: String,
+    extensions: TrayExtensionInfo,
+}
+
+impl TrayMenuRenderKey {
+    fn from_state(snap: &TrayMenuSnapshot, focused: Option<TrayMenuAction>, dpi: u32) -> Self {
+        let lit_ticks = if snap.replay_buffering {
+            ((snap.buffer_fill_frac() * 36.0).round() as usize).min(36) as u8
+        } else {
+            0
+        };
+        let recording_elapsed_secs = if snap.is_recording && !snap.recording_starting {
+            snap.recording_elapsed_secs.max(0.0).floor() as u64
+        } else {
+            0
+        };
+        Self {
+            dpi,
+            focused,
+            replay_buffering: snap.replay_buffering,
+            is_running: snap.is_running,
+            is_starting: snap.is_starting,
+            is_waiting_target: snap.is_waiting_target,
+            is_error: snap.is_error,
+            is_recording: snap.is_recording,
+            recording_starting: snap.recording_starting,
+            recording_elapsed_secs,
+            buffered_secs: snap.buffered_secs as u16,
+            target_lookback_secs: snap.target_lookback_secs,
+            lit_ticks,
+            active_codec_label: snap.active_codec_label.clone(),
+            target_fps: snap.target_fps,
+            active_bookmarks: snap.active_bookmarks,
+            show_switch_main_monitor: snap.show_switch_main_monitor,
+            update_banner: snap.update_banner.clone(),
+            short_clip_secs: snap.short_clip_secs,
+            long_clip_secs: snap.long_clip_secs,
+            overlay_hotkey: snap.overlay_hotkey.clone(),
+            cope_overlay_hotkey: snap.cope_overlay_hotkey.clone(),
+            record_hotkey: snap.record_hotkey.clone(),
+            short_clip_hotkey: snap.short_clip_hotkey.clone(),
+            save_hotkey: snap.save_hotkey.clone(),
+            screenshot_hotkey: snap.screenshot_hotkey.clone(),
+            bookmark_hotkey: snap.bookmark_hotkey.clone(),
+            app_version: snap.app_version.clone(),
+            extensions: snap.extensions.clone(),
+        }
+    }
+}
+
+fn tray_timer_should_repaint(
+    last_painted: Option<&TrayMenuRenderKey>,
+    next: &TrayMenuRenderKey,
+    resized: bool,
+) -> bool {
+    resized || last_painted != Some(next)
+}
+
 struct TrayMenuState {
     hwnd: Option<HWND>,
     dcomp: DCompPresenter,
+    dib: DibCache,
+    fonts: Option<MenuFonts>,
+    last_render_key: Option<TrayMenuRenderKey>,
     visible: bool,
     opening: bool,
     became_foreground: bool,
@@ -778,11 +869,24 @@ struct TrayMenuState {
     on_action: Option<DispatchFn>,
 }
 
+impl TrayMenuState {
+    /// Release all DirectComposition, GDI DIB, and cached HFONT handles (`0 B` idle RAM).
+    fn release_render_cache(&mut self) {
+        self.dcomp.release();
+        self.dib.release();
+        self.fonts = None;
+        self.last_render_key = None;
+    }
+}
+
 impl Default for TrayMenuState {
     fn default() -> Self {
         Self {
             hwnd: None,
             dcomp: DCompPresenter::default(),
+            dib: DibCache::default(),
+            fonts: None,
+            last_render_key: None,
             visible: false,
             opening: false,
             became_foreground: false,
@@ -842,7 +946,7 @@ pub(crate) fn hide_menu() {
         if was_visible {
             st.last_hidden_at = Some(Instant::now());
         }
-        st.dcomp.release();
+        st.release_render_cache();
         st.hwnd
     });
     if let Some(hwnd) = hwnd {
@@ -911,6 +1015,7 @@ pub(crate) fn show_tray_menu(
         st.scale = scale;
         st.snapshot = Some(snap);
         st.layout = Some(layout);
+        st.last_render_key = None;
         st.focused = None;
         st.pressed = None;
         st.tracking_mouse = false;
@@ -1081,24 +1186,28 @@ fn refresh_live_snapshot(hwnd: HWND) {
         return;
     };
     let next_snap = build();
-    let resize_info = MENU_STATE.with(|cell| {
+    let (resize_info, needs_repaint) = MENU_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         if st.build_snapshot.is_none() {
             st.build_snapshot = Some(build);
         }
         if !st.visible {
-            return None;
+            return (None, false);
         }
+        let next_key = TrayMenuRenderKey::from_state(&next_snap, st.focused, dpi_key(st.scale));
         let prev_size = st.layout.as_ref().map(|l| (l.width, l.height));
         let next_layout = TrayMenuLayout::compute(&next_snap, st.scale);
         let new_size = (next_layout.width, next_layout.height);
+        let resized = prev_size != Some(new_size);
+        let repaint = tray_timer_should_repaint(st.last_render_key.as_ref(), &next_key, resized);
         st.snapshot = Some(next_snap);
         st.layout = Some(next_layout);
-        if prev_size != Some(new_size) {
+        let resize = if resized {
             Some((st.anchor_cursor, new_size.0, new_size.1))
         } else {
             None
-        }
+        };
+        (resize, repaint)
     });
 
     if let Some((anchor_pt, w, h)) = resize_info {
@@ -1119,9 +1228,11 @@ fn refresh_live_snapshot(hwnd: HWND) {
         }
     }
 
-    // SAFETY: Triggers redraw with fresh live buffer / recording elapsed readout.
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
+    if needs_repaint {
+        // SAFETY: Triggers redraw only when visible menu state or geometry changed.
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 
@@ -1296,7 +1407,7 @@ unsafe extern "system" fn tray_menu_wnd_proc(
         WM_DESTROY => {
             MENU_STATE.with(|cell| {
                 let mut st = cell.borrow_mut();
-                st.dcomp.release();
+                st.release_render_cache();
                 st.visible = false;
             });
             LRESULT(0)
@@ -1306,41 +1417,46 @@ unsafe extern "system" fn tray_menu_wnd_proc(
 }
 
 fn paint_menu_window(hwnd: HWND) {
-    let Some(mut paint) = DCompPaintGuard::begin(hwnd) else {
-        return;
-    };
+    let paint = BeginPaintGuard::begin(hwnd);
     let w = paint.width();
     let h = paint.height();
-    let dc = paint.dc();
 
-    let render_params = MENU_STATE.with(|cell| {
-        let st = cell.borrow();
-        let snap = st.snapshot.clone()?;
-        let layout = st.layout.clone()?;
-        Some((snap, layout, st.focused, st.scale))
-    });
-    let Some((snap, layout, focused, scale)) = render_params else {
-        return;
-    };
-
-    // Pass 1: Obsidian canvas + architectural dot grid directly in BGRA pixels.
-    let pixels = paint.flush_and_pixels_mut();
-    fill_obsidian_dot_grid(pixels, w as usize, h as usize, scale);
-
-    // Pass 2: GDI architectural cells, hairline grid seams, segmented tick bar, keycaps & ClearType text.
-    paint_gdi_layers(dc, &snap, &layout, focused, scale);
-
-    // Pass 3: Official Wisp brand logo, tinted Rune Icons, and anti-aliased live indicator dots.
-    let pixels = paint.flush_and_pixels_mut();
-    paint_sprites_and_dots(
-        pixels, w as usize, h as usize, &snap, &layout, focused, scale,
-    );
-
-    // Pass 4: Present via DirectComposition Flip-Model MPO (opaque obsidian frame).
-    let final_slice = paint.flush_and_pixels();
     MENU_STATE.with(|cell| {
-        let _ = cell
-            .borrow_mut()
+        let st = &mut *cell.borrow_mut();
+        let (Some(snap), Some(layout)) = (st.snapshot.as_ref(), st.layout.as_ref()) else {
+            return;
+        };
+        let Some(dib) = st.dib.ensure(w, h) else {
+            return;
+        };
+        let fonts = MenuFonts::ensure(&mut st.fonts, st.scale);
+
+        // Pass 1: Obsidian canvas + architectural dot grid directly in BGRA pixels.
+        fill_obsidian_dot_grid(dib.flush_and_pixels_mut(), w as usize, h as usize, st.scale);
+
+        // Pass 2: GDI architectural cells, hairline grid seams, segmented tick bar, keycaps & ClearType text.
+        paint_gdi_layers(dib.dc(), fonts, snap, layout, st.focused, st.scale);
+
+        // Pass 3: Official Wisp brand logo, tinted Rune Icons, and anti-aliased live indicator dots.
+        paint_sprites_and_dots(
+            dib.flush_and_pixels_mut(),
+            w as usize,
+            h as usize,
+            snap,
+            layout,
+            st.focused,
+            st.scale,
+        );
+
+        st.last_render_key = Some(TrayMenuRenderKey::from_state(
+            snap,
+            st.focused,
+            dpi_key(st.scale),
+        ));
+
+        // Pass 4: Present via DirectComposition Flip-Model MPO (opaque obsidian frame).
+        let final_slice = dib.flush_and_pixels();
+        let _ = st
             .dcomp
             .present_bgra(hwnd, final_slice, w as u32, h as u32, 255);
     });
@@ -1355,11 +1471,12 @@ pub(crate) fn render_menu_preview_bgra(
 ) -> Option<(u32, u32, Vec<u8>)> {
     let layout = TrayMenuLayout::compute(snap, scale);
     let mut dib = crate::win32_util::TopDownDib::new(layout.width, layout.height)?;
+    let fonts = MenuFonts::create(scale);
     let w = dib.width() as usize;
     let h = dib.height() as usize;
 
     fill_obsidian_dot_grid(dib.flush_and_pixels_mut(), w, h, scale);
-    paint_gdi_layers(dib.dc(), snap, &layout, focused, scale);
+    paint_gdi_layers(dib.dc(), &fonts, snap, &layout, focused, scale);
     paint_sprites_and_dots(
         dib.flush_and_pixels_mut(),
         w,
@@ -1555,6 +1672,7 @@ fn measure_keycap_width(text: &str, scale: f32) -> i32 {
 }
 
 struct MenuFonts {
+    dpi: u32,
     brand: HFONT,
     timer: HFONT,
     section: HFONT,
@@ -1571,6 +1689,7 @@ impl MenuFonts {
     fn create(scale: f32) -> Self {
         let sc = |v: f32| -> i32 { (v * scale).round() as i32 };
         Self {
+            dpi: dpi_key(scale),
             brand: create_gdi_font(sc(17.0), 700, "Segoe UI"),
             timer: create_gdi_font(sc(15.0), 700, "Consolas"),
             section: create_gdi_font(sc(9.5), 700, "Consolas"),
@@ -1582,6 +1701,14 @@ impl MenuFonts {
             micro_bold: create_gdi_font(sc(9.5), 700, "Consolas"),
             small: create_gdi_font(sc(11.0), 600, "Segoe UI"),
         }
+    }
+
+    fn ensure(slot: &mut Option<Self>, scale: f32) -> &Self {
+        let dpi = dpi_key(scale);
+        if slot.as_ref().is_none_or(|f| f.dpi != dpi) {
+            *slot = Some(Self::create(scale));
+        }
+        slot.as_ref().expect("MenuFonts initialized")
     }
 }
 
@@ -1611,13 +1738,13 @@ impl Drop for MenuFonts {
 
 fn paint_gdi_layers(
     dc: HDC,
+    fonts: &MenuFonts,
     snap: &TrayMenuSnapshot,
     layout: &TrayMenuLayout,
     focused: Option<TrayMenuAction>,
     scale: f32,
 ) {
     let sc = |v: f32| -> i32 { (v * scale).round() as i32 };
-    let fonts = MenuFonts::create(scale);
 
     // SAFETY: All GDI objects drawn into `dc` are freed cleanly before returning.
     unsafe {
@@ -2128,7 +2255,7 @@ fn paint_gdi_layers(
 
         paint_capture_tile(
             dc,
-            &fonts,
+            fonts,
             layout.tile_short_rect,
             "Short Clip",
             Some(TileTag {
@@ -2144,7 +2271,7 @@ fn paint_gdi_layers(
         );
         paint_capture_tile(
             dc,
-            &fonts,
+            fonts,
             layout.tile_long_rect,
             "Long Clip",
             Some(TileTag {
@@ -2160,7 +2287,7 @@ fn paint_gdi_layers(
         );
         paint_capture_tile(
             dc,
-            &fonts,
+            fonts,
             layout.tile_shot_rect,
             "Screenshot",
             None,
@@ -2171,7 +2298,7 @@ fn paint_gdi_layers(
         );
         paint_capture_tile(
             dc,
-            &fonts,
+            fonts,
             layout.tile_mark_rect,
             "Bookmark",
             bookmark_tag.as_deref().map(|t| TileTag {
@@ -2242,7 +2369,7 @@ fn paint_gdi_layers(
                 TrayMenuAction::OpenSettings => ("Settings", None),
                 _ => ("", None),
             };
-            paint_menu_list_row(dc, &fonts, rect, label, keycap, hov, scale);
+            paint_menu_list_row(dc, fonts, rect, label, keycap, hov, scale);
         }
         if let Some(&(_, last_r)) = layout.workspace_rows.last() {
             draw_hline(
@@ -2296,7 +2423,7 @@ fn paint_gdi_layers(
                 TrayMenuAction::OpenExtensions => ("Manage Extensions", None),
                 _ => ("", None),
             };
-            paint_menu_list_row(dc, &fonts, rect, label, keycap, hov, scale);
+            paint_menu_list_row(dc, fonts, rect, label, keycap, hov, scale);
         }
         if let Some(&(_, last_r)) = layout.extension_rows.last() {
             draw_hline(
@@ -3097,5 +3224,67 @@ mod tests {
                 .expect("render 150% DPI full menu");
         assert!(w2 > w && h2 > h);
         assert_eq!(buf2.len(), (w2 * h2 * 4) as usize);
+    }
+
+    #[test]
+    fn tray_menu_render_key_skips_noop_subsecond_ticks_and_detects_visual_changes() {
+        let mut snap = sample_snapshot();
+        snap.buffered_secs = 60.0;
+        let k0 = TrayMenuRenderKey::from_state(&snap, None, 96);
+
+        // Initial paint always triggers when no prior render key exists.
+        assert!(tray_timer_should_repaint(None, &k0, false));
+        // Full replay buffer ticking at 250ms with identical visual state skips repaint.
+        assert!(!tray_timer_should_repaint(Some(&k0), &k0, false));
+
+        // Sub-second buffered progress that doesn't change MM:SS or 36-tick count skips repaint.
+        snap.buffered_secs = 48.0;
+        let k1 = TrayMenuRenderKey::from_state(&snap, None, 96);
+        assert!(tray_timer_should_repaint(Some(&k0), &k1, false));
+        snap.buffered_secs = 48.1;
+        let k1_sub = TrayMenuRenderKey::from_state(&snap, None, 96);
+        assert!(!tray_timer_should_repaint(Some(&k1), &k1_sub, false));
+
+        // Whole-second change triggers repaint.
+        snap.buffered_secs = 49.0;
+        let k2 = TrayMenuRenderKey::from_state(&snap, None, 96);
+        assert!(tray_timer_should_repaint(Some(&k1), &k2, false));
+
+        // Resize always repaints even with identical key.
+        assert!(tray_timer_should_repaint(Some(&k2), &k2, true));
+
+        // Recording elapsed sub-second vs whole-second boundary.
+        snap.is_recording = true;
+        snap.recording_elapsed_secs = 12.1;
+        let kr1 = TrayMenuRenderKey::from_state(&snap, None, 96);
+        snap.recording_elapsed_secs = 12.8;
+        let kr2 = TrayMenuRenderKey::from_state(&snap, None, 96);
+        assert!(!tray_timer_should_repaint(Some(&kr1), &kr2, false));
+        snap.recording_elapsed_secs = 13.0;
+        let kr3 = TrayMenuRenderKey::from_state(&snap, None, 96);
+        assert!(tray_timer_should_repaint(Some(&kr2), &kr3, false));
+    }
+
+    #[test]
+    fn tray_menu_render_cache_reuses_invalidates_on_dpi_and_frees_on_release() {
+        let mut st = TrayMenuState::default();
+        let snap = sample_snapshot();
+        st.last_render_key = Some(TrayMenuRenderKey::from_state(&snap, None, 96));
+
+        let f1 = MenuFonts::ensure(&mut st.fonts, 1.0).brand;
+        let f2 = MenuFonts::ensure(&mut st.fonts, 1.0).brand;
+        assert_eq!(f1, f2, "identical DPI must reuse cached MenuFonts");
+        assert!(st.dib.ensure(348, 560).is_some());
+
+        // DPI change must recreate MenuFonts with updated DPI key.
+        let f3 = MenuFonts::ensure(&mut st.fonts, 1.5).brand;
+        assert_eq!(st.fonts.as_ref().map(|f| f.dpi), Some(144));
+        assert_ne!(f1, f3, "DPI change must recreate MenuFonts");
+
+        // Hide/release frees DIB, fonts, and render key back to 0 B idle RAM.
+        st.release_render_cache();
+        assert!(!st.dib.is_allocated());
+        assert!(st.fonts.is_none());
+        assert!(st.last_render_key.is_none());
     }
 }

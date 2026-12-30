@@ -15,25 +15,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
-use replay_core::{EngineCommand, EngineHandle, EngineState, MicInputMode, format_mm_ss};
+use replay_core::{
+    AppConfig, EngineCommand, EngineHandle, EngineState, EngineStatus, MicInputMode,
+    UpdaterStatusSnapshot, VideoCodec, format_mm_ss,
+};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    FillRect, FrameRect, InvalidateRect, PAINTSTRUCT, PS_SOLID, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT, ValidateRect,
+    CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, Ellipse, FillRect, FrameRect,
+    HFONT, InvalidateRect, PS_SOLID, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    ValidateRect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    IDC_SIZEALL, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage,
-    SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE,
-    WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCACTIVATE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
-    WM_WINDOWPOSCHANGING,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IsWindowVisible,
+    KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, SW_HIDE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCACTIVATE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 use crate::continuous_rec::format_rec_duration;
@@ -44,9 +46,9 @@ use crate::engine::{
 };
 use crate::tray::active_monitor_info;
 use crate::win32_util::{
-    TopDownDib, WindowThreadGuard, create_dcomp_popup_window, create_gdi_font, dpi_scale,
-    draw_filled_button as draw_button, enforce_noactivate_windowpos, extract_mouse_xy,
-    is_exclusive_d3d_fullscreen, is_window_above, monitor_dpi_scale,
+    BeginPaintGuard, DibCache, WindowThreadGuard, create_dcomp_popup_window, create_gdi_font,
+    dpi_key, dpi_scale, draw_filled_button as draw_button, enforce_noactivate_windowpos,
+    extract_mouse_xy, is_exclusive_d3d_fullscreen, is_window_above, monitor_dpi_scale,
     move_topmost_window_noactivate, pt_in_rect, request_mouse_leave_tracking, rgb,
     sync_capture_exclusion_cached, to_wide_slice, window_monitor,
 };
@@ -102,6 +104,178 @@ enum HudHit {
     DismissNoticeBtn,
 }
 
+struct HudFonts {
+    dpi: u32,
+    brand: HFONT,
+    mono_lg: HFONT,
+    mono_btn: HFONT,
+    mono_sm: HFONT,
+    close: HFONT,
+    notice: HFONT,
+}
+
+impl HudFonts {
+    fn create(scale: f32) -> Self {
+        let sc = |v: f32| -> i32 { (v * scale).round() as i32 };
+        Self {
+            dpi: dpi_key(scale),
+            brand: create_gdi_font(sc(18.0), 700, "Segoe UI"),
+            mono_lg: create_gdi_font(sc(14.5), 700, "Consolas"),
+            mono_btn: create_gdi_font(sc(11.0), 700, "Consolas"),
+            mono_sm: create_gdi_font(sc(11.0), 400, "Consolas"),
+            close: create_gdi_font(sc(17.0), 700, "Segoe UI"),
+            notice: create_gdi_font(sc(12.0), 600, "Segoe UI"),
+        }
+    }
+
+    fn ensure(slot: &mut Option<Self>, scale: f32) -> &Self {
+        let dpi = dpi_key(scale);
+        if slot.as_ref().is_none_or(|f| f.dpi != dpi) {
+            *slot = Some(Self::create(scale));
+        }
+        slot.as_ref().expect("HudFonts initialized")
+    }
+}
+
+impl Drop for HudFonts {
+    fn drop(&mut self) {
+        // SAFETY: Every HFONT was created via `create_gdi_font` and deselected prior to drop.
+        unsafe {
+            for f in [
+                self.brand,
+                self.mono_lg,
+                self.mono_btn,
+                self.mono_sm,
+                self.close,
+                self.notice,
+            ] {
+                let _ = DeleteObject(f.into());
+            }
+        }
+    }
+}
+
+/// Visual render key for skipping no-op 150ms HUD timer repaints when nothing visually changed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HudRenderKey {
+    dpi: u32,
+    hover: HudHit,
+    show_exclusive_fs_notice: bool,
+    replay_buffering: bool,
+    state_tag: u8,
+    state_detail: Option<String>,
+    buffered_secs: u16,
+    target_lookback_secs: u16,
+    lit_ticks: u8,
+    clip_save_enabled: bool,
+    update_dot: u8,
+    mic_mode: MicInputMode,
+    capture_desktop_audio: bool,
+    sys_audio_hot: bool,
+    mic_audio_hot: bool,
+    active_bookmarks: usize,
+    short_clip_secs: u16,
+    long_clip_secs: u16,
+    is_recording: bool,
+    recording_starting: bool,
+    recording_elapsed_secs: u64,
+    recording_mb_tenths: u64,
+    active_codec: VideoCodec,
+    cpu_tenths: i32,
+    ram_mb_rounded: i32,
+    vram_mb_rounded: i32,
+    buf_mb_tenths: i32,
+    dropped_frames: u64,
+    conflict_first: Option<String>,
+    conflict_count: usize,
+    overlay_hotkey: String,
+}
+
+impl HudRenderKey {
+    fn from_state(
+        status: &EngineStatus,
+        cfg: &AppConfig,
+        upd: &UpdaterStatusSnapshot,
+        hover: HudHit,
+        show_exclusive_fs_notice: bool,
+        dpi: u32,
+    ) -> Self {
+        let (state_tag, state_detail) = match &status.state {
+            EngineState::Stopped => (0, None),
+            EngineState::Starting => (1, None),
+            EngineState::Running => (2, None),
+            EngineState::WaitingForTarget(target) => (3, Some(target.clone())),
+            EngineState::Error(err) => (4, Some(err.clone())),
+        };
+        let fill_frac = if status.target_lookback_secs > 0 {
+            (status.buffered_secs as f32 / f32::from(status.target_lookback_secs)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let lit_ticks = ((fill_frac * 10.0).round() as usize).min(10) as u8;
+        let save_enabled = matches!(status.state, EngineState::Running) && status.replay_buffering;
+        let clip_save_enabled =
+            save_enabled && status.buffer_gop_count > 0 && status.buffered_secs >= 0.5;
+        let update_dot = if !upd.has_available_update() {
+            0
+        } else if matches!(upd.phase, replay_core::UpdaterPhase::ReadyToRestart { .. }) {
+            2
+        } else {
+            1
+        };
+        let recording_elapsed_secs = if status.is_recording && !status.recording_starting {
+            status.recording_elapsed_secs.max(0.0).floor() as u64
+        } else {
+            0
+        };
+        let recording_mb_tenths = if status.is_recording {
+            ((status.recording_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() as u64
+        } else {
+            0
+        };
+        let conflicts = status.conflicting_hotkeys(cfg);
+        let conflict_first = conflicts.first().map(|(_, hk)| hk.to_ascii_uppercase());
+        let conflict_count = conflicts.len();
+        Self {
+            dpi,
+            hover,
+            show_exclusive_fs_notice,
+            replay_buffering: status.replay_buffering,
+            state_tag,
+            state_detail,
+            buffered_secs: status.buffered_secs as u16,
+            target_lookback_secs: status.target_lookback_secs,
+            lit_ticks,
+            clip_save_enabled,
+            update_dot,
+            mic_mode: cfg.mic_mode,
+            capture_desktop_audio: cfg.capture_desktop_audio,
+            sys_audio_hot: status.system_audio_db > -55.0,
+            mic_audio_hot: status.mic_audio_db > -55.0,
+            active_bookmarks: status.active_bookmarks,
+            short_clip_secs: cfg.short_clip_secs,
+            long_clip_secs: cfg.effective_long_clip_secs(),
+            is_recording: status.is_recording,
+            recording_starting: status.recording_starting,
+            recording_elapsed_secs,
+            recording_mb_tenths,
+            active_codec: status.active_codec,
+            cpu_tenths: (status.cpu_pct * 10.0).round() as i32,
+            ram_mb_rounded: status.ram_mb.round() as i32,
+            vram_mb_rounded: status.vram_mb.round() as i32,
+            buf_mb_tenths: (status.buffer_mb * 10.0).round() as i32,
+            dropped_frames: status.dropped_frames,
+            conflict_first,
+            conflict_count,
+            overlay_hotkey: cfg.overlay_hotkey.trim().to_ascii_uppercase(),
+        }
+    }
+}
+
+fn hud_timer_should_repaint(last_painted: Option<&HudRenderKey>, next: &HudRenderKey) -> bool {
+    last_painted != Some(next)
+}
+
 #[derive(Default)]
 struct HudLocalState {
     hover: HudHit,
@@ -119,6 +293,9 @@ struct HudLocalState {
     r_short: RECT,
     r_long: RECT,
     dcomp: DCompPresenter,
+    dib: DibCache,
+    fonts: Option<HudFonts>,
+    last_render_key: Option<HudRenderKey>,
     r_shot: RECT,
     r_mark: RECT,
     r_mic: RECT,
@@ -126,6 +303,16 @@ struct HudLocalState {
     r_settings: RECT,
     r_close: RECT,
     r_dismiss_notice: RECT,
+}
+
+impl HudLocalState {
+    /// Release all DirectComposition, GDI DIB, and cached HFONT handles (`0 B` idle RAM).
+    fn release_render_cache(&mut self) {
+        self.dcomp.release();
+        self.dib.release();
+        self.fonts = None;
+        self.last_render_key = None;
+    }
 }
 
 thread_local! {
@@ -308,7 +495,9 @@ fn show_hud_top_center(hwnd: HWND) {
         shared.handle.set_overlay_visible(true);
     }
     HUD_LOCAL.with(|cell| {
-        cell.borrow_mut().render_scale = effective_scale;
+        let mut st = cell.borrow_mut();
+        st.render_scale = effective_scale;
+        st.last_render_key = None;
     });
 
     // SAFETY: Sizes our hidden HUD first, commits the initial DirectComposition MPO visual before
@@ -368,7 +557,7 @@ fn hide_hud(hwnd: HWND) {
         st.hover = HudHit::DragBar;
         st.tracking_mouse = false;
         st.dragging = false;
-        st.dcomp.release();
+        st.release_render_cache();
     });
     // SAFETY: Stops the refresh timer and hides our own HUD HWND (`0%` CPU while hidden).
     unsafe {
@@ -537,7 +726,9 @@ unsafe extern "system" fn hud_wnd_proc(
                             )
                         });
                     HUD_LOCAL.with(|cell| {
-                        cell.borrow_mut().render_scale = effective_scale;
+                        let mut st = cell.borrow_mut();
+                        st.render_scale = effective_scale;
+                        st.last_render_key = None;
                     });
                     // SAFETY: Resizes our own HUD HWND cleanly for the new monitor DPI without activation.
                     unsafe {
@@ -578,7 +769,15 @@ unsafe extern "system" fn hud_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_REFRESH_ID {
-                let dragging = HUD_LOCAL.with(|cell| cell.borrow().dragging);
+                let (dragging, hover, show_notice, render_scale) = HUD_LOCAL.with(|cell| {
+                    let st = cell.borrow();
+                    (
+                        st.dragging,
+                        st.hover,
+                        st.show_exclusive_fs_notice,
+                        st.render_scale,
+                    )
+                });
                 if !dragging && should_reassert_topmost(hwnd) {
                     // SAFETY: Only lifts the HUD back to `HWND_TOPMOST` when it actually slipped
                     // behind a non-exclusive foreground window (avoiding gratuitous 600ms DWM
@@ -595,8 +794,31 @@ unsafe extern "system" fn hud_wnd_proc(
                         );
                     }
                 }
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                let effective_scale = if render_scale > 0.0 {
+                    render_scale
+                } else {
+                    dpi_scale(hwnd)
+                };
+                let should_repaint = HUD_SHARED.get().is_none_or(|shared| {
+                    let status = shared.handle.status();
+                    let cfg = shared.handle.config();
+                    let upd = shared.handle.updater();
+                    let next_key = HudRenderKey::from_state(
+                        &status,
+                        &cfg,
+                        &upd,
+                        hover,
+                        show_notice,
+                        dpi_key(effective_scale),
+                    );
+                    HUD_LOCAL.with(|cell| {
+                        hud_timer_should_repaint(cell.borrow().last_render_key.as_ref(), &next_key)
+                    })
+                });
+                if should_repaint {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
             }
             LRESULT(0)
@@ -726,6 +948,7 @@ unsafe extern "system" fn hud_wnd_proc(
                             st.exclusive_fs_notice_dismissed = true;
                             st.r_dismiss_notice = RECT::default();
                             st.hover = HudHit::DragBar;
+                            st.last_render_key = None;
                             let scale = if st.render_scale > 0.0 {
                                 st.render_scale
                             } else {
@@ -784,7 +1007,7 @@ unsafe extern "system" fn hud_wnd_proc(
         }
         WM_DESTROY => {
             HUD_LOCAL.with(|cell| {
-                cell.borrow_mut().dcomp.release();
+                cell.borrow_mut().release_render_cache();
             });
             unsafe {
                 PostQuitMessage(0);
@@ -804,13 +1027,7 @@ fn format_compact_dur(secs: u16) -> String {
 }
 
 fn paint_hud(hwnd: HWND) {
-    let mut ps = PAINTSTRUCT::default();
-    let (w, h) = unsafe {
-        let _hdc = BeginPaint(hwnd, &mut ps);
-        let mut cr = RECT::default();
-        let _ = GetClientRect(hwnd, &mut cr);
-        ((cr.right - cr.left).max(1), (cr.bottom - cr.top).max(1))
-    };
+    let paint = BeginPaintGuard::begin(hwnd);
     let scale = HUD_LOCAL.with(|cell| {
         let cached = cell.borrow().render_scale;
         if cached > 0.0 {
@@ -819,11 +1036,7 @@ fn paint_hud(hwnd: HWND) {
             dpi_scale(hwnd)
         }
     });
-    render_hud_frame(hwnd, w, h, scale);
-    // SAFETY: Balances `BeginPaint` called above.
-    unsafe {
-        let _ = EndPaint(hwnd, &ps);
-    }
+    render_hud_frame(hwnd, paint.width(), paint.height(), scale);
 }
 
 fn render_hud_frame(hwnd: HWND, w: i32, h: i32, scale: f32) {
@@ -832,6 +1045,7 @@ fn render_hud_frame(hwnd: HWND, w: i32, h: i32, scale: f32) {
     };
     let status = shared.handle.status();
     let cfg = shared.handle.config();
+    let upd_snap = shared.handle.updater();
     let is_replay_armed = status.replay_buffering;
     let is_waiting_target = matches!(status.state, EngineState::WaitingForTarget(_));
     let is_error_state = matches!(status.state, EngineState::Error(_));
@@ -843,41 +1057,41 @@ fn render_hud_frame(hwnd: HWND, w: i32, h: i32, scale: f32) {
 
     let sc = |v: f32| -> i32 { (v * scale).round() as i32 };
 
-    let Some(dib) = TopDownDib::new(w, h) else {
-        return;
-    };
-    let cr = RECT {
-        left: 0,
-        top: 0,
-        right: dib.width(),
-        bottom: dib.height(),
-    };
-    let w = dib.width();
-    let h = dib.height();
-    let mem_dc = dib.dc();
+    // SAFETY: Renders offscreen 32-bit BGRA DIB (reused while visible) and presents via
+    // DirectComposition Flip-Model MPO; cached fonts are deselected before returning and freed on hide.
+    HUD_LOCAL.with(|cell| {
+        let st = &mut *cell.borrow_mut();
+        let Some(dib) = st.dib.ensure(w, h) else {
+            return;
+        };
+        let w = dib.width();
+        let h = dib.height();
+        let cr = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let mem_dc = dib.dc();
+        let fonts = HudFonts::ensure(&mut st.fonts, scale);
+        let f_brand = fonts.brand;
+        let f_mono_lg = fonts.mono_lg;
+        let f_mono_btn = fonts.mono_btn;
+        let f_mono_sm = fonts.mono_sm;
+        let f_close = fonts.close;
+        let f_notice = fonts.notice;
 
-    // SAFETY: Renders offscreen 32-bit BGRA DIB and presents via DirectComposition Flip-Model MPO;
-    // every GDI object allocated here is deselected and deleted before returning.
-    unsafe {
-        // Obsidian background
-        let bg = CreateSolidBrush(rgb(9, 9, 11));
-        FillRect(mem_dc, &cr, bg);
-        let _ = DeleteObject(bg.into());
+        unsafe {
+            // Obsidian background
+            let bg = CreateSolidBrush(rgb(9, 9, 11));
+            FillRect(mem_dc, &cr, bg);
+            let _ = DeleteObject(bg.into());
 
-        let _ = SetBkMode(mem_dc, TRANSPARENT);
+            let _ = SetBkMode(mem_dc, TRANSPARENT);
 
-        let f_brand = create_gdi_font(sc(18.0), 700, "Segoe UI");
-        let f_mono_lg = create_gdi_font(sc(14.5), 700, "Consolas");
-        let f_mono_btn = create_gdi_font(sc(11.0), 700, "Consolas");
-        let f_mono_sm = create_gdi_font(sc(11.0), 400, "Consolas");
-        let f_close = create_gdi_font(sc(17.0), 700, "Segoe UI");
-
-        let row1_top = sc(10.0);
-        let row1_bot = sc(40.0);
-        let pad_x = sc(14.0);
-
-        HUD_LOCAL.with(|cell| {
-            let mut st = cell.borrow_mut();
+            let row1_top = sc(10.0);
+            let row1_bot = sc(40.0);
+            let pad_x = sc(14.0);
 
             // ── Left Brand (`⋮⋮ wisp.`) ──────────────────────────────────────────────────────
             let mut x = pad_x;
@@ -1135,7 +1349,6 @@ fn render_hud_frame(hwnd: HWND, w: i32, h: i32, scale: f32) {
                 f_mono_btn,
                 "SETTINGS",
             );
-            let upd_snap = shared.handle.updater();
             if upd_snap.has_available_update() {
                 let dot_col = if matches!(
                     upd_snap.phase,
@@ -1610,7 +1823,6 @@ fn render_hud_frame(hwnd: HWND, w: i32, h: i32, scale: f32) {
                     "Dismiss",
                 );
 
-                let f_notice = create_gdi_font(sc(12.0), 600, "Segoe UI");
                 SelectObject(mem_dc, f_notice.into());
                 SetTextColor(mem_dc, rgb(251, 191, 36));
                 let mut n_txt = to_wide_slice(
@@ -1628,48 +1840,45 @@ fn render_hud_frame(hwnd: HWND, w: i32, h: i32, scale: f32) {
                     &mut n_rect,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
-                SelectObject(mem_dc, old_f);
-                let _ = DeleteObject(f_notice.into());
             } else {
                 st.r_dismiss_notice = RECT::default();
-                SelectObject(mem_dc, old_f);
             }
-        });
 
-        // Outer architectural border (crimson when recording/error, amber when waiting for window,
-        // indigo when live, hairline grid when stopped)
-        let border_col = if is_recording || (is_replay_armed && is_error_state) {
-            rgb(220, 38, 38)
-        } else if is_replay_armed && is_waiting_target {
-            rgb(217, 119, 6)
-        } else if is_replay_live {
-            rgb(112, 116, 255)
-        } else {
-            rgb(44, 44, 58)
-        };
-        let border_brush = CreateSolidBrush(border_col);
-        FrameRect(mem_dc, &cr, border_brush);
-        let inner_cr = RECT {
-            left: cr.left + 1,
-            top: cr.top + 1,
-            right: cr.right - 1,
-            bottom: cr.bottom - 1,
-        };
-        FrameRect(mem_dc, &inner_cr, border_brush);
-        let _ = DeleteObject(border_brush.into());
+            SelectObject(mem_dc, old_f);
 
-        // Cleanup fonts
-        let _ = DeleteObject(f_brand.into());
-        let _ = DeleteObject(f_mono_lg.into());
-        let _ = DeleteObject(f_mono_btn.into());
-        let _ = DeleteObject(f_mono_sm.into());
-        let _ = DeleteObject(f_close.into());
-    }
+            // Outer architectural border (crimson when recording/error, amber when waiting for window,
+            // indigo when live, hairline grid when stopped)
+            let border_col = if is_recording || (is_replay_armed && is_error_state) {
+                rgb(220, 38, 38)
+            } else if is_replay_armed && is_waiting_target {
+                rgb(217, 119, 6)
+            } else if is_replay_live {
+                rgb(112, 116, 255)
+            } else {
+                rgb(44, 44, 58)
+            };
+            let border_brush = CreateSolidBrush(border_col);
+            FrameRect(mem_dc, &cr, border_brush);
+            let inner_cr = RECT {
+                left: cr.left + 1,
+                top: cr.top + 1,
+                right: cr.right - 1,
+                bottom: cr.bottom - 1,
+            };
+            FrameRect(mem_dc, &inner_cr, border_brush);
+            let _ = DeleteObject(border_brush.into());
+        }
 
-    let dib_slice = dib.flush_and_pixels();
-    HUD_LOCAL.with(|cell| {
-        let _ = cell
-            .borrow_mut()
+        st.last_render_key = Some(HudRenderKey::from_state(
+            &status,
+            &cfg,
+            &upd_snap,
+            st.hover,
+            st.show_exclusive_fs_notice,
+            dpi_key(scale),
+        ));
+        let dib_slice = dib.flush_and_pixels();
+        let _ = st
             .dcomp
             .present_bgra(hwnd, dib_slice, w as u32, h as u32, HUD_ALPHA);
     });
@@ -1684,6 +1893,77 @@ mod tests {
         WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
     use windows_core::BOOL;
+
+    #[test]
+    fn hud_render_key_skips_identical_timer_ticks_and_invalidates_on_changes() {
+        let mut status = EngineStatus {
+            state: EngineState::Running,
+            replay_buffering: true,
+            buffered_secs: 60.0,
+            target_lookback_secs: 60,
+            buffer_gop_count: 30,
+            cpu_pct: 2.42,
+            ram_mb: 84.2,
+            vram_mb: 128.1,
+            buffer_mb: 42.34,
+            system_audio_db: -72.0,
+            mic_audio_db: -80.0,
+            ..Default::default()
+        };
+
+        let cfg = AppConfig::default();
+        let upd = UpdaterStatusSnapshot::default();
+
+        let k0 = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, false, 96);
+        assert!(hud_timer_should_repaint(None, &k0));
+        assert!(!hud_timer_should_repaint(Some(&k0), &k0));
+
+        // Sub-display-precision telemetry noise should not trigger a repaint.
+        status.cpu_pct = 2.44;
+        status.ram_mb = 84.4;
+        status.system_audio_db = -60.0; // still <= -55 dB
+        let k_same = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, false, 96);
+        assert!(!hud_timer_should_repaint(Some(&k0), &k_same));
+
+        // Crossing audio activity threshold (-55 dB) must trigger repaint.
+        status.system_audio_db = -40.0;
+        let k_audio = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, false, 96);
+        assert!(hud_timer_should_repaint(Some(&k0), &k_audio));
+
+        // Displayed CPU tenth change must trigger repaint.
+        status.cpu_pct = 2.6;
+        let k_cpu = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, false, 96);
+        assert!(hud_timer_should_repaint(Some(&k_audio), &k_cpu));
+
+        // Hover, notice visibility, or DPI change must trigger repaint.
+        let k_hover = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::ShortBtn, false, 96);
+        assert!(hud_timer_should_repaint(Some(&k_cpu), &k_hover));
+        let k_notice = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::ShortBtn, true, 96);
+        assert!(hud_timer_should_repaint(Some(&k_hover), &k_notice));
+        let k_dpi = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::ShortBtn, true, 144);
+        assert!(hud_timer_should_repaint(Some(&k_notice), &k_dpi));
+    }
+
+    #[test]
+    fn hud_render_cache_reuses_invalidates_on_dpi_and_frees_on_hide() {
+        let mut st = HudLocalState::default();
+        assert!(!st.dib.is_allocated());
+        assert!(st.fonts.is_none());
+
+        let f1 = HudFonts::ensure(&mut st.fonts, 1.0).brand;
+        let f2 = HudFonts::ensure(&mut st.fonts, 1.0).brand;
+        assert_eq!(f1, f2, "identical DPI must reuse cached HudFonts");
+        assert!(st.dib.ensure(1024, 84).is_some());
+
+        let f3 = HudFonts::ensure(&mut st.fonts, 1.5).brand;
+        assert_eq!(st.fonts.as_ref().map(|f| f.dpi), Some(144));
+        assert_ne!(f1, f3, "DPI change must recreate HudFonts");
+
+        st.release_render_cache();
+        assert!(!st.dib.is_allocated());
+        assert!(st.fonts.is_none());
+        assert!(st.last_render_key.is_none());
+    }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT {

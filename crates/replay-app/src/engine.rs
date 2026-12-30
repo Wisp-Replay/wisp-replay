@@ -37,7 +37,7 @@ use replay_core::{
     write_bytes_atomic,
 };
 use replay_encode::{
-    HardwareVideoEncoder, NativeAacEncoder, VideoEncoder, probe_hardware_video_codecs,
+    HardwareVideoEncoder, NativeAacEncoder, VideoEncoder, probe_hardware_video_codecs_for_adapter,
 };
 #[cfg(test)]
 use replay_mux::write_video_av_mp4_tracks_file;
@@ -819,7 +819,7 @@ impl ActivePipeline {
         };
         let available_codecs = encoder
             .available_codecs()
-            .unwrap_or_else(|| probe_hardware_video_codecs(d3d11.adapter_info().luid));
+            .unwrap_or_else(|| probe_hardware_video_codecs_for_adapter(d3d11.adapter_info()));
         let direct_bgra_active = encoder.accepts_bgra_directly()
             && capture_fmt == CapturePixelFormat::Bgra8
             && (cap_w, cap_h) == (enc_w, enc_h);
@@ -2103,7 +2103,10 @@ impl ActivePipeline {
         on_toast: Option<ToastEmitFn>,
     ) {
         let start = Instant::now();
-        let frame_rgba = match self.latest_slot.latest() {
+        let frame_rgba = match self
+            .latest_slot
+            .capture_raw_frame(Duration::from_millis(50))
+        {
             Ok(Some((tex, _))) => capture_d3d11_texture_rgba(&self.d3d11, &tex),
             _ => capture_primary_screen_rgba(),
         };
@@ -3574,6 +3577,9 @@ fn run_engine_supervisor(
             );
         }
         let mut should_shutdown = false;
+        let pre_drain_wake_gen = pipeline
+            .as_ref()
+            .map(|active| active.latest_slot.wake_generation());
         loop {
             if shutdown_flag.load(Ordering::Acquire) {
                 should_shutdown = true;
@@ -4609,9 +4615,13 @@ fn run_engine_supervisor(
                 }
                 timeout
             };
-            let got_new_frame = active
-                .latest_slot
-                .wait_for_new_frame(active.last_encoded_frame_index, wait_timeout);
+            let expected_wake_gen =
+                pre_drain_wake_gen.unwrap_or_else(|| active.latest_slot.wake_generation());
+            let got_new_frame = active.latest_slot.wait_for_new_frame_since_wake(
+                active.last_encoded_frame_index,
+                expected_wake_gen,
+                wait_timeout,
+            );
             match rx.try_recv() {
                 Ok(cmd) => {
                     buffered_cmd = Some(cmd);

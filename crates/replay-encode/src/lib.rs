@@ -18,14 +18,14 @@ use replay_core::{
     Av1CodecConfig, AvailableCodecs, AvcCodecConfig, EncodedVideoPacket, HevcCodecConfig,
     QpcTimestamp, ReplaySettings, VideoCodec, VideoCodecConfig,
 };
-use tracing::info;
+use tracing::{debug, info};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 pub use aac::{DecodedAacFrame, NativeAacDecoder, NativeAacEncoder, clamp_aac_bitrate_kbps};
 pub use mf::{
     EncodeError, EncodeRateControlOverride, HardwareVendor, MfGuard, MfHardwareVideoEncoder,
     RateControlAcceptance, VideoEncoder, detect_hardware_vendor, list_hardware_video_mfts,
-    probe_hardware_video_codecs,
+    probe_hardware_video_codecs, probe_hardware_video_codecs_for_adapter,
 };
 pub use nvenc::{DirectNvencEncoder, probe_direct_nvenc_codecs};
 
@@ -104,6 +104,24 @@ impl HardwareVideoEncoder {
         settings: &ReplaySettings,
         rate_control_override: Option<EncodeRateControlOverride>,
     ) -> Result<Self, EncodeError> {
+        let adapter_vendor = HardwareVendor::from_adapter_info(d3d11.adapter_info());
+        if matches!(adapter_vendor, HardwareVendor::Amd | HardwareVendor::Intel) {
+            debug!(
+                adapter = %d3d11.adapter_info().name,
+                vendor = adapter_vendor.label(),
+                codec = settings.codec.label(),
+                "skipping Direct NVENC on non-NVIDIA adapter; using Media Foundation hardware MFT"
+            );
+            let mf = MfHardwareVideoEncoder::new_with_rate_control(
+                d3d11,
+                width,
+                height,
+                settings,
+                rate_control_override,
+            )?;
+            return Ok(Self::MediaFoundation(Box::new(mf)));
+        }
+
         match DirectNvencEncoder::new_with_rate_control(
             d3d11,
             width,

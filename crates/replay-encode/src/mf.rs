@@ -26,7 +26,7 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFDXGIDeviceManager,
+    IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes, IMFDXGIDeviceManager,
     IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTrackedSample, IMFTransform, MEError,
     METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_INVALIDMEDIATYPE,
     MF_E_NO_EVENTS_AVAILABLE, MF_E_SHUTDOWN, MF_E_TRANSFORM_NEED_MORE_INPUT,
@@ -34,17 +34,18 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
     MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateTrackedSample, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_NOSOCKET,
-    MFSampleExtension_CleanPoint, MFSampleExtension_DecodeTimestamp, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateAttributes,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateTrackedSample, MFMediaType_Video, MFNominalRange_16_235,
+    MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint, MFSampleExtension_DecodeTimestamp,
+    MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx,
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
     MFVideoPrimaries_BT2020, MFVideoTransFunc_709, MFVideoTransFunc_2084,
     MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10, eAVEncAV1VProfile_Main_420_8,
     eAVEncAV1VProfile_Main_420_10, eAVEncCommonRateControlMode_CBR,
@@ -212,6 +213,18 @@ impl HardwareVendor {
             Self::Other => "Hardware MFT",
         }
     }
+
+    /// Classify the GPU vendor of a DXGI [`AdapterInfo`] using its PCI vendor ID first,
+    /// falling back to name matching for virtual or non-standard adapters.
+    #[must_use]
+    pub fn from_adapter_info(adapter: &AdapterInfo) -> Self {
+        match adapter.vendor_id {
+            0x10DE => Self::Nvidia,
+            0x1002 | 0x1022 => Self::Amd,
+            0x8086 => Self::Intel,
+            _ => detect_hardware_vendor(&adapter.name),
+        }
+    }
 }
 
 /// Classify an encoder MFT or DXGI adapter name into its GPU vendor (`AMD AMF`, `Intel QSV`, `NVIDIA NVENC`).
@@ -255,14 +268,38 @@ pub fn list_hardware_video_mfts(codec: VideoCodec) -> Vec<(String, HardwareVendo
 /// are registered on the machine (preferring the adapter matching `target_luid` when available).
 #[must_use]
 pub fn probe_hardware_video_codecs(target_luid: u64) -> AvailableCodecs {
+    probe_hardware_video_codecs_inner(target_luid, HardwareVendor::Other)
+}
+
+/// Probe which hardware video encoder MFTs are registered for a specific DXGI adapter,
+/// filtering by both `MFT_ENUM_ADAPTER_LUID` (`MFTEnum2`) and PCI vendor so hybrid/Optimus
+/// systems do not attribute another GPU's MFT codecs to the active adapter.
+#[must_use]
+pub fn probe_hardware_video_codecs_for_adapter(adapter: &AdapterInfo) -> AvailableCodecs {
+    probe_hardware_video_codecs_inner(adapter.luid, HardwareVendor::from_adapter_info(adapter))
+}
+
+fn probe_hardware_video_codecs_inner(
+    target_luid: u64,
+    target_vendor: HardwareVendor,
+) -> AvailableCodecs {
     let Ok(_mf) = MfGuard::startup() else {
         return AvailableCodecs::default();
     };
-    let h264 = enumerate_hardware_video_mft(VideoCodec::H264, target_luid).is_ok();
-    let hevc = enumerate_hardware_video_mft(VideoCodec::Hevc, target_luid).is_ok();
-    let av1 = enumerate_hardware_video_mft(VideoCodec::Av1, target_luid).is_ok();
-    let hevc_10bit = hevc && mft_advertises_p010(VideoCodec::Hevc, target_luid);
-    let av1_10bit = av1 && mft_advertises_p010(VideoCodec::Av1, target_luid);
+    let has_codec = |codec: VideoCodec| {
+        (target_luid != 0
+            && !collect_ranked_mft_candidates(codec, None, target_luid, target_vendor, true)
+                .unwrap_or_default()
+                .is_empty())
+            || !collect_ranked_mft_candidates(codec, None, target_luid, target_vendor, false)
+                .unwrap_or_default()
+                .is_empty()
+    };
+    let h264 = has_codec(VideoCodec::H264);
+    let hevc = has_codec(VideoCodec::Hevc);
+    let av1 = has_codec(VideoCodec::Av1);
+    let hevc_10bit = hevc && mft_advertises_p010(VideoCodec::Hevc, target_luid, target_vendor);
+    let av1_10bit = av1 && mft_advertises_p010(VideoCodec::Av1, target_luid, target_vendor);
     AvailableCodecs {
         h264,
         hevc,
@@ -272,15 +309,29 @@ pub fn probe_hardware_video_codecs(target_luid: u64) -> AvailableCodecs {
     }
 }
 
-fn mft_advertises_p010(codec: VideoCodec, target_luid: u64) -> bool {
-    let Ok(activates) = enumerate_hardware_video_mfts(codec, Some(MFVideoFormat_P010)) else {
-        return false;
-    };
-    activates.into_iter().any(|act| {
-        target_luid == 0
-            || unsafe { act.GetUINT64(&MFT_ENUM_ADAPTER_LUID) }
-                .map_or(true, |luid| luid == target_luid)
-    })
+fn mft_advertises_p010(codec: VideoCodec, target_luid: u64, target_vendor: HardwareVendor) -> bool {
+    if target_luid != 0
+        && !collect_ranked_mft_candidates(
+            codec,
+            Some(MFVideoFormat_P010),
+            target_luid,
+            target_vendor,
+            true,
+        )
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return true;
+    }
+    !collect_ranked_mft_candidates(
+        codec,
+        Some(MFVideoFormat_P010),
+        target_luid,
+        target_vendor,
+        false,
+    )
+    .unwrap_or_default()
+    .is_empty()
 }
 
 /// COM allocator callback invoked by Media Foundation's [`IMFTrackedSample`] strictly AFTER
@@ -797,8 +848,7 @@ impl MfHardwareVideoEncoder {
         rc_override: Option<EncodeRateControlOverride>,
     ) -> Result<Self, EncodeError> {
         let codec = settings.codec;
-        let hdr_10bit = settings.effective_hdr_10bit();
-        let mf_guard = MfGuard::startup()?;
+        let _mf_guard = MfGuard::startup()?;
 
         let mut reset_token = 0_u32;
         let mut manager_opt: Option<IMFDXGIDeviceManager> = None;
@@ -819,10 +869,89 @@ impl MfHardwareVideoEncoder {
             }
         })?;
 
-        let (activate, encoder_name) =
-            enumerate_hardware_video_mft(codec, d3d11.adapter_info().luid)?;
-        let vendor = detect_hardware_vendor(&encoder_name);
-        let integrated_gpu = is_integrated_gpu(d3d11.adapter_info());
+        let adapter = d3d11.adapter_info();
+        let target_luid = adapter.luid;
+        let target_vendor = HardwareVendor::from_adapter_info(adapter);
+        let integrated_gpu = is_integrated_gpu(adapter);
+
+        // Stage 1: Prefer adapter-scoped `MFTEnum2(MFT_ENUM_ADAPTER_LUID)` so hybrid/Optimus
+        // systems select the exact MFT bound to `d3d11`'s adapter.
+        // Stage 2: Fall back to `MFTEnumEx` filtered by DXGI vendor when a driver does not bind
+        // `MFT_ENUM_ADAPTER_LUID` (common on AMD AMF and older Intel QSV drivers) or when the
+        // first enumerated MFT fails activation (e.g., broken NVIDIA MFT returning `0x8000FFFF`).
+        let mut last_err: Option<EncodeError> = None;
+        for luid_scoped in [true, false] {
+            if luid_scoped && target_luid == 0 {
+                continue;
+            }
+            let candidates = match collect_ranked_mft_candidates(
+                codec,
+                None,
+                target_luid,
+                target_vendor,
+                luid_scoped,
+            ) {
+                Ok(list) => list,
+                Err(err) => {
+                    if !luid_scoped && last_err.is_none() {
+                        last_err = Some(err);
+                    }
+                    continue;
+                }
+            };
+            for candidate in candidates {
+                let cand_name = candidate.friendly_name.clone();
+                let cand_vendor = candidate.vendor;
+                let cand_luid = candidate.luid;
+                match Self::try_init_mft_candidate(
+                    candidate.activate,
+                    cand_name.clone(),
+                    cand_vendor,
+                    d3d11,
+                    device_manager.clone(),
+                    width,
+                    height,
+                    settings,
+                    rc_override,
+                    integrated_gpu,
+                ) {
+                    Ok(encoder) => return Ok(encoder),
+                    Err(err) => {
+                        warn!(
+                            encoder = %cand_name,
+                            vendor = cand_vendor.label(),
+                            adapter = %adapter.name,
+                            luid = format_args!("{cand_luid:#018x}"),
+                            luid_scoped,
+                            error = %err,
+                            "Media Foundation hardware MFT candidate failed to initialize; trying next candidate"
+                        );
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or(EncodeError::NoHardwareEncoderFoundFor {
+            codec: codec.label(),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_init_mft_candidate(
+        activate: IMFActivate,
+        encoder_name: String,
+        vendor: HardwareVendor,
+        d3d11: &D3d11Context,
+        device_manager: IMFDXGIDeviceManager,
+        width: u32,
+        height: u32,
+        settings: &ReplaySettings,
+        rc_override: Option<EncodeRateControlOverride>,
+        integrated_gpu: bool,
+    ) -> Result<Self, EncodeError> {
+        let codec = settings.codec;
+        let hdr_10bit = settings.effective_hdr_10bit();
 
         // SAFETY: Activates the enumerated Media Foundation hardware transform.
         let transform: IMFTransform =
@@ -830,6 +959,27 @@ impl MfHardwareVideoEncoder {
                 context: "IMFActivate::ActivateObject::<IMFTransform>",
                 source,
             })?;
+
+        // Ensure `ShutdownObject` runs if any post-activation setup step fails so a failed
+        // candidate never leaks COM/driver state before trying the next MFT.
+        struct ActivateRollback<'a> {
+            activate: &'a IMFActivate,
+            armed: bool,
+        }
+        impl Drop for ActivateRollback<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    // SAFETY: Releases the partially initialized transform instance.
+                    unsafe {
+                        let _ = self.activate.ShutdownObject();
+                    }
+                }
+            }
+        }
+        let mut rollback = ActivateRollback {
+            activate: &activate,
+            armed: true,
+        };
 
         // Check async & D3D11-awareness attributes and unlock async hardware MFTs.
         let mut is_async = false;
@@ -1012,13 +1162,16 @@ impl MfHardwareVideoEncoder {
             None
         };
 
-        unsafe {
-            transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-                .map_err(|source| EncodeError::Win32 {
-                    context: "MFT_MESSAGE_NOTIFY_START_OF_STREAM",
-                    source,
-                })?;
+        if let Err(source) =
+            unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }
+        {
+            if let Some(ref state) = async_events {
+                state.mark_stopping_and_detach();
+            }
+            return Err(EncodeError::Win32 {
+                context: "MFT_MESSAGE_NOTIFY_START_OF_STREAM",
+                source,
+            });
         }
 
         let live_q_vs_speed = select_live_mft_quality_vs_speed(settings.fps, integrated_gpu);
@@ -1067,6 +1220,10 @@ impl MfHardwareVideoEncoder {
                 TrackedInputSurfacePool::DEFAULT_MAX_SURFACES,
             ))
         });
+
+        let mf_guard = MfGuard::startup()?;
+        rollback.armed = false;
+        drop(rollback);
 
         Ok(Self {
             activate,
@@ -1902,6 +2059,32 @@ fn query_output_stream_requirements(
     Ok((provides, info.cbSize.max(floor_bytes)))
 }
 
+/// Safely take ownership of `MFTEnumEx` / `MFTEnum2` `IMFActivate` pointers and free the COM buffer.
+unsafe fn take_mft_activates(
+    activates_ptr: *mut Option<IMFActivate>,
+    count: u32,
+) -> Vec<IMFActivate> {
+    if activates_ptr.is_null() || count == 0 {
+        if !activates_ptr.is_null() {
+            // SAFETY: Allocated by `MFTEnumEx` / `MFTEnum2`.
+            unsafe { CoTaskMemFree(Some(activates_ptr.cast())) };
+        }
+        return Vec::new();
+    }
+    let mut activates: Vec<IMFActivate> = Vec::with_capacity(count as usize);
+    // SAFETY: Caller guarantees `activates_ptr` points to `count` initialized `Option<IMFActivate>`.
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
+        for slot in slice {
+            if let Some(act) = slot.take() {
+                activates.push(act);
+            }
+        }
+        CoTaskMemFree(Some(activates_ptr.cast()));
+    }
+    activates
+}
+
 fn enumerate_hardware_video_mfts(
     codec: VideoCodec,
     input_subtype: Option<windows_core::GUID>,
@@ -1934,52 +2117,151 @@ fn enumerate_hardware_video_mfts(
         source,
     })?;
 
-    if activates_ptr.is_null() || count == 0 {
-        if !activates_ptr.is_null() {
-            // SAFETY: Allocated by `MFTEnumEx`.
-            unsafe { CoTaskMemFree(Some(activates_ptr.cast())) };
+    // SAFETY: `activates_ptr` and `count` were just populated by `MFTEnumEx`.
+    Ok(unsafe { take_mft_activates(activates_ptr, count) })
+}
+
+fn enumerate_hardware_video_mfts_for_luid(
+    codec: VideoCodec,
+    input_subtype: Option<windows_core::GUID>,
+    target_luid: u64,
+) -> Result<Vec<IMFActivate>, EncodeError> {
+    let mut attrs_opt: Option<IMFAttributes> = None;
+    // SAFETY: Allocates a 1-entry Media Foundation attribute store for `MFT_ENUM_ADAPTER_LUID`.
+    unsafe { MFCreateAttributes(&mut attrs_opt, 1) }.map_err(|source| EncodeError::Win32 {
+        context: "MFCreateAttributes(MFT_ENUM_ADAPTER_LUID)",
+        source,
+    })?;
+    let attrs = attrs_opt.ok_or(EncodeError::NoHardwareEncoderFound)?;
+    // SAFETY: Sets the target DXGI adapter LUID filter attribute.
+    unsafe { attrs.SetUINT64(&MFT_ENUM_ADAPTER_LUID, target_luid) }.map_err(|source| {
+        EncodeError::Win32 {
+            context: "IMFAttributes::SetUINT64(MFT_ENUM_ADAPTER_LUID)",
+            source,
         }
+    })?;
+
+    let input_info = input_subtype.map(|guid_subtype| MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: guid_subtype,
+    });
+    let output_info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: codec_mf_subtype(codec),
+    };
+
+    let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0_u32;
+
+    // SAFETY: `MFTEnum2` writes a `CoTaskMemAlloc`-allocated array of `count` `IMFActivate` pointers
+    // filtered to `target_luid`.
+    unsafe {
+        MFTEnum2(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            input_info.as_ref().map(std::ptr::from_ref),
+            Some(&output_info),
+            &attrs,
+            &mut activates_ptr,
+            &mut count,
+        )
+    }
+    .map_err(|source| EncodeError::Win32 {
+        context: "MFTEnum2(HARDWARE VIDEO)",
+        source,
+    })?;
+
+    // SAFETY: `activates_ptr` and `count` were just populated by `MFTEnum2`.
+    Ok(unsafe { take_mft_activates(activates_ptr, count) })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct MftCandidateMeta {
+    index: usize,
+    vendor: HardwareVendor,
+    luid: u64,
+}
+
+struct RankedMftCandidate {
+    activate: IMFActivate,
+    friendly_name: String,
+    vendor: HardwareVendor,
+    luid: u64,
+}
+
+/// Filter and rank hardware MFT candidates for a specific D3D11 adapter:
+/// 1. Drop MFTs whose known vendor conflicts with the active D3D11 adapter's known vendor so
+///    hybrid/Optimus laptops (e.g., Intel UHD display + NVIDIA dGPU) never activate a mismatched
+///    vendor MFT (`NVIDIA H.264 Encoder MFT` throwing `0x8000FFFF` on an Intel D3D11 device).
+/// 2. Prefer exact `MFT_ENUM_ADAPTER_LUID == target_luid` matches first.
+/// 3. Next prefer exact vendor matches over generic `HardwareVendor::Other` entries.
+/// 4. Preserve Windows' sorted merit order as the final tie-breaker.
+fn rank_mft_candidates(
+    candidates: &[MftCandidateMeta],
+    target_luid: u64,
+    target_vendor: HardwareVendor,
+) -> Vec<usize> {
+    let mut ranked: Vec<&MftCandidateMeta> = candidates
+        .iter()
+        .filter(|c| {
+            target_vendor == HardwareVendor::Other
+                || c.vendor == HardwareVendor::Other
+                || c.vendor == target_vendor
+        })
+        .collect();
+    ranked.sort_by_key(|c| {
+        let luid_mismatch = !(target_luid != 0 && c.luid == target_luid);
+        let vendor_mismatch =
+            !(target_vendor != HardwareVendor::Other && c.vendor == target_vendor);
+        (luid_mismatch, vendor_mismatch, c.index)
+    });
+    ranked.into_iter().map(|c| c.index).collect()
+}
+
+fn collect_ranked_mft_candidates(
+    codec: VideoCodec,
+    input_subtype: Option<windows_core::GUID>,
+    target_luid: u64,
+    target_vendor: HardwareVendor,
+    luid_scoped: bool,
+) -> Result<Vec<RankedMftCandidate>, EncodeError> {
+    let activates = if luid_scoped {
+        enumerate_hardware_video_mfts_for_luid(codec, input_subtype, target_luid)?
+    } else {
+        enumerate_hardware_video_mfts(codec, input_subtype)?
+    };
+    if activates.is_empty() {
         return Ok(Vec::new());
     }
 
-    // Take ownership of all COM pointers in the array and free the CoTaskMem buffer immediately.
-    // SAFETY: `activates_ptr` contains `count` initialized `Option<IMFActivate>` entries.
-    let mut activates: Vec<IMFActivate> = Vec::with_capacity(count as usize);
-    unsafe {
-        let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
-        for slot in slice {
-            if let Some(act) = slot.take() {
-                activates.push(act);
-            }
-        }
-        CoTaskMemFree(Some(activates_ptr.cast()));
-    }
-    Ok(activates)
-}
-
-fn enumerate_hardware_video_mft(
-    codec: VideoCodec,
-    target_luid: u64,
-) -> Result<(IMFActivate, String), EncodeError> {
-    let mut activates = enumerate_hardware_video_mfts(codec, None)?;
-    if activates.is_empty() {
-        return Err(EncodeError::NoHardwareEncoderFoundFor {
-            codec: codec.label(),
+    let mut entries: Vec<Option<RankedMftCandidate>> = Vec::with_capacity(activates.len());
+    let mut metas: Vec<MftCandidateMeta> = Vec::with_capacity(activates.len());
+    for (index, activate) in activates.into_iter().enumerate() {
+        let friendly_name = read_friendly_name(&activate);
+        let vendor = detect_hardware_vendor(&friendly_name);
+        // SAFETY: Read-only attribute lookup on `IMFActivate`.
+        let luid = unsafe { activate.GetUINT64(&MFT_ENUM_ADAPTER_LUID) }.unwrap_or(0);
+        metas.push(MftCandidateMeta {
+            index,
+            vendor,
+            luid,
         });
+        entries.push(Some(RankedMftCandidate {
+            activate,
+            friendly_name,
+            vendor,
+            luid,
+        }));
     }
 
-    // Prefer an MFT matching our D3D11 adapter LUID; otherwise take the top sorted hardware MFT.
-    let chosen_idx = activates
-        .iter()
-        .position(|act| {
-            // SAFETY: Read-only attribute lookup on `IMFActivate`.
-            unsafe { act.GetUINT64(&MFT_ENUM_ADAPTER_LUID) }.ok() == Some(target_luid)
-        })
-        .unwrap_or(0);
-
-    let chosen = activates.swap_remove(chosen_idx);
-    let friendly = read_friendly_name(&chosen);
-    Ok((chosen, friendly))
+    let order = rank_mft_candidates(&metas, target_luid, target_vendor);
+    let mut out = Vec::with_capacity(order.len());
+    for idx in order {
+        if let Some(cand) = entries[idx].take() {
+            out.push(cand);
+        }
+    }
+    Ok(out)
 }
 
 fn read_friendly_name(activate: &IMFActivate) -> String {
@@ -2554,6 +2836,101 @@ mod tests {
             false,
             HardwareVendor::Intel
         ));
+    }
+
+    #[test]
+    fn optimus_mft_ranking_skips_mismatched_vendor_and_prefers_exact_luid() {
+        // Hybrid Intel UHD + NVIDIA RTX laptop where `MFTEnumEx` returns NVIDIA MFT first with LUID 0.
+        let optimus_list = [
+            MftCandidateMeta {
+                index: 0,
+                vendor: HardwareVendor::Nvidia,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 1,
+                vendor: HardwareVendor::Intel,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 2,
+                vendor: HardwareVendor::Intel,
+                luid: 0x135dd,
+            },
+        ];
+        // On Intel UHD (`0x135dd`), NVIDIA MFT is excluded and the exact-LUID Intel MFT wins first,
+        // with the LUID-0 Intel MFT kept as fallback.
+        assert_eq!(
+            rank_mft_candidates(&optimus_list, 0x135dd, HardwareVendor::Intel),
+            vec![2, 1]
+        );
+        // When all MFTs report LUID 0, Intel QSV MFTs are still tried in order without NVIDIA.
+        let zero_luid_list = [
+            MftCandidateMeta {
+                index: 0,
+                vendor: HardwareVendor::Nvidia,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 1,
+                vendor: HardwareVendor::Intel,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 2,
+                vendor: HardwareVendor::Intel,
+                luid: 0,
+            },
+        ];
+        assert_eq!(
+            rank_mft_candidates(&zero_luid_list, 0x135dd, HardwareVendor::Intel),
+            vec![1, 2]
+        );
+        // On AMD iGPU + NVIDIA dGPU, only AMD (and unknown/generic) MFTs remain eligible.
+        let amd_nvidia = [
+            MftCandidateMeta {
+                index: 0,
+                vendor: HardwareVendor::Nvidia,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 1,
+                vendor: HardwareVendor::Other,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 2,
+                vendor: HardwareVendor::Amd,
+                luid: 0,
+            },
+        ];
+        assert_eq!(
+            rank_mft_candidates(&amd_nvidia, 0x124cb, HardwareVendor::Amd),
+            vec![2, 1]
+        );
+        // Unknown adapter vendor preserves all candidates in Windows merit order.
+        assert_eq!(
+            rank_mft_candidates(&zero_luid_list, 0x9999, HardwareVendor::Other),
+            vec![0, 1, 2]
+        );
+
+        let intel_adapter = AdapterInfo {
+            index: 0,
+            name: "Intel(R) UHD Graphics".into(),
+            luid: 0x135dd,
+            vendor_id: 0x8086,
+            device_id: 0x9BC4,
+            dedicated_vram_mb: 128,
+            shared_system_mem_mb: 12203,
+            driver_version: None,
+            is_software: false,
+            owns_target_output: true,
+        };
+        assert_eq!(
+            HardwareVendor::from_adapter_info(&intel_adapter),
+            HardwareVendor::Intel
+        );
+        assert!(is_integrated_gpu(&intel_adapter));
     }
 
     #[test]

@@ -51,7 +51,7 @@ use replay_core::{
 use replay_encode::{
     DirectNvencEncoder, HardwareVideoEncoder, MfHardwareVideoEncoder, NativeAacEncoder,
     VideoEncoder, detect_hardware_vendor, list_hardware_video_mfts, probe_direct_nvenc_codecs,
-    probe_hardware_video_codecs,
+    probe_hardware_video_codecs_for_adapter,
 };
 use replay_mux::{probe_mp4_duration_secs, trim_mp4_lossless, write_h264_mp4_file};
 use replay_ui::{InitialTab, UiCallbacks, run_control_ui};
@@ -2453,7 +2453,7 @@ fn run_encoder_probe() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let mf_codecs = probe_hardware_video_codecs(adapter.luid);
+    let mf_codecs = probe_hardware_video_codecs_for_adapter(adapter);
     println!(
         "  MF HW Codec Summary (active LUID): H.264={} · HEVC={} (10-bit={}) · AV1={} (10-bit={})",
         mf_codecs.h264, mf_codecs.hevc, mf_codecs.hevc_10bit, mf_codecs.av1, mf_codecs.av1_10bit
@@ -2643,7 +2643,7 @@ fn run_capability_probe(json_output: bool) -> Result<(), Box<dyn std::error::Err
     let adapter = d3d11.adapter_info();
     let nv12 = d3d11.nv12_support();
     let direct_nvenc = probe_direct_nvenc_codecs(&d3d11);
-    let mf_codecs = probe_hardware_video_codecs(adapter.luid);
+    let mf_codecs = probe_hardware_video_codecs_for_adapter(adapter);
     let mfts: Vec<serde_json::Value> = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1]
         .into_iter()
         .flat_map(|codec| {

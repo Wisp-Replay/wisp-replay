@@ -657,6 +657,10 @@ struct DirectYuvState {
     bgra_tap_slot: Option<SendD3d<ID3D11Texture2D>>,
     bgra_tap_size: (u32, u32),
     bgra_tap_format: DXGI_FORMAT,
+    /// One-shot native BGRA/FP16 snapshot request for on-demand screenshots in direct-YUV mode
+    /// (zero persistent BGRA VRAM while idle).
+    one_shot_raw_requested: bool,
+    one_shot_raw_result: Option<(SendD3d<ID3D11Texture2D>, FrameMeta)>,
 }
 
 struct LatestFrameInner {
@@ -830,6 +834,8 @@ impl LatestFrameSlot {
             bgra_tap_slot: None,
             bgra_tap_size: (0, 0),
             bgra_tap_format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            one_shot_raw_requested: false,
+            one_shot_raw_result: None,
         });
         Ok(())
     }
@@ -894,6 +900,59 @@ impl LatestFrameSlot {
         Ok(Some((tex_ref.0.clone(), meta)))
     }
 
+    /// Snapshot the latest native-resolution BGRA8/FP16 GPU texture for an on-demand screenshot.
+    ///
+    /// In direct-YUV mode (where persistent BGRA handoff textures are omitted to save VRAM),
+    /// requests a single transient copy on the next arriving WGC frame up to `timeout` so window,
+    /// secondary-monitor, and 10-bit HDR screenshots retain native quality with 0 B idle VRAM.
+    pub fn capture_raw_frame(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<(ID3D11Texture2D, FrameMeta)>, CaptureError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(meta) = guard.latest_meta else {
+            return Ok(None);
+        };
+        if let Some(ref mut yuv) = guard.direct_yuv {
+            if let Some(ref bgra) = yuv.bgra_tap_slot {
+                return Ok(Some((bgra.0.clone(), meta)));
+            }
+            if timeout.is_zero() {
+                return Ok(None);
+            }
+            yuv.one_shot_raw_result = None;
+            yuv.one_shot_raw_requested = true;
+            let (mut guard, _) = self
+                .frame_notify
+                .wait_timeout_while(guard, timeout, |g| {
+                    g.direct_yuv.as_ref().is_some_and(|y| {
+                        y.one_shot_raw_requested
+                            && y.one_shot_raw_result.is_none()
+                            && y.bgra_tap_slot.is_none()
+                    })
+                })
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let latest_meta = guard.latest_meta;
+            if let Some(ref mut yuv) = guard.direct_yuv {
+                yuv.one_shot_raw_requested = false;
+                if let Some((tex, shot_meta)) = yuv.one_shot_raw_result.take() {
+                    return Ok(Some((tex.0, shot_meta)));
+                }
+                if let (Some(bgra), Some(shot_meta)) = (&yuv.bgra_tap_slot, latest_meta) {
+                    return Ok(Some((bgra.0.clone(), shot_meta)));
+                }
+            }
+            return Ok(None);
+        }
+        let Some(tex_ref) = &guard.slots[guard.active_slot] else {
+            return Ok(None);
+        };
+        Ok(Some((tex_ref.0.clone(), meta)))
+    }
+
     /// Pin and return the latest GPU texture slot (either BGRA in direct-BGRA mode or
     /// pre-converted NV12/P010 in direct-YUV mode) so WGC cannot overwrite it until dropped.
     pub fn pin_latest(&self) -> Result<Option<PinnedGpuFrame>, CaptureError> {
@@ -951,10 +1010,33 @@ impl LatestFrameSlot {
             .is_some_and(|m| Some(m.frame_index) != last_frame_index)
     }
 
+    /// Snapshot the current wakeup generation before checking external command queues so
+    /// [`Self::wait_for_new_frame_since_wake`] cannot miss a concurrent [`Self::wake_waiter`] call.
+    #[must_use]
+    pub fn wake_generation(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wake_generation
+    }
+
     /// Block until a WGC frame newer than `last_frame_index` arrives (or `timeout` elapses).
     /// Returns `true` if a newer frame is immediately available.
     #[must_use]
     pub fn wait_for_new_frame(&self, last_frame_index: Option<u64>, timeout: Duration) -> bool {
+        let wake_gen = self.wake_generation();
+        self.wait_for_new_frame_since_wake(last_frame_index, wake_gen, timeout)
+    }
+
+    /// Like [`Self::wait_for_new_frame`], returning immediately without sleeping if
+    /// [`Self::wake_waiter`] has fired since `expected_wake_gen` was snapshotted.
+    #[must_use]
+    pub fn wait_for_new_frame_since_wake(
+        &self,
+        last_frame_index: Option<u64>,
+        expected_wake_gen: u64,
+        timeout: Duration,
+    ) -> bool {
         let guard = self
             .inner
             .lock()
@@ -965,14 +1047,13 @@ impl LatestFrameSlot {
         {
             return true;
         }
-        if timeout.is_zero() {
+        if timeout.is_zero() || guard.wake_generation != expected_wake_gen {
             return false;
         }
-        let start_wake_gen = guard.wake_generation;
         let (guard, _) = self
             .frame_notify
             .wait_timeout_while(guard, timeout, |g| {
-                g.wake_generation == start_wake_gen
+                g.wake_generation == expected_wake_gen
                     && g.latest_meta
                         .is_none_or(|m| Some(m.frame_index) == last_frame_index)
             })
@@ -1096,6 +1177,33 @@ impl GpuFrameTap for LatestFrameTap {
                         context_clone.CopyResource(&dst_bgra.0, texture);
                     }
                 }
+            } else if yuv.one_shot_raw_requested {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: dims.0,
+                    Height: dims.1,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: src_desc.Format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex_opt: Option<ID3D11Texture2D> = None;
+                if unsafe { device_clone.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.is_ok()
+                    && let Some(tex) = tex_opt
+                {
+                    // SAFETY: Identical dimensions & format on the same multithread-protected device.
+                    unsafe {
+                        context_clone.CopyResource(&tex, texture);
+                    }
+                    yuv.one_shot_raw_result = Some((SendD3d(tex), *meta));
+                }
+                yuv.one_shot_raw_requested = false;
             }
 
             guard.active_slot = back_idx;

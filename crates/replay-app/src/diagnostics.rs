@@ -19,7 +19,9 @@ use replay_core::{
     RemoteControlStatus, RuntimeBackendCapabilities, RuntimePerformanceCounters, VideoCodec,
     Vst3SlotState, resolve_diag_scenario_id,
 };
-use replay_encode::{list_hardware_video_mfts, probe_hardware_video_codecs};
+use replay_encode::{
+    list_hardware_video_mfts, probe_hardware_video_codecs, probe_hardware_video_codecs_for_adapter,
+};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, SYSTEMTIME};
@@ -352,11 +354,11 @@ pub fn query_cpu_memory_info() -> CpuMemoryInfo {
 }
 
 fn probe_all_hw_codecs(adapters: &[AdapterInfo]) -> AvailableCodecs {
-    let primary_luid = adapters
-        .iter()
-        .find(|a| !a.is_software)
-        .map_or(0, |a| a.luid);
-    probe_hardware_video_codecs(primary_luid)
+    if let Some(primary) = adapters.iter().find(|a| !a.is_software) {
+        probe_hardware_video_codecs_for_adapter(primary)
+    } else {
+        probe_hardware_video_codecs(0)
+    }
 }
 
 /// Pre-cap, flatten, scrub secrets, and strip filesystem paths from an individual human-readable

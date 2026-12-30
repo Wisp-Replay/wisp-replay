@@ -946,11 +946,45 @@ fn scan_track_waveform_exact(
 /// Select 3–4 sorted, deduplicated AAC packet indices to probe inside `[pkt_start, pkt_end)`:
 /// the largest `stsz` packet (preserving transient spikes and speech bursts inside silence)
 /// plus 2–3 evenly spaced packets for RMS fidelity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BinProbe {
+    packet_idx: usize,
+    contributes_rms: bool,
+}
+
+fn select_probe_indices(len: usize, max_relative_idx: usize, out: &mut Vec<BinProbe>) {
+    out.clear();
+    if len == 0 {
+        return;
+    }
+
+    let mut uniform = Vec::with_capacity(3);
+    if len < 24 {
+        uniform.push(len / 3);
+        uniform.push((len * 2) / 3);
+    } else {
+        uniform.push(len / 6);
+        uniform.push(len / 2);
+        uniform.push((len * 5) / 6);
+    }
+    out.extend(uniform.into_iter().map(|relative_idx| BinProbe {
+        packet_idx: relative_idx,
+        contributes_rms: true,
+    }));
+    if !out.iter().any(|probe| probe.packet_idx == max_relative_idx) {
+        out.push(BinProbe {
+            packet_idx: max_relative_idx,
+            contributes_rms: false,
+        });
+    }
+    out.sort_unstable_by_key(|probe| probe.packet_idx);
+}
+
 fn select_bin_probe_packets(
     stream: &Mp4AudioTrackStream,
     pkt_start: usize,
     pkt_end: usize,
-    out: &mut Vec<usize>,
+    out: &mut Vec<BinProbe>,
 ) {
     out.clear();
     let len = pkt_end.saturating_sub(pkt_start);
@@ -968,17 +1002,10 @@ fn select_bin_probe_packets(
         }
     }
 
-    if len < 24 {
-        out.push(pkt_start + len / 3);
-        out.push(pkt_start + (len * 2) / 3);
-    } else {
-        out.push(pkt_start + len / 6);
-        out.push(pkt_start + len / 2);
-        out.push(pkt_start + (len * 5) / 6);
+    select_probe_indices(len, max_idx - pkt_start, out);
+    for probe in out {
+        probe.packet_idx += pkt_start;
     }
-    out.push(max_idx);
-    out.sort_unstable();
-    out.dedup();
 }
 
 /// Size-guided strided bin probing for long clips (`packets_per_bin > 12`): inspects already-parsed
@@ -1011,7 +1038,8 @@ fn scan_track_waveform_strided(
         let pkt_end = ((bin + 1) * total_pkts) / bins;
         select_bin_probe_packets(&stream, pkt_start, pkt_end, &mut probes);
 
-        for &target_pkt in &probes {
+        for probe in &probes {
+            let target_pkt = probe.packet_idx;
             let need_reset = target_pkt < decoder_next_pkt
                 || (decoder_dirty && target_pkt > decoder_next_pkt + AAC_SEEK_PREROLL_PACKETS + 1);
             if need_reset {
@@ -1069,8 +1097,10 @@ fn scan_track_waveform_strided(
             if pkt_peak > overall_peak {
                 overall_peak = pkt_peak;
             }
-            sum_sq[bin] += pkt_sq;
-            counts[bin] += n_frames;
+            if probe.contributes_rms {
+                sum_sq[bin] += pkt_sq;
+                counts[bin] += n_frames;
+            }
         }
     }
 
@@ -1151,7 +1181,7 @@ pub fn scan_clip_audio_waveforms(path: &Path, bins: usize) -> Result<ClipAudioWa
     } else {
         let max_workers = std::thread::available_parallelism()
             .map_or(4, std::num::NonZeroUsize::get)
-            .max(1);
+            .clamp(1, 8);
         let worker_count = isolated.len().min(max_workers);
         let queue = std::sync::Mutex::new(isolated.into_iter());
         let results: std::sync::Mutex<Vec<(usize, Result<TrackWaveformData, String>)>> =
@@ -2364,6 +2394,56 @@ mod tests {
 
     fn ratio_db(measured: f64, reference: f64) -> f64 {
         20.0 * (measured.max(1e-9) / reference.max(1e-9)).log10()
+    }
+
+    #[test]
+    fn strided_probe_weights_max_size_packet_for_peak_only() {
+        let mut probes = Vec::new();
+        select_probe_indices(24, 7, &mut probes);
+        assert_eq!(
+            probes,
+            vec![
+                BinProbe {
+                    packet_idx: 4,
+                    contributes_rms: true,
+                },
+                BinProbe {
+                    packet_idx: 7,
+                    contributes_rms: false,
+                },
+                BinProbe {
+                    packet_idx: 12,
+                    contributes_rms: true,
+                },
+                BinProbe {
+                    packet_idx: 20,
+                    contributes_rms: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn strided_probe_weights_uniform_packet_when_it_is_also_max_size() {
+        let mut probes = Vec::new();
+        select_probe_indices(24, 12, &mut probes);
+        assert_eq!(
+            probes,
+            vec![
+                BinProbe {
+                    packet_idx: 4,
+                    contributes_rms: true,
+                },
+                BinProbe {
+                    packet_idx: 12,
+                    contributes_rms: true,
+                },
+                BinProbe {
+                    packet_idx: 20,
+                    contributes_rms: true,
+                },
+            ]
+        );
     }
 
     fn sha256_file(path: &Path) -> [u8; 32] {

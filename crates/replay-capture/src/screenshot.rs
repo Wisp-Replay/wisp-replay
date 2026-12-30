@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
@@ -231,19 +232,30 @@ fn linear_scrgb_to_srgb_u8(v: f32) -> u8 {
     (srgb * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
+const F16_TO_SRGB_LUT_LEN: usize = 65_536;
+
+static F16_TO_SRGB_LUT: OnceLock<Box<[u8; F16_TO_SRGB_LUT_LEN]>> = OnceLock::new();
+
+#[inline]
+fn f16_to_srgb_lut() -> &'static [u8; F16_TO_SRGB_LUT_LEN] {
+    F16_TO_SRGB_LUT.get_or_init(|| {
+        Box::new(std::array::from_fn(|bits| {
+            linear_scrgb_to_srgb_u8(f16_to_f32(bits as u16))
+        }))
+    })
+}
+
 fn rgba16f_row_to_srgb_rgba8(src_fp16: &[u8], dst_rgba: &mut [u8]) {
+    let lut = f16_to_srgb_lut();
     for (s, d) in src_fp16
         .as_chunks::<8>()
         .0
         .iter()
         .zip(dst_rgba.as_chunks_mut::<4>().0.iter_mut())
     {
-        let r = f16_to_f32(u16::from_le_bytes([s[0], s[1]]));
-        let g = f16_to_f32(u16::from_le_bytes([s[2], s[3]]));
-        let b = f16_to_f32(u16::from_le_bytes([s[4], s[5]]));
-        d[0] = linear_scrgb_to_srgb_u8(r);
-        d[1] = linear_scrgb_to_srgb_u8(g);
-        d[2] = linear_scrgb_to_srgb_u8(b);
+        d[0] = lut[usize::from(u16::from_le_bytes([s[0], s[1]]))];
+        d[1] = lut[usize::from(u16::from_le_bytes([s[2], s[3]]))];
+        d[2] = lut[usize::from(u16::from_le_bytes([s[4], s[5]]))];
         d[3] = 255;
     }
 }
@@ -251,17 +263,57 @@ fn rgba16f_row_to_srgb_rgba8(src_fp16: &[u8], dst_rgba: &mut [u8]) {
 /// Convert one row of linear `DXGI_FORMAT_R16G16B16A16_FLOAT` (scRGB) pixels into packed 8-bit
 /// sRGB RGB24 using the monotonic C1 HDR shoulder tone-map.
 pub fn rgba16f_row_to_srgb_rgb24(src_fp16: &[u8], dst_rgb: &mut [u8]) {
+    let lut = f16_to_srgb_lut();
     for (s, d) in src_fp16
         .as_chunks::<8>()
         .0
         .iter()
         .zip(dst_rgb.as_chunks_mut::<3>().0.iter_mut())
     {
-        let r = f16_to_f32(u16::from_le_bytes([s[0], s[1]]));
-        let g = f16_to_f32(u16::from_le_bytes([s[2], s[3]]));
-        let b = f16_to_f32(u16::from_le_bytes([s[4], s[5]]));
-        d[0] = linear_scrgb_to_srgb_u8(r);
-        d[1] = linear_scrgb_to_srgb_u8(g);
-        d[2] = linear_scrgb_to_srgb_u8(b);
+        d[0] = lut[usize::from(u16::from_le_bytes([s[0], s[1]]))];
+        d[1] = lut[usize::from(u16::from_le_bytes([s[2], s[3]]))];
+        d[2] = lut[usize::from(u16::from_le_bytes([s[4], s[5]]))];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_lut_matches_scalar_for_every_bit_pattern() {
+        let lut = f16_to_srgb_lut();
+        for bits in 0..=u16::MAX {
+            let expected = linear_scrgb_to_srgb_u8(f16_to_f32(bits));
+            assert_eq!(lut[usize::from(bits)], expected, "bits=0x{bits:04x}");
+        }
+    }
+
+    #[test]
+    fn f16_rgb24_handles_odd_width_and_padded_row_pitch() {
+        let width = 3;
+        let row_pitch = width * 8 + 5;
+        let pixels = [
+            [0x0000_u16, 0x3c00, 0x7bff, 0xffff],
+            [0x0400, 0x3555, 0x7e00, 0x0000],
+            [0xfc00, 0x0001, 0x7d00, 0x8000],
+        ];
+        let mut src = vec![0xa5_u8; row_pitch];
+        for (pixel, channels) in pixels.iter().enumerate() {
+            for (channel, &bits) in channels.iter().enumerate() {
+                src[pixel * 8 + channel * 2..pixel * 8 + channel * 2 + 2]
+                    .copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        let mut dst = vec![0_u8; width * 3];
+        rgba16f_row_to_srgb_rgb24(&src, &mut dst);
+
+        let mut expected = Vec::with_capacity(width * 3);
+        for channels in pixels {
+            for &bits in &channels[..3] {
+                expected.push(linear_scrgb_to_srgb_u8(f16_to_f32(bits)));
+            }
+        }
+        assert_eq!(dst, expected);
     }
 }

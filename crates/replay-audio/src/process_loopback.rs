@@ -1807,7 +1807,10 @@ impl SessionDirectory for WasapiSessionDirectory {
 pub fn list_running_audio_session_apps() -> Vec<(String, bool)> {
     let self_pid = WasapiSessionDirectory::current_pid();
     let dir = WasapiSessionDirectory::new();
-    let Ok(sessions) = dir.snapshot_active_sessions() else {
+    let Ok(processes) = dir.snapshot_processes() else {
+        return Vec::new();
+    };
+    let Ok(sessions) = dir.snapshot_active_sessions_with_processes(&processes) else {
         return Vec::new();
     };
     let mut by_exe: HashMap<String, bool> = HashMap::new();

@@ -1280,6 +1280,7 @@ pub fn build_runtime_telemetry_report_from_snapshot(
         EngineState::Stopped => "stopped",
         EngineState::Starting => "starting",
         EngineState::Running => "running",
+        EngineState::WaitingForTarget(_) => "waiting_for_target",
         EngineState::Error(_) => "error",
     };
 
@@ -1572,6 +1573,10 @@ pub fn build_compact_summary_with_scenario(
         .as_deref()
         .map(|e| sanitize_report_field(e, MAX_TELEMETRY_ERROR_CHARS))
         .unwrap_or_else(|| "None".to_string());
+    let safe_state_label = match &status.state {
+        EngineState::WaitingForTarget(_) => "WaitingForTarget".to_string(),
+        other => format!("{other:?}"),
+    };
     let scenario_line = match resolved_scenario {
         Some(ref id) => format!("Scenario ID: {id}\n"),
         None => String::new(),
@@ -1587,7 +1592,7 @@ pub fn build_compact_summary_with_scenario(
             "Encoder:     {} ({}{})\n",
             "HW Codecs:   {}\n",
             "HDR Display: {}\n",
-            "Pipeline:    {:?} (Replay={} · Rec={}) · {}x{} -> {}x{} @ {} FPS · {} Mbps (Smart={}/{})\n",
+            "Pipeline:    {} (Replay={} · Rec={}) · {}x{} -> {}x{} @ {} FPS · {} Mbps (Smart={}/{})\n",
             "Buffer:      {}s ({}) · Long {}s / Short {}s · Ring RAM {:.1} MB / Disk {:.1} MB · Eff {:.1} Mbps\n",
             "Telemetry:   CPU {:.1}% · Process RAM {:.0} MB · VRAM {:.0} MB · Drops {}\n",
             "Backend:     {} / {} / {} · Format {} -> {} · DirectTexture={} · Fallback={}\n",
@@ -1620,7 +1625,7 @@ pub fn build_compact_summary_with_scenario(
         },
         codecs,
         yes_no(status.display_hdr_capable),
-        status.state,
+        safe_state_label,
         yes_no(status.replay_buffering),
         yes_no(status.is_recording),
         status.capture_resolution.0,

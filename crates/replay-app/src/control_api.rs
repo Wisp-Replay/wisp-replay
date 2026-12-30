@@ -93,6 +93,7 @@ impl ControlApiSnapshot {
             replay_core::EngineState::Stopped => "stopped".to_string(),
             replay_core::EngineState::Starting => "starting".to_string(),
             replay_core::EngineState::Running => "running".to_string(),
+            replay_core::EngineState::WaitingForTarget(target) => format!("waiting:{target}"),
             replay_core::EngineState::Error(e) => format!("error:{e}"),
         };
         Self {

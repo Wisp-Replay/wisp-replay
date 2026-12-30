@@ -15,10 +15,11 @@ use replay_audio::{
     WasapiTopologyWatcher, resolve_mic_device_name, resolve_playback_device_name,
 };
 use replay_capture::{
-    CapturePixelFormat, CaptureSessionGuard, D3d11Context, GpuColorConverter, LatestFrameSlot,
-    LatestFrameTap, ProcessTelemetry, WgcCapturer, WinRtGuard, YuvOutputFormat,
-    capture_d3d11_texture_rgba, capture_primary_screen_rgba, detect_active_game_candidate,
-    is_monitor_hdr, is_process_key_alive, query_qpc_timestamp, resolve_target,
+    CaptureError, CapturePixelFormat, CaptureSessionGuard, D3d11Context, GpuColorConverter,
+    LatestFrameSlot, LatestFrameTap, ProcessTelemetry, ResolvedTarget, WgcCapturer, WinRtGuard,
+    YuvOutputFormat, capture_d3d11_texture_rgba, capture_primary_screen_rgba,
+    detect_active_game_candidate, is_monitor_hdr, is_process_key_alive, query_qpc_timestamp,
+    resolve_target,
 };
 use replay_core::{
     AppConfig, AudioCodecConfig, AudioMixParams, AudioProfilePreset, AudioRingBuffer,
@@ -591,20 +592,44 @@ struct ActivePipeline {
     last_manual_save: Option<(String, QpcTimestamp)>,
 }
 
+enum PipelineStartError {
+    /// Target application window is not currently open/visible; engine should stay armed and
+    /// auto-reattach cleanly without flashing errors or spamming logs.
+    TargetUnavailable(String),
+    /// Real capture, D3D11, or hardware encoder startup error.
+    Failed(String),
+}
+
 impl ActivePipeline {
-    fn start(cfg: &AppConfig, replay_buffering: bool) -> Result<Self, String> {
-        let resolved = resolve_target(&cfg.target).map_err(|e| e.to_string())?;
+    fn start(
+        cfg: &AppConfig,
+        resolved: ResolvedTarget,
+        replay_buffering: bool,
+    ) -> Result<Self, PipelineStartError> {
         let display_hdr_capable = is_monitor_hdr(Some(resolved.monitor()));
-        let d3d11 =
-            D3d11Context::new_for_monitor(Some(resolved.monitor())).map_err(|e| e.to_string())?;
-        let (latest_slot, latest_tap) =
-            LatestFrameSlot::create(&d3d11).map_err(|e| e.to_string())?;
+        let d3d11 = D3d11Context::new_for_monitor(Some(resolved.monitor()))
+            .map_err(|e| PipelineStartError::Failed(e.to_string()))?;
+        let (latest_slot, latest_tap) = LatestFrameSlot::create(&d3d11)
+            .map_err(|e| PipelineStartError::Failed(e.to_string()))?;
 
         let want_hdr = cfg.replay.effective_hdr_10bit() && d3d11.nv12_support().is_hdr_p010_ready();
         let capture_fmt = if want_hdr && d3d11.nv12_support().fp16_input_supported {
             CapturePixelFormat::Rgba16Float
         } else {
             CapturePixelFormat::Bgra8
+        };
+
+        let map_wgc_start_err = |err: CaptureError| {
+            if cfg.target.is_window()
+                && matches!(
+                    resolve_target(&cfg.target),
+                    Err(CaptureError::TargetNotFound(_))
+                )
+            {
+                PipelineStartError::TargetUnavailable(cfg.target.display_label())
+            } else {
+                PipelineStartError::Failed(err.to_string())
+            }
         };
 
         let (latest_slot, capture_session) = match WgcCapturer::start_with_options(
@@ -619,8 +644,8 @@ impl ActivePipeline {
             Ok(s) => (latest_slot, s),
             Err(err) if want_hdr => {
                 warn!(error = %err, "FP16 HDR WGC capture failed; falling back to 8-bit BGRA capture");
-                let (fb_slot, fb_tap) =
-                    LatestFrameSlot::create(&d3d11).map_err(|e| e.to_string())?;
+                let (fb_slot, fb_tap) = LatestFrameSlot::create(&d3d11)
+                    .map_err(|e| PipelineStartError::Failed(e.to_string()))?;
                 let fb_session = WgcCapturer::start_with_options(
                     &d3d11,
                     &resolved,
@@ -630,18 +655,39 @@ impl ActivePipeline {
                     CapturePixelFormat::Bgra8,
                     fb_tap,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(&map_wgc_start_err)?;
                 (fb_slot, fb_session)
             }
-            Err(err) => return Err(err.to_string()),
+            Err(err) => return Err(map_wgc_start_err(err)),
         };
         let (cap_w, cap_h) = capture_session.initial_size();
 
-        // Wait up to 3s for first live WGC GPU frame.
+        // Wait up to 3s for first live WGC GPU frame (aborting immediately if window closes).
         let wait_start = Instant::now();
-        while latest_slot.latest().map_err(|e| e.to_string())?.is_none() {
+        while latest_slot
+            .latest()
+            .map_err(|e| PipelineStartError::Failed(e.to_string()))?
+            .is_none()
+        {
+            if capture_session.is_target_closed() {
+                return Err(PipelineStartError::TargetUnavailable(
+                    cfg.target.display_label(),
+                ));
+            }
             if wait_start.elapsed() > Duration::from_secs(3) {
-                return Err("timed out waiting for first WGC frame".into());
+                if cfg.target.is_window()
+                    && matches!(
+                        resolve_target(&cfg.target),
+                        Err(CaptureError::TargetNotFound(_))
+                    )
+                {
+                    return Err(PipelineStartError::TargetUnavailable(
+                        cfg.target.display_label(),
+                    ));
+                }
+                return Err(PipelineStartError::Failed(
+                    "timed out waiting for first WGC frame".into(),
+                ));
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -682,10 +728,10 @@ impl ActivePipeline {
                     prefer_direct_bgra,
                     &effective_replay,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| PipelineStartError::Failed(e.to_string()))?;
                 (sdr_enc, false)
             }
-            Err(err) => return Err(err.to_string()),
+            Err(err) => return Err(PipelineStartError::Failed(err.to_string())),
         };
         let available_codecs = encoder
             .available_codecs()
@@ -712,7 +758,7 @@ impl ActivePipeline {
             nv12_ring_size,
             yuv_fmt,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| PipelineStartError::Failed(e.to_string()))?;
         let high_res_timer = HighResTimerGuard::acquire_if(cfg.replay.fps > 60);
         info!(
             capture = %format!("{cap_w}x{cap_h}"),
@@ -771,7 +817,8 @@ impl ActivePipeline {
         let replay_buffering_flag = Arc::new(AtomicBool::new(replay_buffering));
         let audio_rec_active = Arc::new(AtomicBool::new(false));
         let audio_rec_tx = Arc::new(Mutex::new(None));
-        let telemetry = ProcessTelemetry::start().map_err(|e| e.to_string())?;
+        let telemetry =
+            ProcessTelemetry::start().map_err(|e| PipelineStartError::Failed(e.to_string()))?;
         let fps = cfg.replay.fps.max(1);
         let now = Instant::now();
         let direct_bgra_active = encoder.accepts_bgra_directly()
@@ -3269,6 +3316,8 @@ fn run_engine_supervisor(
     let mut trigger_queue = PendingTriggerQueue::default();
     let mut video_scratch: Vec<EncodedVideoPacket> = Vec::with_capacity(8);
     let mut next_retry_at: Option<Instant> = None;
+    let mut waiting_target_logged: Option<String> = None;
+    let mut waiting_for_reattach_toast = false;
     let mut buffered_cmd: Option<EngineCommand> = None;
     let mut last_enabled_mic_mode = if cfg.mic_mode.is_enabled() {
         cfg.mic_mode
@@ -3372,6 +3421,7 @@ fn run_engine_supervisor(
                     }
                     want_replay = true;
                     next_retry_at = None;
+                    waiting_target_logged = None;
                     if let Some(ref mut active) = pipeline {
                         active.set_replay_buffering(true);
                     }
@@ -3382,6 +3432,8 @@ fn run_engine_supervisor(
                 }
                 EngineCommand::StopReplay => {
                     want_replay = false;
+                    waiting_target_logged = None;
+                    waiting_for_reattach_toast = false;
                     trigger_queue = PendingTriggerQueue::default();
                     if !want_recording {
                         next_retry_at = None;
@@ -3437,6 +3489,29 @@ fn run_engine_supervisor(
                         _ => false,
                     };
                     if should_start {
+                        if pipeline.is_none()
+                            && cfg.target.is_window()
+                            && matches!(
+                                resolve_target(&cfg.target),
+                                Err(CaptureError::TargetNotFound(_))
+                            )
+                        {
+                            let target_label = cfg.target.display_label();
+                            warn!(
+                                target = %target_label,
+                                "ignoring StartRecording while target window is not open"
+                            );
+                            emit_toast(
+                                &on_toast,
+                                ToastMessage::simple(
+                                    ToastTone::Warning,
+                                    "WINDOW NOT OPEN",
+                                    format!("Cannot record — {target_label} is not open"),
+                                    "Open that app or switch capture source to Main monitor",
+                                ),
+                            );
+                            continue;
+                        }
                         want_recording = true;
                         next_retry_at = None;
                         let retention = cfg
@@ -3554,6 +3629,68 @@ fn run_engine_supervisor(
                         }
                         debug!(label = %trigger.label, pre_sec = trigger.pre_sec, "queued replay clip trigger");
                         trigger_queue.push(trigger);
+                    } else if want_replay {
+                        let cur_state = status
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .state
+                            .clone();
+                        match cur_state {
+                            EngineState::WaitingForTarget(target) => {
+                                warn!(
+                                    target = %target,
+                                    "save trigger ignored while waiting for target window to open"
+                                );
+                                emit_toast(
+                                    &on_toast,
+                                    ToastMessage::simple(
+                                        ToastTone::Warning,
+                                        "WINDOW NOT OPEN",
+                                        format!("Waiting for {target}"),
+                                        "Open that app or switch capture source to Main monitor",
+                                    ),
+                                );
+                            }
+                            EngineState::Starting => {
+                                warn!("save trigger ignored while capture pipeline is starting");
+                                emit_toast(
+                                    &on_toast,
+                                    ToastMessage::simple(
+                                        ToastTone::Warning,
+                                        "STARTING",
+                                        "Capture pipeline is starting",
+                                        "Try again in a moment",
+                                    ),
+                                );
+                            }
+                            EngineState::Error(detail) => {
+                                warn!(
+                                    error = %detail,
+                                    "save trigger ignored while capture pipeline is in error state"
+                                );
+                                emit_toast(
+                                    &on_toast,
+                                    ToastMessage::simple(
+                                        ToastTone::Error,
+                                        "CAPTURE ERROR",
+                                        "Capture source unavailable",
+                                        detail,
+                                    ),
+                                );
+                            }
+                            EngineState::Stopped | EngineState::Running => {
+                                warn!("save trigger ignored while pipeline is initializing");
+                                emit_toast(
+                                    &on_toast,
+                                    ToastMessage::simple(
+                                        ToastTone::Warning,
+                                        "BUFFERING",
+                                        "Waiting for capture pipeline",
+                                        "Try again in a moment",
+                                    ),
+                                );
+                            }
+                        }
                     } else {
                         warn!("save trigger ignored because Wisp Instant Replay is stopped");
                         emit_toast(
@@ -3635,6 +3772,41 @@ fn run_engine_supervisor(
                         st.active_bookmarks = active.bookmarks.len();
                         st.last_bookmark_label = Some(format!("{text} ({created_label})"));
                         control_api.notify_state_changed();
+                    } else if want_replay {
+                        let cur_state = status
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .state
+                            .clone();
+                        match cur_state {
+                            EngineState::WaitingForTarget(target) => {
+                                warn!(
+                                    target = %target,
+                                    "bookmark ignored while waiting for target window"
+                                );
+                                emit_toast(
+                                    &on_toast,
+                                    ToastMessage::simple(
+                                        ToastTone::Warning,
+                                        "WINDOW NOT OPEN",
+                                        format!("Waiting for {target}"),
+                                        "Open that app or switch capture source to Main monitor",
+                                    ),
+                                );
+                            }
+                            _ => {
+                                warn!("bookmark ignored while capture pipeline is unavailable");
+                                emit_toast(
+                                    &on_toast,
+                                    ToastMessage::simple(
+                                        ToastTone::Warning,
+                                        "STARTING",
+                                        "Cannot add bookmark yet",
+                                        "Capture pipeline is starting",
+                                    ),
+                                );
+                            }
+                        }
                     } else {
                         warn!("bookmark ignored because Wisp Instant Replay is stopped");
                         emit_toast(
@@ -3843,6 +4015,12 @@ fn run_engine_supervisor(
                         &remote_backpressure,
                     );
 
+                    if encoder_or_target_changed {
+                        next_retry_at = None;
+                        waiting_target_logged = None;
+                        waiting_for_reattach_toast = false;
+                    }
+
                     if let Some(ref mut active) = pipeline {
                         if encoder_or_target_changed {
                             info!("restarting Instant Replay pipeline for updated video settings");
@@ -4036,18 +4214,32 @@ fn run_engine_supervisor(
         if (want_replay || want_recording) && pipeline.is_none() {
             let ready_to_start = next_retry_at.is_none_or(|t| Instant::now() >= t);
             if ready_to_start {
-                {
-                    let mut st = status
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    st.state = EngineState::Starting;
-                    st.replay_buffering = want_replay;
-                    st.is_recording = want_recording;
-                    st.recording_starting = want_recording;
-                    st.last_error = None;
-                }
-                match ActivePipeline::start(&cfg, want_replay) {
+                let start_res = match resolve_target(&cfg.target) {
+                    Ok(resolved) => {
+                        {
+                            let mut st = status
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            st.state = EngineState::Starting;
+                            st.replay_buffering = want_replay;
+                            st.is_recording = want_recording;
+                            st.recording_starting = want_recording;
+                            st.last_error = None;
+                        }
+                        ActivePipeline::start(&cfg, resolved, want_replay)
+                    }
+                    Err(CaptureError::TargetNotFound(_)) if cfg.target.is_window() => Err(
+                        PipelineStartError::TargetUnavailable(cfg.target.display_label()),
+                    ),
+                    Err(err) => Err(PipelineStartError::Failed(err.to_string())),
+                };
+
+                match start_res {
                     Ok(mut active) => {
+                        let reattached =
+                            waiting_for_reattach_toast || waiting_target_logged.is_some();
+                        waiting_target_logged = None;
+                        waiting_for_reattach_toast = false;
                         if want_recording {
                             let retention = cfg
                                 .retention_enabled
@@ -4094,10 +4286,62 @@ fn run_engine_supervisor(
                             st.mic_ptt_active = false;
                             st.last_error = None;
                         }
+                        if reattached && cfg.target.is_window() {
+                            let label = cfg.target.display_label();
+                            info!(
+                                target = %label,
+                                "auto-reattached Instant Replay capture to reopened window"
+                            );
+                            emit_toast(
+                                &on_toast,
+                                ToastMessage::simple(
+                                    ToastTone::Info,
+                                    "RECONNECTED",
+                                    format!("Capturing {label}"),
+                                    "Instant Replay buffer active",
+                                ),
+                            );
+                        }
                         pipeline = Some(active);
                         next_retry_at = None;
+                        control_api.notify_state_changed();
                     }
-                    Err(err) => {
+                    Err(PipelineStartError::TargetUnavailable(target_label)) => {
+                        if want_recording {
+                            warn!(
+                                target = %target_label,
+                                "cannot start continuous recording while target window is closed"
+                            );
+                            want_recording = false;
+                            emit_recording_state(&on_recording_state, false);
+                            emit_toast(
+                                &on_toast,
+                                ToastMessage::simple(
+                                    ToastTone::Warning,
+                                    "WINDOW NOT OPEN",
+                                    format!("Cannot record — {target_label} is not open"),
+                                    "Open that app or switch capture source to Main monitor",
+                                ),
+                            );
+                        }
+                        if want_replay {
+                            if waiting_target_logged.as_deref() != Some(target_label.as_str()) {
+                                info!(
+                                    target = %target_label,
+                                    "target window not currently open; waiting to auto-attach"
+                                );
+                                waiting_target_logged = Some(target_label.clone());
+                            }
+                            update_waiting_for_target_status(&status, &cfg, &target_label);
+                            next_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                        } else {
+                            update_stopped_status(&status, &cfg);
+                            next_retry_at = None;
+                        }
+                        control_api.notify_state_changed();
+                    }
+                    Err(PipelineStartError::Failed(err)) => {
+                        waiting_target_logged = None;
                         if want_recording && !want_replay {
                             error!(error = %err, "failed to start continuous recording pipeline");
                             want_recording = false;
@@ -4134,6 +4378,7 @@ fn run_engine_supervisor(
                             }
                             next_retry_at = Some(Instant::now() + Duration::from_secs(2));
                         }
+                        control_api.notify_state_changed();
                     }
                 }
             }
@@ -4165,6 +4410,30 @@ fn run_engine_supervisor(
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => break,
+            }
+
+            // Detect closed/destroyed captured targets immediately (`GraphicsCaptureItem::Closed`
+            // or `!IsWindow(hwnd)`) so Wisp drops stale HWNDs & frozen frames and auto-reattaches
+            // cleanly when the user reopens the app (or recovers if a monitor session closed).
+            if active.capture_session.is_target_closed() {
+                handle_closed_capture_session(
+                    active,
+                    &cfg,
+                    want_replay,
+                    &mut want_recording,
+                    &mut pending_rec_finalizers,
+                    &mut valorant_tap,
+                    &mut trigger_queue,
+                    &mut waiting_target_logged,
+                    &mut waiting_for_reattach_toast,
+                    &mut next_retry_at,
+                    &status,
+                    &on_recording_state,
+                    &control_api,
+                    None,
+                );
+                pipeline = None;
+                continue;
             }
 
             let step_started = Instant::now();
@@ -4558,6 +4827,26 @@ fn run_engine_supervisor(
                     }
                 }
                 Err(err) => {
+                    if active.capture_session.is_target_closed() {
+                        handle_closed_capture_session(
+                            active,
+                            &cfg,
+                            want_replay,
+                            &mut want_recording,
+                            &mut pending_rec_finalizers,
+                            &mut valorant_tap,
+                            &mut trigger_queue,
+                            &mut waiting_target_logged,
+                            &mut waiting_for_reattach_toast,
+                            &mut next_retry_at,
+                            &status,
+                            &on_recording_state,
+                            &control_api,
+                            Some(&err),
+                        );
+                        pipeline = None;
+                        continue;
+                    }
                     warn!(error = %err, "capture/encode error; recovering in 500ms");
                     if want_recording {
                         active.finish_continuous_recording(
@@ -4883,6 +5172,123 @@ fn sync_remote_control_server(
     st.runtime_telemetry.engine_queue_saturated = queue_saturated.load(Ordering::Relaxed);
     st.runtime_telemetry.remote_action_backpressure = remote_backpressure.load(Ordering::Relaxed);
     st.remote_control_status = next_status;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_closed_capture_session(
+    active: &mut ActivePipeline,
+    cfg: &AppConfig,
+    want_replay: bool,
+    want_recording: &mut bool,
+    pending_rec_finalizers: &mut Vec<JoinHandle<()>>,
+    valorant_tap: &mut ValorantAutoClipTap,
+    trigger_queue: &mut PendingTriggerQueue,
+    waiting_target_logged: &mut Option<String>,
+    waiting_for_reattach_toast: &mut bool,
+    next_retry_at: &mut Option<Instant>,
+    status: &Arc<Mutex<EngineStatus>>,
+    on_recording_state: &Option<RecordingStateUpdateFn>,
+    control_api: &ControlApiRuntime,
+    step_error: Option<&str>,
+) {
+    let target_label = cfg.target.display_label();
+    let is_window = cfg.target.is_window();
+    if is_window {
+        info!(
+            target = %target_label,
+            step_error,
+            "captured window closed; tearing down stale WGC session and waiting for reopen"
+        );
+    } else {
+        warn!(
+            target = %target_label,
+            step_error,
+            "capture session closed by Windows; recovering in 500ms"
+        );
+    }
+    if *want_recording {
+        let stop_reason = if is_window {
+            format!("Captured window ({target_label}) closed")
+        } else {
+            "Capture source closed".to_string()
+        };
+        if let Some(jh) = active.finish_continuous_recording(false, Some(stop_reason)) {
+            pending_rec_finalizers.push(jh);
+        }
+        *want_recording = false;
+        emit_recording_state(on_recording_state, false);
+    }
+    valorant_tap.release();
+    *trigger_queue = PendingTriggerQueue::default();
+    if want_replay {
+        if is_window {
+            *waiting_target_logged = Some(target_label.clone());
+            *waiting_for_reattach_toast = true;
+            update_waiting_for_target_status(status, cfg, &target_label);
+            *next_retry_at = Some(Instant::now() + Duration::from_secs(1));
+        } else {
+            *waiting_target_logged = None;
+            *waiting_for_reattach_toast = false;
+            let mut st = status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.state = EngineState::Error("Recovering: capture session closed".into());
+            st.is_recording = false;
+            st.recording_starting = false;
+            st.recording_elapsed_secs = 0.0;
+            st.recording_bytes = 0;
+            st.last_error = Some("Capture session closed".into());
+            *next_retry_at = Some(Instant::now() + Duration::from_millis(500));
+        }
+    } else {
+        *waiting_target_logged = None;
+        *waiting_for_reattach_toast = false;
+        update_stopped_status(status, cfg);
+        *next_retry_at = None;
+    }
+    control_api.notify_state_changed();
+}
+
+fn update_waiting_for_target_status(
+    status: &Arc<Mutex<EngineStatus>>,
+    cfg: &AppConfig,
+    target_label: &str,
+) {
+    let mut st = status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.state = EngineState::WaitingForTarget(target_label.to_string());
+    st.replay_buffering = true;
+    st.is_recording = false;
+    st.recording_starting = false;
+    st.recording_elapsed_secs = 0.0;
+    st.recording_bytes = 0;
+    st.recording_dropped_video = 0;
+    st.recording_dropped_audio = 0;
+    st.buffered_secs = 0.0;
+    st.buffer_mb = 0.0;
+    st.buffer_video_mb = 0.0;
+    st.buffer_audio_mb = 0.0;
+    st.buffer_ram_mb = 0.0;
+    st.buffer_disk_mb = 0.0;
+    st.buffer_storage = cfg.replay.buffer_storage;
+    st.active_codec = cfg.replay.codec;
+    st.buffer_cap_mb = cfg.replay.effective_video_ring_max_bytes() as f64 / (1024.0 * 1024.0);
+    st.buffer_gop_count = 0;
+    st.buffer_evicted_gops = 0;
+    st.effective_bitrate_mbps = 0.0;
+    st.active_bookmarks = 0;
+    st.target_fps = cfg.replay.fps;
+    st.target_lookback_secs = cfg.replay.lookback_secs;
+    st.audio_active = false;
+    st.system_audio_db = -96.0;
+    st.mic_audio_db = -96.0;
+    st.mic_ptt_active = false;
+    st.mic_comp_gr_db = 0.0;
+    st.system_duck_db = 0.0;
+    st.mixer_channel_db = [-96.0; MIXER_CHANNEL_COUNT];
+    st.mixer_submix_db = [-96.0; SUBMIX_BUS_COUNT];
+    st.last_error = None;
 }
 
 fn update_stopped_status(status: &Arc<Mutex<EngineStatus>>, cfg: &AppConfig) {
@@ -5753,6 +6159,120 @@ mod tests {
             "engine.shutdown() stalled behind saturated command queue ({:?})",
             t_shutdown.elapsed()
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_window_target_enters_waiting_state_with_accurate_clip_toast_and_clean_stop() {
+        let tmp = std::env::temp_dir().join(format!("wisp_waiting_target_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let toasts: Arc<Mutex<Vec<ToastMessage>>> = Arc::new(Mutex::new(Vec::new()));
+        let toasts_sink = Arc::clone(&toasts);
+        let on_toast: ToastEmitFn = Arc::new(move |msg| {
+            toasts_sink.lock().unwrap().push(msg);
+        });
+
+        let cfg = AppConfig {
+            auto_start_replay: true,
+            target: CaptureTarget::WindowApp {
+                exe_name: "definitely_nonexistent_wisp_test_app.exe".into(),
+                title_hint: "Wisp Ghost Window".into(),
+            },
+            clips_dir: tmp.join("clips"),
+            ..AppConfig::default()
+        };
+        let engine = ReplayEngine::spawn(
+            tmp.join("config.toml"),
+            cfg,
+            None,
+            Some(on_toast),
+            None,
+            None,
+        );
+        let handle = engine.handle();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let st = handle.status();
+            if st.state == EngineState::WaitingForTarget("Wisp Ghost Window".into()) {
+                assert!(st.replay_buffering);
+                assert_eq!(st.last_error, None);
+                assert_eq!(st.buffered_secs, 0.0);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected WaitingForTarget state, got {:?}",
+                st.state
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Pressing Clip while waiting must explain why instead of claiming Instant Replay is OFF.
+        dispatch_manual_save(&handle);
+        let toast_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let got = toasts.lock().unwrap().clone();
+            if let Some(msg) = got.iter().find(|m| m.badge == "WINDOW NOT OPEN") {
+                assert!(msg.title.contains("Wisp Ghost Window"));
+                break;
+            }
+            assert!(
+                Instant::now() < toast_deadline,
+                "expected WINDOW NOT OPEN toast, got {:?}",
+                got
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Attempting continuous recording while the target window is closed must emit only
+        // WINDOW NOT OPEN (never a contradictory "Recording started" toast) and stay idle.
+        toasts.lock().unwrap().clear();
+        handle.send(EngineCommand::StartRecording).unwrap();
+        let rec_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let got = toasts.lock().unwrap().clone();
+            if let Some(msg) = got.iter().find(|m| m.badge == "WINDOW NOT OPEN") {
+                assert!(msg.title.contains("Cannot record"));
+                assert!(
+                    !got.iter().any(|m| m.badge.contains("REC")),
+                    "must not emit contradictory Recording started toast: {got:?}"
+                );
+                let st = handle.status();
+                assert!(!st.is_recording);
+                assert_eq!(
+                    st.state,
+                    EngineState::WaitingForTarget("Wisp Ghost Window".into())
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < rec_deadline,
+                "expected WINDOW NOT OPEN toast on StartRecording, got {:?}",
+                got
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Stopping replay while waiting transitions cleanly to Stopped.
+        handle.send(EngineCommand::StopReplay).unwrap();
+        let stop_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let st = handle.status();
+            if st.state == EngineState::Stopped && !st.replay_buffering {
+                break;
+            }
+            assert!(
+                Instant::now() < stop_deadline,
+                "expected Stopped after StopReplay, got {:?}",
+                st.state
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        engine.shutdown();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

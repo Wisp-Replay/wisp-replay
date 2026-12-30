@@ -247,6 +247,19 @@ mod tests {
         // Existing configs without `mic_channel_mode` default cleanly to `Mono`.
         let legacy_toml: AppConfig = toml::from_str("mic_volume_pct = 80\n").expect("legacy toml");
         assert_eq!(legacy_toml.mic_channel_mode, MicChannelMode::Mono);
+
+        // Resilient `WindowApp` target roundtrips cleanly through TOML persistence.
+        let app_cfg = AppConfig {
+            target: CaptureTarget::WindowApp {
+                exe_name: "chrome.exe".into(),
+                title_hint: "YouTube - Google Chrome".into(),
+            },
+            ..AppConfig::default()
+        };
+        let app_text = toml::to_string_pretty(&app_cfg).expect("serialize window-app");
+        let app_parsed: AppConfig = toml::from_str(&app_text).expect("deserialize window-app");
+        assert_eq!(app_parsed, app_cfg);
+        assert!(app_parsed.validate().is_ok());
     }
 
     #[test]

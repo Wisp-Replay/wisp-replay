@@ -1817,6 +1817,12 @@ fn run_replay_test(args: ReplayTestArgs<'_>) -> Result<(), Box<dyn std::error::E
             return Err(format!("replay engine failed to start: {msg}").into());
         }
         if start_wait.elapsed() > Duration::from_secs(5) {
+            if let EngineState::WaitingForTarget(target) = st.state {
+                return Err(format!(
+                    "timed out waiting for target window `{target}` to become available"
+                )
+                .into());
+            }
             return Err("timed out waiting for replay engine to start".into());
         }
         thread::sleep(Duration::from_millis(50));

@@ -716,7 +716,8 @@ impl TelemetryManager {
 
     fn sample_recording_clock(&self) {
         let status = self.handle.status();
-        let active = status.replay_buffering || status.is_recording;
+        let active = matches!(status.state, replay_core::EngineState::Running)
+            && (status.replay_buffering || status.is_recording);
         let (lock, _) = &*self.state;
         let mut st = lock
             .lock()

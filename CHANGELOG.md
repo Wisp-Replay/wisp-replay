@@ -57,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed four UI and metadata hot-loop bottlenecks: stopped infinite per-frame `refresh_clips()` directory rescans after deleting the latest clip or screenshot, replaced per-frame double NTFS scans in *Settings → Storage* and per-frame extension rescans after add-on install with a single-pass cached `StorageRetentionSnapshot` and install-transition tracking, added O(1) synchronized lowercase lookup indices and batched `remove_clips` on `LibraryMetadata` plus zero-allocation `detect_game_from_text`, and eliminated per-frame allocations in the *Home* activity heatmap with hour-keyed caching.
 - Fixed Clip Player and Audio Studio keyboard shortcuts (`F`, frame-step, `B`/`D`/`L`/`Del`, undo/redo, and `Space`) firing behind open modal overlays such as the Bug Report / Feedback and What's New modals.
 - Fixed window capture after the target app or Wisp restarts: Wisp now detects closed capture targets, re-attaches automatically when the app reopens, and remembers windows by executable name instead of only the window title.
 - Fixed a Direct NVENC crash when a game switches to a stretched resolution mid-recording.

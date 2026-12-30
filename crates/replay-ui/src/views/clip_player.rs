@@ -1803,24 +1803,40 @@ pub(crate) struct ClipGroup {
     pub(crate) clips: Vec<ClipEntry>,
 }
 
-pub(crate) fn parse_clip_date_time(filename: &str) -> Option<(String, String)> {
+/// Zero-allocation slice extractor returning `(date_yyyymmdd, time_hhmmss)` for standard
+/// `wisp_YYYYMMDD_HHMMSS...` / `replay_YYYYMMDD_HHMMSS...` clip filenames.
+pub(crate) fn parse_clip_date_time_slices(filename: &str) -> Option<(&str, &str)> {
     let stem = filename.strip_suffix(".mp4").unwrap_or(filename);
-    let parts: Vec<&str> = stem.split('_').collect();
-    if parts.len() >= 3
-        && (parts[0] == "wisp" || parts[0] == "replay")
-        && parts[1].len() == 8
-        && parts[1].is_ascii()
-        && parts[2].len() == 6
-        && parts[2].is_ascii()
-    {
-        let d = parts[1];
-        let t = parts[2];
-        return Some((
-            format!("{}-{}-{}", &d[0..4], &d[4..6], &d[6..8]),
-            format!("{}:{}", &t[0..2], &t[2..4]),
-        ));
+    let mut parts = stem.split('_');
+    let prefix = parts.next()?;
+    if prefix != "wisp" && prefix != "replay" {
+        return None;
     }
-    None
+    let d = parts.next()?;
+    let t = parts.next()?;
+    if d.len() == 8 && d.is_ascii() && t.len() == 6 && t.is_ascii() {
+        Some((d, t))
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation parser returning `(year, month, day, hour)` for standard clip filenames.
+pub(crate) fn parse_clip_ymd_hour(filename: &str) -> Option<(i32, u32, u32, usize)> {
+    let (d, t) = parse_clip_date_time_slices(filename)?;
+    let y = d[0..4].parse::<i32>().ok()?;
+    let m = d[4..6].parse::<u32>().ok()?;
+    let day = d[6..8].parse::<u32>().ok()?;
+    let hour = t[0..2].parse::<usize>().ok()?;
+    (hour < 24).then_some((y, m, day, hour))
+}
+
+pub(crate) fn parse_clip_date_time(filename: &str) -> Option<(String, String)> {
+    let (d, t) = parse_clip_date_time_slices(filename)?;
+    Some((
+        format!("{}-{}-{}", &d[0..4], &d[4..6], &d[6..8]),
+        format!("{}:{}", &t[0..2], &t[2..4]),
+    ))
 }
 
 pub(crate) fn highlight_tag_priority(tag: &str) -> u8 {

@@ -788,7 +788,6 @@ struct ControlApp {
     // Diagnostics log tail cache & non-blocking single-flight background workers
     diag_log_tail: String,
     diag_log_loaded: bool,
-    diag_scenario_input: String,
     diag_export_job: SingleFlightJob<Result<PathBuf, String>>,
     diag_summary_job: SingleFlightJob<String>,
     diag_log_job: SingleFlightJob<String>,
@@ -955,8 +954,6 @@ impl ControlApp {
             }
         });
 
-        let diag_scenario_input = handle.diag_scenario_id().unwrap_or_default();
-
         Self {
             handle,
             callbacks,
@@ -1006,7 +1003,6 @@ impl ControlApp {
             renaming_folder: None,
             diag_log_tail,
             diag_log_loaded: false,
-            diag_scenario_input,
             diag_export_job: SingleFlightJob::new(),
             diag_summary_job: SingleFlightJob::new(),
             diag_log_job: SingleFlightJob::new(),
@@ -3872,41 +3868,6 @@ fn kpi_mini_cell(ui: &mut egui::Ui, label: &str, value: &str, bar_frac: f32) {
                 p.rect_filled(fill, CornerRadius::ZERO, INDIGO_BORDER);
             });
         });
-}
-
-fn render_spec_row(
-    ui: &mut egui::Ui,
-    key: &str,
-    val: &str,
-    val_color: Color32,
-    bold_key: bool,
-    max_chars: Option<usize>,
-    bottom_gap: f32,
-) {
-    ui.horizontal(|ui| {
-        let mut key_rt = RichText::new(key)
-            .font(FontId::monospace(10.0))
-            .color(TEXT_LABEL);
-        if bold_key {
-            key_rt = key_rt.strong();
-        }
-        ui.label(key_rt);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let val_text =
-                max_chars.map_or_else(|| val.to_string(), |limit| truncate_label(val, limit));
-            ui.label(
-                RichText::new(val_text)
-                    .font(FontId::monospace(10.5))
-                    .color(val_color),
-            );
-        });
-    });
-    ui.add_space(bottom_gap);
-}
-
-/// Full-width Settings key/value row without narrow truncation.
-fn wide_spec_row(ui: &mut egui::Ui, key: &str, val: &str, val_color: Color32) {
-    render_spec_row(ui, key, val, val_color, true, None, 5.0);
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {

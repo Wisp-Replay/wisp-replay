@@ -777,9 +777,9 @@ impl ControlApp {
                 if icon_sharp_button(
                     ui,
                     WispIcon::Flag,
-                    "Report bug / Send feedback",
+                    "Report bug",
                     false,
-                    vec2(198.0, 26.0),
+                    vec2(114.0, 26.0),
                 )
                 .clicked()
                 {
@@ -2444,242 +2444,376 @@ impl ControlApp {
         ui: &mut egui::Ui,
         status: &EngineStatus,
     ) {
-        // ── One-Click Beta Tester Bundle Export ─────────────────────────────────────
-        grid_panel(ui, |ui| {
-            split_setting_row(
-                ui,
-                120.0,
-                |ui| {
-                    mono_label(ui, "BETA TESTER DIAGNOSTICS & CRASH LOGS");
-                    ui.label(
-                        RichText::new(
-                            "Packages hardware info, versioned runtime-telemetry.json, sanitized config, wisp.log & crash.log into one privacy-filtered .zip.",
-                        )
-                        .font(FontId::monospace(10.0))
-                        .color(TEXT_LABEL),
-                    );
-                },
-                |ui| {
-                    let mut idx = usize::from(!self.draft.debug_logging);
-                    if segmented_group_toned(
-                        ui,
-                        &mut idx,
-                        &[("DEBUG", SegmentTone::Amber), ("INFO", SegmentTone::Indigo)],
-                        56.0,
-                        24.0,
-                    ) {
-                        self.draft.debug_logging = idx == 0;
-                        self.commit_config_now(Some(if self.draft.debug_logging {
-                            "Verbose DEBUG logging enabled (applied live)."
-                        } else {
-                            "Switched log level back to INFO."
-                        }));
-                    }
-                },
-            );
+        if !self.diag_log_loaded && !self.diag_log_job.is_busy() {
+            self.trigger_refresh_log_tail(ctx);
+        }
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("SCENARIO / RUN ID (OPTIONAL)")
-                        .font(FontId::monospace(10.0))
-                        .color(TEXT_LABEL),
+        let panel_w = ui.available_width();
+        let inner_w = (panel_w - 2.0).max(160.0);
+
+        // ── Diagnostics Actions & Hardware Readout ──────────────────────────────────
+        let diag_frame = Frame::NONE
+            .fill(Color32::from_rgb(0x0C, 0x0C, 0x10))
+            .inner_margin(Margin::same(1))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        split_setting_row(
+                            ui,
+                            184.0,
+                            |ui| {
+                                ui.label(
+                                    RichText::new("Diagnostics")
+                                        .font(FontId::proportional(14.5))
+                                        .strong()
+                                        .color(TEXT_WHITE),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Send a scrubbed bug report or export local logs.")
+                                        .font(FontId::proportional(11.5))
+                                        .color(TEXT_LABEL),
+                                );
+                            },
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(
+                                        RichText::new("Log level")
+                                            .font(FontId::proportional(11.5))
+                                            .color(TEXT_LABEL),
+                                    )
+                                    .on_hover_text("Write verbose diagnostic entries to wisp.log.");
+                                    let mut idx = usize::from(self.draft.debug_logging);
+                                    if segmented_group_toned(
+                                        ui,
+                                        &mut idx,
+                                        &[
+                                            ("Info", SegmentTone::Indigo),
+                                            ("Debug", SegmentTone::Amber),
+                                        ],
+                                        52.0,
+                                        24.0,
+                                    ) {
+                                        self.draft.debug_logging = idx == 1;
+                                        self.commit_config_now(Some(if self.draft.debug_logging {
+                                            "Verbose debug logging enabled."
+                                        } else {
+                                            "Switched log level back to Info."
+                                        }));
+                                    }
+                                });
+                            },
+                        );
+
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                            if icon_white_primary_button(
+                                ui,
+                                WispIcon::Flag,
+                                "Report bug",
+                                vec2(124.0, 30.0),
+                            )
+                            .clicked()
+                            {
+                                self.open_feedback_modal(
+                                    ctx,
+                                    FeedbackDraftContext {
+                                        kind: FeedbackKind::Bug,
+                                        category: FeedbackCategory::Capture,
+                                        trigger_source: FeedbackTriggerSource::ManualSettings,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+
+                            let export_lbl = if self.diag_export_job.is_busy() {
+                                "Exporting..."
+                            } else {
+                                "Export zip"
+                            };
+                            ui.add_enabled_ui(!self.diag_export_job.is_busy(), |ui| {
+                                if icon_sharp_button(
+                                    ui,
+                                    WispIcon::Archive,
+                                    export_lbl,
+                                    false,
+                                    vec2(108.0, 30.0),
+                                )
+                                .on_hover_text(
+                                    "Save hardware specs, redacted config, and logs into a local .zip archive.",
+                                )
+                                .clicked()
+                                {
+                                    self.trigger_export_diagnostics(ctx);
+                                }
+                            });
+
+                            let summary_lbl = if self.diag_summary_job.is_busy() {
+                                "Copying..."
+                            } else {
+                                "Copy summary"
+                            };
+                            ui.add_enabled_ui(!self.diag_summary_job.is_busy(), |ui| {
+                                if icon_sharp_button(
+                                    ui,
+                                    WispIcon::Copy,
+                                    summary_lbl,
+                                    false,
+                                    vec2(124.0, 30.0),
+                                )
+                                .on_hover_text(
+                                    "Copy a concise hardware, encoder, and codec summary to the clipboard.",
+                                )
+                                .clicked()
+                                {
+                                    self.trigger_copy_diagnostics_summary(ctx);
+                                }
+                            });
+
+                            if icon_sharp_button(
+                                ui,
+                                WispIcon::FolderOpen,
+                                "Open logs folder",
+                                false,
+                                vec2(138.0, 30.0),
+                            )
+                            .clicked()
+                                && let Some(dir) = self.callbacks.log_file_path.parent()
+                            {
+                                let _ = fs::create_dir_all(dir);
+                                (self.callbacks.on_shell_open)(dir);
+                            }
+                        });
+
+                        if let Some(ref last_zip) = self.last_diag_export {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!("Saved {last_zip}"))
+                                    .font(FontId::monospace(10.0))
+                                    .color(EMERALD),
+                            );
+                        }
+                    });
+
+                // Flush 1px horizontal hairline separating actions from 3-column hardware strip
+                let (line_rect, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [line_rect.left_center(), line_rect.right_center()],
+                    Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x1F, 0x28)),
                 );
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.diag_scenario_input)
-                        .hint_text("e.g. SC-04_win11-26100_r1 (ASCII [A-Za-z0-9._-], max 64)")
-                        .char_limit(replay_core::DIAG_SCENARIO_ID_MAX_LEN)
-                        .desired_width(280.0),
-                );
-                if resp.changed() {
-                    let trimmed = self.diag_scenario_input.trim();
-                    if trimmed.is_empty()
-                        || self.handle.set_diag_scenario_id(Some(trimmed)).is_err()
+
+                // Compact 3-column hairline-divided hardware & encoder readout
+                let strip_h = 56.0;
+                let (strip_rect, _) =
+                    ui.allocate_exact_size(vec2(inner_w, strip_h), Sense::hover());
+                if ui.is_rect_visible(strip_rect) {
+                    let p = ui.painter();
+                    let col_w = strip_rect.width() / 3.0;
+                    let divider_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x1F, 0x28));
+
+                    let gpu_val = if status.gpu_name.is_empty() {
+                        "—"
+                    } else {
+                        status.gpu_name.as_str()
+                    };
+                    let enc_val = if status.encoder_name.is_empty() {
+                        "—"
+                    } else {
+                        status.encoder_name.as_str()
+                    };
+
+                    // Col 0: GPU, Col 1: Active encoder
+                    for (idx, (label, val)) in
+                        [("GPU", gpu_val), ("Active encoder", enc_val)].into_iter().enumerate()
                     {
-                        let _ = self.handle.set_diag_scenario_id(None);
+                        let x0 = strip_rect.left() + col_w * (idx as f32);
+                        if idx > 0 {
+                            p.line_segment(
+                                [pos2(x0, strip_rect.top()), pos2(x0, strip_rect.bottom())],
+                                divider_stroke,
+                            );
+                        }
+                        let cell_rect = Rect::from_min_max(
+                            pos2(x0 + 16.0, strip_rect.top()),
+                            pos2(x0 + col_w - 12.0, strip_rect.bottom()),
+                        );
+                        let cp = p.with_clip_rect(cell_rect);
+                        cp.text(
+                            pos2(cell_rect.left(), strip_rect.top() + 11.0),
+                            egui::Align2::LEFT_TOP,
+                            label,
+                            FontId::proportional(10.5),
+                            TEXT_LABEL,
+                        );
+                        cp.text(
+                            pos2(cell_rect.left(), strip_rect.top() + 29.0),
+                            egui::Align2::LEFT_TOP,
+                            val,
+                            FontId::monospace(11.5),
+                            TEXT_WHITE,
+                        );
+                    }
+
+                    // Col 2: Hardware codecs (zero `·` bullets; supported bright, unsupported muted)
+                    let x2 = strip_rect.left() + col_w * 2.0;
+                    p.line_segment(
+                        [pos2(x2, strip_rect.top()), pos2(x2, strip_rect.bottom())],
+                        divider_stroke,
+                    );
+                    let codec_rect = Rect::from_min_max(
+                        pos2(x2 + 16.0, strip_rect.top()),
+                        pos2(strip_rect.right() - 12.0, strip_rect.bottom()),
+                    );
+                    let cp = p.with_clip_rect(codec_rect);
+                    cp.text(
+                        pos2(codec_rect.left(), strip_rect.top() + 11.0),
+                        egui::Align2::LEFT_TOP,
+                        "Hardware codecs",
+                        FontId::proportional(10.5),
+                        TEXT_LABEL,
+                    );
+                    let mut cursor_x = codec_rect.left();
+                    for (name, supported) in [
+                        ("H.264", status.available_codecs.h264),
+                        ("HEVC", status.available_codecs.hevc),
+                        ("AV1", status.available_codecs.av1),
+                    ] {
+                        let col = if supported {
+                            TEXT_WHITE
+                        } else {
+                            Color32::from_rgb(0x47, 0x4E, 0x62)
+                        };
+                        let galley = cp.layout_no_wrap(
+                            name.to_string(),
+                            FontId::monospace(11.5),
+                            col,
+                        );
+                        let w = galley.size().x;
+                        cp.galley(pos2(cursor_x, strip_rect.top() + 29.0), galley, col);
+                        cursor_x += w + 14.0;
                     }
                 }
-                if !self.diag_scenario_input.trim().is_empty()
-                    && replay_core::sanitize_scenario_id(self.diag_scenario_input.trim()).is_none()
-                {
-                    ui.label(
-                        RichText::new(
-                            "Invalid ID (ignored; use [A-Za-z0-9._-], no paths/emails/tokens)",
-                        )
-                        .font(FontId::monospace(9.5))
-                        .color(AMBER),
+
+                // Exception-only error row (hidden when healthy)
+                if let Some(ref err) = status.last_error {
+                    let (err_line, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [err_line.left_center(), err_line.right_center()],
+                        Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x1F, 0x28)),
                     );
+                    Frame::NONE
+                        .inner_margin(Margin::symmetric(16, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                icon_widget(ui, WispIcon::CircleAlert, 13.0, RED);
+                                ui.label(
+                                    RichText::new("Last error")
+                                        .font(FontId::proportional(11.5))
+                                        .strong()
+                                        .color(CRIMSON),
+                                );
+                                ui.label(
+                                    RichText::new(sanitize_ui_diagnostic_text(err))
+                                        .font(FontId::monospace(10.5))
+                                        .color(RED),
+                                );
+                            });
+                        });
                 }
             });
-
-            if !self.diag_log_loaded && !self.diag_log_job.is_busy() {
-                self.trigger_refresh_log_tail(ctx);
-            }
-
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                if icon_white_primary_button(
-                    ui,
-                    WispIcon::Flag,
-                    "Report bug / Send feedback",
-                    vec2(196.0, 30.0),
-                )
-                .clicked()
-                {
-                    self.open_feedback_modal(
-                        ctx,
-                        FeedbackDraftContext {
-                            kind: FeedbackKind::Bug,
-                            category: FeedbackCategory::Capture,
-                            trigger_source: FeedbackTriggerSource::ManualSettings,
-                            ..Default::default()
-                        },
-                    );
-                }
-                let export_lbl = if self.diag_export_job.is_busy() {
-                    "EXPORTING DIAGNOSTICS..."
-                } else {
-                    "EXPORT DIAGNOSTICS (.ZIP)"
-                };
-                ui.add_enabled_ui(!self.diag_export_job.is_busy(), |ui| {
-                    if primary_mini_button(ui, export_lbl, vec2(196.0, 30.0)).clicked() {
-                        self.trigger_export_diagnostics(ctx);
-                    }
-                });
-                let summary_lbl = if self.diag_summary_job.is_busy() {
-                    "BUILDING..."
-                } else {
-                    "COPY SUMMARY"
-                };
-                ui.add_enabled_ui(!self.diag_summary_job.is_busy(), |ui| {
-                    if sharp_button(ui, summary_lbl, false, vec2(114.0, 30.0)).clicked() {
-                        self.trigger_copy_diagnostics_summary(ctx);
-                    }
-                });
-                if sharp_button(ui, "OPEN LOG FILE", false, vec2(112.0, 30.0)).clicked() {
-                    if self.callbacks.log_file_path.exists() {
-                        (self.callbacks.on_shell_open)(&self.callbacks.log_file_path);
-                    } else if let Some(dir) = self.callbacks.log_file_path.parent() {
-                        let _ = fs::create_dir_all(dir);
-                        (self.callbacks.on_shell_open)(dir);
-                    }
-                }
-                if sharp_button(ui, "OPEN LOGS FOLDER", false, vec2(130.0, 30.0)).clicked()
-                    && let Some(dir) = self.callbacks.log_file_path.parent()
-                {
-                    let _ = fs::create_dir_all(dir);
-                    (self.callbacks.on_shell_open)(dir);
-                }
-            });
-
-            if let Some(ref last_zip) = self.last_diag_export {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!("Last exported: {last_zip}"))
-                        .font(FontId::monospace(10.0))
-                        .color(EMERALD),
-                );
-            }
-
-            obs_divider(ui);
-
-            wide_spec_row(
-                ui,
-                "GPU",
-                if status.gpu_name.is_empty() {
-                    "—"
-                } else {
-                    &status.gpu_name
-                },
-                TEXT_WHITE,
-            );
-            wide_spec_row(
-                ui,
-                "ACTIVE ENCODER",
-                if status.encoder_name.is_empty() {
-                    "—"
-                } else {
-                    &status.encoder_name
-                },
-                TEXT_WHITE,
-            );
-            wide_spec_row(
-                ui,
-                "HW CODECS",
-                &format!(
-                    "H.264: {}  ·  HEVC: {}  ·  AV1: {}",
-                    if status.available_codecs.h264 {
-                        "Yes"
-                    } else {
-                        "No"
-                    },
-                    if status.available_codecs.hevc {
-                        "Yes"
-                    } else {
-                        "No"
-                    },
-                    if status.available_codecs.av1 {
-                        "Yes"
-                    } else {
-                        "No"
-                    },
-                ),
-                EMERALD,
-            );
-            wide_spec_row(
-                ui,
-                "LOG FILE",
-                &format!(
-                    "%APPDATA%\\Wisp\\logs\\{}",
-                    ui_display_path_basename(&self.callbacks.log_file_path)
-                ),
-                TEXT_SECONDARY,
-            );
-            if let Some(ref err) = status.last_error {
-                wide_spec_row(ui, "LAST ERROR", &sanitize_ui_diagnostic_text(err), RED);
-            }
-        });
+        ui.painter().rect_stroke(
+            diag_frame.response.rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x1F, 0x28)),
+            egui::StrokeKind::Inside,
+        );
 
         ui.add_space(12.0);
 
-        // ── Live Redacted Log Tail Viewer ───────────────────────────────────────────
-        grid_panel(ui, |ui| {
-            ui.horizontal(|ui| {
-                mono_label(ui, "RECENT LOG TAIL (REDACTED)");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let refresh_lbl = if self.diag_log_job.is_busy() {
-                        "LOADING..."
-                    } else {
-                        "REFRESH LOGS"
-                    };
-                    ui.add_enabled_ui(!self.diag_log_job.is_busy(), |ui| {
-                        if sharp_button(ui, refresh_lbl, false, vec2(106.0, 24.0)).clicked() {
-                            self.trigger_refresh_log_tail(ctx);
-                        }
-                    });
-                });
-            });
-            ui.add_space(8.0);
-            Frame::NONE
-                .fill(BG_OBSIDIAN)
-                .stroke(Stroke::new(1.0_f32, BORDER_GRID))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    egui::ScrollArea::both()
-                        .id_salt("diag_log_scroll")
-                        .max_height(260.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
+        // ── Live Redacted Log Tail Viewer (flat matte container, zero nested borders) ──
+        let log_frame = Frame::NONE
+            .fill(Color32::from_rgb(0x0C, 0x0C, 0x10))
+            .inner_margin(Margin::same(1))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            icon_widget(ui, WispIcon::FileText, 13.5, TEXT_SECONDARY);
                             ui.label(
-                                RichText::new(&self.diag_log_tail)
-                                    .font(FontId::monospace(10.0))
-                                    .color(TEXT_SECONDARY),
+                                RichText::new("Recent logs")
+                                    .font(FontId::proportional(13.0))
+                                    .strong()
+                                    .color(TEXT_WHITE),
                             );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Redacted")
+                                    .font(FontId::monospace(10.0))
+                                    .color(TEXT_LABEL),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let refresh_lbl = if self.diag_log_job.is_busy() {
+                                    "Loading..."
+                                } else {
+                                    "Refresh"
+                                };
+                                ui.add_enabled_ui(!self.diag_log_job.is_busy(), |ui| {
+                                    if icon_sharp_button(
+                                        ui,
+                                        WispIcon::Refresh,
+                                        refresh_lbl,
+                                        false,
+                                        vec2(86.0, 24.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.trigger_refresh_log_tail(ctx);
+                                    }
+                                });
+                            });
                         });
-                });
-        });
+                    });
+
+                let (div_rect, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [div_rect.left_center(), div_rect.right_center()],
+                    Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x1F, 0x28)),
+                );
+
+                Frame::NONE
+                    .fill(Color32::from_rgb(0x07, 0x07, 0x0A))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width((inner_w - 28.0).max(120.0));
+                        egui::ScrollArea::both()
+                            .id_salt("diag_log_scroll")
+                            .max_height(280.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&self.diag_log_tail)
+                                        .font(FontId::monospace(10.0))
+                                        .color(TEXT_SECONDARY),
+                                );
+                            });
+                    });
+            });
+        ui.painter().rect_stroke(
+            log_frame.response.rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x1F, 0x28)),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 

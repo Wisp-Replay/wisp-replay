@@ -394,6 +394,13 @@ impl Mp4AudioTrackStream {
         self.samples.len()
     }
 
+    /// Compressed byte size of the AAC access unit at `index` from the MP4 `stsz` table,
+    /// or `None` if `index >= self.sample_count()`.
+    #[must_use]
+    pub fn sample_size(&self, index: usize) -> Option<u32> {
+        self.samples.get(index).map(|s| s.size)
+    }
+
     #[must_use]
     pub fn duration_ticks(&self) -> u64 {
         self.duration_ticks

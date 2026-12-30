@@ -1243,6 +1243,16 @@ impl ControlApp {
         }
     }
 
+    /// Returns `true` when a modal overlay or keybind capture is open and should
+    /// block underlying Clip Player and Audio Studio keyboard shortcuts.
+    pub(crate) fn has_blocking_modal(&self) -> bool {
+        self.feedback_modal.is_some()
+            || self.changelog_modal_open
+            || self.discord_share_modal.is_some()
+            || self.show_source_picker
+            || self.recording_keybind.is_some()
+    }
+
     fn close_remix_panel(&mut self) {
         let had_selection_loop = self
             .remix_panel
@@ -1952,9 +1962,7 @@ impl D3d11EguiApp for ControlApp {
         // Pressing Space toggles Play/Pause once cleanly (consuming the key so a previously
         // clicked button cannot also fire and double-toggle playback!).
         if !ctx.wants_keyboard_input()
-            && !self.changelog_modal_open
-            && self.feedback_modal.is_none()
-            && self.discord_share_modal.is_none()
+            && !self.has_blocking_modal()
             && self.main_tab == MainTab::Library
             && self.media_sub_tab == MediaSubTab::Clips
             && self.active_preview.is_some()

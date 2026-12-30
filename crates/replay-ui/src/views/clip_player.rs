@@ -90,6 +90,7 @@ impl ControlApp {
                 .find_compatible_extension_with_capability("clip-review")
                 .map(|e| (e.manifest.id.clone(), e.manifest.display_name.clone()));
             let is_theater = self.player_theater_mode;
+            let player_shortcuts_allowed = !self.has_blocking_modal();
             if let Some(ref preview) = self.active_preview {
                 let snap = preview.session.snapshot();
                 let is_fav = self.library_meta.is_favourite(&preview.name);
@@ -139,7 +140,7 @@ impl ControlApp {
                 // Left/Comma & Right/Period = ±1 frame (Shift = ±0.25s), F = Theater.
                 // (Space play/pause is consumed once at the top of `update()`.)
                 let mut kb_step_delta: Option<f64> = None;
-                if !ui.ctx().wants_keyboard_input() && self.discord_share_modal.is_none() {
+                if !ui.ctx().wants_keyboard_input() && player_shortcuts_allowed {
                     ui.input(|i| {
                         if i.key_pressed(Key::F) && !i.modifiers.ctrl && !i.modifiers.alt {
                             hdr.toggle_theater = true;
@@ -1204,10 +1205,6 @@ impl ControlApp {
                                     });
                             }
 
-                            let remix_allow_shortcuts = self.discord_share_modal.is_none()
-                                && !self.changelog_modal_open
-                                && !self.show_source_picker
-                                && self.recording_keybind.is_none();
                             if let Some(ref mut panel) = self.remix_panel
                                 && panel.path == preview.path
                             {
@@ -1225,7 +1222,7 @@ impl ControlApp {
                                     trim_span_f32,
                                     snap.is_playing,
                                     remix_export_busy_name.is_some(),
-                                    remix_allow_shortcuts,
+                                    player_shortcuts_allowed,
                                     &live_meters,
                                 );
                                 if mix_act.config_changed {

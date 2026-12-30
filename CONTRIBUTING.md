@@ -26,7 +26,26 @@ Every bug report and pull request must include real evidence:
 - **Windows version + GPU model + driver version** (for capture/encode/UI changes).
 - **Clear reproduction steps** (and a diagnostics `.zip` from *Settings → Diagnostics → Export zip* or `wisp.exe export-diagnostics` for bug reports). You can also send a scrubbed report straight from *Settings → Diagnostics → Report bug* or the tray menu.
 - **Proof that your change works on Windows** (test output, targeted benchmark, or before/after screenshot/video for UI changes).
-- **Update `CHANGELOG.md`** under `## [Unreleased]` (`### Added`, `### Changed`, or `### Fixed`) for any user-visible change.
+- **Coding agents are welcome.** The same evidence rules apply. If an agent did the work, end the PR description with the model and harness that did it. Agents read [`AGENTS.md`](AGENTS.md).
+- **Update `CHANGELOG.md`** under `## [Unreleased]` (`### Added`, `### Changed`, or `### Fixed`) for any user-visible change. The `Docs Check` workflow fails `feat` / `fix` / `perf` PRs without an entry (label `skip-changelog` if nothing user-visible changed).
+- **Update the docs your change affects** in the same PR (see [Keeping the Docs Current](#keeping-the-docs-current)).
+
+## Keeping the Docs Current
+
+Update the docs in the same PR as the code. The `Docs Check` workflow fails `feat` / `fix` / `perf` PRs without a CHANGELOG entry and warns about the other files below.
+
+| If you change | Update |
+|---|---|
+| Anything user-visible (`feat`, `fix`, `perf`) | `CHANGELOG.md` under `## [Unreleased]`. Rewrite existing Unreleased entries that your change makes wrong instead of adding a contradicting line. |
+| A headline feature, or removing one | `README.md` *Highlights*, and `description` / `topics` in `.github/repo-about.json` (this file sets the GitHub About description and topics) |
+| CLI subcommands or flags (`crates/replay-app/src/main.rs`) | `README.md` *Command-Line Tools* |
+| Network calls, telemetry, bug reports, accounts, updater, scrubbing, or stored files | `PRIVACY.md` |
+| Crates, the process model, clip/sidecar paths, or the capture pipeline | `README.md` crate table and `docs/architecture.md` |
+| `crates/wisp-ipc` | `crates/wisp-ipc/README.md` and `docs/architecture.md` |
+| Settings locations or menu names mentioned in docs | Every doc that names the old location |
+| Toolchain, build requirements, or local checks | `README.md`, this file, and `AGENTS.md` |
+
+Use plain, literal wording, and only describe features that have shipped. Use Conventional Commit PR titles (`feat:`, `fix:`, `perf:`, `docs:`, `ci:`, `chore:`, `refactor:`, `test:`); the title type decides whether a CHANGELOG entry is required.
 
 ## Testing Keep Bar ("Proof Is Not a Permanent Test")
 

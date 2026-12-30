@@ -1,0 +1,55 @@
+name: Docs Check
+
+# Blocks `feat` / `fix` / `perf` PRs that skip CHANGELOG.md (label `skip-changelog` to opt out)
+# and lists README / PRIVACY / architecture / wisp-ipc docs that a change probably affects.
+# Runs on `pull_request` with a read-only token, so fork PRs are safe.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  id-token: none
+
+concurrency:
+  group: docs-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    name: Docs check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: .github/scripts/docs-check.cjs
+          sparse-checkout-cone-mode: false
+
+      - name: Check docs against changed files
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const { evaluateDocs, renderSummary } = require("./.github/scripts/docs-check.cjs");
+            const pr = context.payload.pull_request;
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+            const result = evaluateDocs({
+              title: pr.title,
+              labels: (pr.labels || []).map((l) => l.name),
+              files: files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean)),
+            });
+            await core.summary.addRaw(renderSummary(result)).write();
+            for (const w of result.warnings) core.warning(w);
+            if (!result.changelogOk) {
+              core.setFailed(
+                `Missing CHANGELOG.md entry under ## [Unreleased] (${result.reason}). Add one, or label the PR skip-changelog if nothing user-visible changed.`,
+              );
+            }

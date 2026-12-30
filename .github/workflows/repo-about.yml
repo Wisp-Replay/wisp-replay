@@ -1,0 +1,61 @@
+name: Repo About
+
+# Applies `.github/repo-about.json` (description, website, topics) to the GitHub About box.
+# Editing repository settings needs a token with "Administration: write" on this repo
+# (fine-grained PAT or GitHub App) stored as the REPO_ABOUT_TOKEN secret. Without it,
+# the workflow only reports drift as a warning.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/repo-about.json
+      - .github/scripts/repo-about.cjs
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: none
+
+concurrency:
+  group: repo-about
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync About section
+    runs-on: ${{ vars.CI_LINUX_SMALL_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            .github/repo-about.json
+            .github/scripts/repo-about.cjs
+          sparse-checkout-cone-mode: false
+
+      - name: Apply .github/repo-about.json
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          HAS_ADMIN_TOKEN: ${{ secrets.REPO_ABOUT_TOKEN != '' }}
+        with:
+          github-token: ${{ secrets.REPO_ABOUT_TOKEN || github.token }}
+          script: |
+            const { loadAbout, validateAbout, syncAbout } = require("./.github/scripts/repo-about.cjs");
+            const desired = loadAbout();
+            const errors = validateAbout(desired);
+            if (errors.length) {
+              core.setFailed(`.github/repo-about.json is invalid: ${errors.join("; ")}`);
+              return;
+            }
+            await syncAbout({
+              github,
+              core,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              desired,
+              apply: process.env.HAS_ADMIN_TOKEN === "true",
+            });

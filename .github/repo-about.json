@@ -1,0 +1,18 @@
+{
+  "description": "Zero-bloat, anti-cheat-safe Instant Replay recorder for Windows 10/11 with up to 160 FPS hardware capture, 7-track per-app audio, an Audio Studio, and lossless clip trimming. Written in Rust.",
+  "homepage": "https://wispreplay.com",
+  "topics": [
+    "anti-cheat",
+    "audio-mixer",
+    "clip",
+    "egui",
+    "game-recording",
+    "instant-replay",
+    "nvenc",
+    "rust",
+    "screen-recorder",
+    "shadowplay-alternative",
+    "wasapi",
+    "windows"
+  ]
+}

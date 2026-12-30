@@ -35,7 +35,8 @@ const INERT_PATTERNS = [
 
 const SCRIPTS_ONLY_PATTERNS = [
   /^\.github\/scripts\//,
-  /^\.github\/workflows\/(?:pr-|issue-|stale-|release\.yml|windows-tests\.yml)/,
+  /^\.github\/repo-about\.json$/,
+  /^\.github\/workflows\/(?:pr-|issue-|stale-|release\.yml|windows-tests\.yml|docs-check\.yml|repo-about\.yml)/,
 ];
 
 function getChangedFiles() {

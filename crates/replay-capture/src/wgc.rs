@@ -308,18 +308,32 @@ impl WgcCapturer {
                 "SetIsCursorCaptureEnabled unavailable; continuing"
             );
         }
-        // Unlock high-refresh WGC frame delivery (> 60 FPS, up to 160–240+ FPS) on Windows 11
-        // 24H2/26H2+ (build 26100+), where DWM throttles capture sessions to ~60 Hz by default
-        // unless `MinUpdateInterval` (`IGraphicsCaptureSession5`) is set explicitly. Using 1 ms
-        // (`10_000` HNS) avoids both the 60 Hz DWM throttle and integer-multiple aliasing on
-        // 144/165/240/360 Hz displays so `FramePacer` locks cleanly onto the exact target FPS.
-        let min_update_interval = TimeSpan { duration: 10_000 };
-        if let Err(err) = session.SetMinUpdateInterval(min_update_interval) {
-            debug!(
-                error = %err,
-                target_fps,
-                "SetMinUpdateInterval(1ms) unavailable (pre-Win11 24H2); continuing"
-            );
+        // On Windows 11 24H2/26H2+ (build 26100+), DWM paces capture sessions at ~60 Hz by default
+        // unless `MinUpdateInterval` (`IGraphicsCaptureSession5`) is overridden:
+        // - For `> 60 FPS` (90–160 FPS), set 1 ms (`10_000` HNS) so high-refresh displays unlock
+        //   without integer-multiple aliasing and `FramePacer` locks cleanly onto target FPS.
+        // - For `<= 30 FPS`, hint 25 ms (`250_000` HNS) so DWM skips excess 60/75/144/240 Hz
+        //   compositions before copying into WGC pool textures (aliasing-safe: 60 Hz -> 30 Hz,
+        //   75 Hz -> 37.5 Hz, 144 Hz -> 36 Hz, all cleanly paced to 30 FPS by `FramePacer`).
+        // - For `31..=60 FPS`, leave DWM's native pacing alone so 75/144/240 Hz displays do not
+        //   copy and wake WGC at full monitor refresh only to discard 20–75% of frames.
+        let desired_min_interval_hns = if target_fps > 60 {
+            Some(10_000_i64)
+        } else if target_fps <= 30 {
+            Some(250_000_i64)
+        } else {
+            None
+        };
+        if let Some(duration) = desired_min_interval_hns {
+            let min_update_interval = TimeSpan { duration };
+            if let Err(err) = session.SetMinUpdateInterval(min_update_interval) {
+                debug!(
+                    error = %err,
+                    target_fps,
+                    duration_hns = duration,
+                    "SetMinUpdateInterval unavailable (pre-Win11 24H2); continuing"
+                );
+            }
         }
 
         let expected_frames = (expected_duration_secs as usize).saturating_mul(target_fps as usize);

@@ -822,6 +822,9 @@ impl EngineStatus {
 /// `replay-app` or `replay-core` to `eframe` internals.
 pub type UiWakeFn = Arc<dyn Fn() + Send + Sync>;
 
+/// Callback invoked to wake the background capture/encode supervisor loop when a command arrives.
+pub type EngineWakeFn = Arc<dyn Fn() + Send + Sync>;
+
 /// Thread-safe handle shared by the Settings & Control UI, system tray, and future Phase 2 detectors.
 #[derive(Clone)]
 pub struct EngineHandle {
@@ -838,6 +841,7 @@ pub struct EngineHandle {
     maintenance_locked: Arc<AtomicBool>,
     maintenance_gate: Arc<(Mutex<MaintenanceGateState>, Condvar)>,
     ui_wake: Arc<Mutex<Option<UiWakeFn>>>,
+    engine_wake: Arc<Mutex<Option<EngineWakeFn>>>,
 }
 
 impl EngineHandle {
@@ -864,6 +868,7 @@ impl EngineHandle {
                 Condvar::new(),
             )),
             ui_wake: Arc::new(Mutex::new(None)),
+            engine_wake: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -935,15 +940,41 @@ impl EngineHandle {
         if matches!(cmd, EngineCommand::Shutdown) {
             self.shutdown_requested.store(true, Ordering::SeqCst);
             let _ = self.tx.try_send(EngineCommand::Shutdown);
+            self.trigger_engine_wake();
             return Ok(());
         }
-        self.tx.try_send(cmd).map_err(|e| match e {
+        let res = self.tx.try_send(cmd).map_err(|e| match e {
             TrySendError::Full(_) => {
                 self.queue_saturated.fetch_add(1, Ordering::Relaxed);
                 "engine command queue busy; retry shortly".to_string()
             }
             TrySendError::Disconnected(_) => "engine unavailable".to_string(),
-        })
+        });
+        if res.is_ok() {
+            self.trigger_engine_wake();
+        }
+        res
+    }
+
+    /// Register or clear a wake callback for the background capture/encode supervisor loop so
+    /// idle frames can sleep without 100 Hz command-polling overhead.
+    pub fn set_engine_wake(&self, wake: Option<EngineWakeFn>) {
+        *self
+            .engine_wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = wake;
+    }
+
+    /// Wake the background engine supervisor immediately if a wake callback is registered.
+    pub fn trigger_engine_wake(&self) {
+        if let Some(cb) = self
+            .engine_wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            cb();
+        }
     }
 
     /// Read a consistent snapshot of the engine's live status and telemetry.

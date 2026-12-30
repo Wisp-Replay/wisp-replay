@@ -572,14 +572,17 @@ impl ControlApp {
                                                         &done.error_fingerprint,
                                                         WispIcon::Fingerprint,
                                                     );
+                                                    let logs_status = if done.log_bundle_stored {
+                                                        "Attached (30d TTL)"
+                                                    } else if modal.draft.attach_logs_and_config {
+                                                        "Not stored (server storage off)"
+                                                    } else {
+                                                        "Not attached"
+                                                    };
                                                     render_kpi_cell(
                                                         ui,
                                                         "Scrubbed logs",
-                                                        if done.log_bundle_stored {
-                                                            "Attached (30d TTL)"
-                                                        } else {
-                                                            "Not attached"
-                                                        },
+                                                        logs_status,
                                                         WispIcon::Paperclip,
                                                     );
                                                     ui.end_row();
@@ -932,6 +935,9 @@ impl ControlApp {
                                                         ui.set_width(ui.available_width());
 
                                                         // Row 1: Opt-in scrubbed logs + redacted config.toml
+                                                        let row_w = ui.available_width();
+                                                        let toggle_col_w = 42.0;
+                                                        let text_col_w = (row_w - 13.0 - 8.0 - toggle_col_w).max(120.0);
                                                         ui.horizontal(|ui| {
                                                             icon_widget(
                                                                 ui,
@@ -943,34 +949,45 @@ impl ControlApp {
                                                                     TEXT_LABEL
                                                                 },
                                                             );
-                                                            ui.vertical(|ui| {
-                                                                ui.spacing_mut().item_spacing.y = 1.0;
-                                                                ui.label(
-                                                                    RichText::new(
-                                                                        "Attach scrubbed logs and redacted config",
-                                                                    )
-                                                                    .font(FontId::proportional(11.5))
-                                                                    .strong()
-                                                                    .color(TEXT_WHITE),
-                                                                );
-                                                                let detail = if modal.draft.attach_logs_and_config {
-                                                                    let sz = modal
-                                                                        .preview
-                                                                        .as_ref()
-                                                                        .map(|p| format_bytes_compact(p.attachment_bytes))
-                                                                        .unwrap_or_else(|| "scanning...".into());
-                                                                    format!(
-                                                                        "Redacted log tail + config.toml ({sz}, expires after 30 days)"
-                                                                    )
-                                                                } else {
-                                                                    "Opt-in only. Off by default.".to_string()
-                                                                };
-                                                                ui.label(
-                                                                    RichText::new(detail)
-                                                                        .font(FontId::monospace(9.5))
-                                                                        .color(TEXT_LABEL),
-                                                                );
-                                                            });
+                                                            ui.allocate_ui_with_layout(
+                                                                vec2(text_col_w, 0.0),
+                                                                Layout::top_down(Align::Min),
+                                                                |ui| {
+                                                                    ui.set_max_width(text_col_w);
+                                                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(
+                                                                                "Attach scrubbed logs and redacted config",
+                                                                            )
+                                                                            .font(FontId::proportional(11.5))
+                                                                            .strong()
+                                                                            .color(TEXT_WHITE),
+                                                                        )
+                                                                        .wrap(),
+                                                                    );
+                                                                    let detail = if modal.draft.attach_logs_and_config {
+                                                                        let sz = modal
+                                                                            .preview
+                                                                            .as_ref()
+                                                                            .map(|p| format_bytes_compact(p.attachment_bytes))
+                                                                            .unwrap_or_else(|| "scanning...".into());
+                                                                        format!(
+                                                                            "Redacted log tail + config.toml ({sz}, 30d TTL)"
+                                                                        )
+                                                                    } else {
+                                                                        "Opt-in only. Off by default.".to_string()
+                                                                    };
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(detail)
+                                                                                .font(FontId::monospace(9.5))
+                                                                                .color(TEXT_LABEL),
+                                                                        )
+                                                                        .wrap(),
+                                                                    );
+                                                                },
+                                                            );
                                                             ui.with_layout(
                                                                 Layout::right_to_left(Align::Center),
                                                                 |ui| {

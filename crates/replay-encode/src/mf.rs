@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use replay_capture::D3d11Context;
+use replay_capture::{AdapterInfo, D3d11Context};
 use replay_core::{
     AvailableCodecs, AvcCodecConfig, EncodedVideoPacket, QpcTimestamp, RateControlMode,
     ReplaySettings, VideoCodec, VideoCodecConfig, contains_av1_keyframe, contains_hevc_keyframe,
@@ -26,30 +26,32 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFDXGIDeviceManager,
-    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTrackedSample, IMFTransform,
+    IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes, IMFDXGIDeviceManager,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTrackedSample, IMFTransform, MEError,
     METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_INVALIDMEDIATYPE,
-    MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateTrackedSample,
-    MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint,
-    MFSampleExtension_DecodeTimestamp, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_SHUTDOWN, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateAttributes,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateTrackedSample, MFMediaType_Video, MFNominalRange_16_235,
+    MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint, MFSampleExtension_DecodeTimestamp,
+    MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020,
-    MFVideoTransFunc_709, MFVideoTransFunc_2084, MFVideoTransferMatrix_BT709,
-    MFVideoTransferMatrix_BT2020_10, eAVEncAV1VProfile_Main_420_8, eAVEncAV1VProfile_Main_420_10,
-    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
-    eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
-    eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx,
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MFVideoPrimaries_BT2020, MFVideoTransFunc_709, MFVideoTransFunc_2084,
+    MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10, eAVEncAV1VProfile_Main_420_8,
+    eAVEncAV1VProfile_Main_420_10, eAVEncCommonRateControlMode_CBR,
+    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_Quality,
+    eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High,
+    eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{
@@ -211,6 +213,18 @@ impl HardwareVendor {
             Self::Other => "Hardware MFT",
         }
     }
+
+    /// Classify the GPU vendor of a DXGI [`AdapterInfo`] using its PCI vendor ID first,
+    /// falling back to name matching for virtual or non-standard adapters.
+    #[must_use]
+    pub fn from_adapter_info(adapter: &AdapterInfo) -> Self {
+        match adapter.vendor_id {
+            0x10DE => Self::Nvidia,
+            0x1002 | 0x1022 => Self::Amd,
+            0x8086 => Self::Intel,
+            _ => detect_hardware_vendor(&adapter.name),
+        }
+    }
 }
 
 /// Classify an encoder MFT or DXGI adapter name into its GPU vendor (`AMD AMF`, `Intel QSV`, `NVIDIA NVENC`).
@@ -254,14 +268,38 @@ pub fn list_hardware_video_mfts(codec: VideoCodec) -> Vec<(String, HardwareVendo
 /// are registered on the machine (preferring the adapter matching `target_luid` when available).
 #[must_use]
 pub fn probe_hardware_video_codecs(target_luid: u64) -> AvailableCodecs {
+    probe_hardware_video_codecs_inner(target_luid, HardwareVendor::Other)
+}
+
+/// Probe which hardware video encoder MFTs are registered for a specific DXGI adapter,
+/// filtering by both `MFT_ENUM_ADAPTER_LUID` (`MFTEnum2`) and PCI vendor so hybrid/Optimus
+/// systems do not attribute another GPU's MFT codecs to the active adapter.
+#[must_use]
+pub fn probe_hardware_video_codecs_for_adapter(adapter: &AdapterInfo) -> AvailableCodecs {
+    probe_hardware_video_codecs_inner(adapter.luid, HardwareVendor::from_adapter_info(adapter))
+}
+
+fn probe_hardware_video_codecs_inner(
+    target_luid: u64,
+    target_vendor: HardwareVendor,
+) -> AvailableCodecs {
     let Ok(_mf) = MfGuard::startup() else {
         return AvailableCodecs::default();
     };
-    let h264 = enumerate_hardware_video_mft(VideoCodec::H264, target_luid).is_ok();
-    let hevc = enumerate_hardware_video_mft(VideoCodec::Hevc, target_luid).is_ok();
-    let av1 = enumerate_hardware_video_mft(VideoCodec::Av1, target_luid).is_ok();
-    let hevc_10bit = hevc && mft_advertises_p010(VideoCodec::Hevc, target_luid);
-    let av1_10bit = av1 && mft_advertises_p010(VideoCodec::Av1, target_luid);
+    let has_codec = |codec: VideoCodec| {
+        (target_luid != 0
+            && !collect_ranked_mft_candidates(codec, None, target_luid, target_vendor, true)
+                .unwrap_or_default()
+                .is_empty())
+            || !collect_ranked_mft_candidates(codec, None, target_luid, target_vendor, false)
+                .unwrap_or_default()
+                .is_empty()
+    };
+    let h264 = has_codec(VideoCodec::H264);
+    let hevc = has_codec(VideoCodec::Hevc);
+    let av1 = has_codec(VideoCodec::Av1);
+    let hevc_10bit = hevc && mft_advertises_p010(VideoCodec::Hevc, target_luid, target_vendor);
+    let av1_10bit = av1 && mft_advertises_p010(VideoCodec::Av1, target_luid, target_vendor);
     AvailableCodecs {
         h264,
         hevc,
@@ -271,15 +309,29 @@ pub fn probe_hardware_video_codecs(target_luid: u64) -> AvailableCodecs {
     }
 }
 
-fn mft_advertises_p010(codec: VideoCodec, target_luid: u64) -> bool {
-    let Ok(activates) = enumerate_hardware_video_mfts(codec, Some(MFVideoFormat_P010)) else {
-        return false;
-    };
-    activates.into_iter().any(|act| {
-        target_luid == 0
-            || unsafe { act.GetUINT64(&MFT_ENUM_ADAPTER_LUID) }
-                .map_or(true, |luid| luid == target_luid)
-    })
+fn mft_advertises_p010(codec: VideoCodec, target_luid: u64, target_vendor: HardwareVendor) -> bool {
+    if target_luid != 0
+        && !collect_ranked_mft_candidates(
+            codec,
+            Some(MFVideoFormat_P010),
+            target_luid,
+            target_vendor,
+            true,
+        )
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return true;
+    }
+    !collect_ranked_mft_candidates(
+        codec,
+        Some(MFVideoFormat_P010),
+        target_luid,
+        target_vendor,
+        false,
+    )
+    .unwrap_or_default()
+    .is_empty()
 }
 
 /// COM allocator callback invoked by Media Foundation's [`IMFTrackedSample`] strictly AFTER
@@ -506,12 +558,245 @@ impl TrackedInputSurfacePool {
     }
 }
 
+/// Free-threaded wrapper for COM interfaces guarded by [`AsyncMftEventState`]'s mutex.
+struct SendCom<T>(T);
+
+// SAFETY: `IMFMediaEventGenerator` and our `AsyncMftEventCallback` (`IMFAsyncCallback`) are
+// free-threaded COM objects accessed strictly under `AsyncMftEventState`'s mutex or via MF's
+// thread-safe `BeginGetEvent`/`EndGetEvent` API.
+unsafe impl<T: Interface> Send for SendCom<T> {}
+
+#[derive(Default)]
+struct AsyncMftEventInner {
+    event_gen: Option<SendCom<IMFMediaEventGenerator>>,
+    callback: Option<SendCom<IMFAsyncCallback>>,
+    pending_input_requests: usize,
+    pending_output_events: usize,
+    drain_complete: bool,
+    stopping: bool,
+    closed: bool,
+    fatal_error: Option<windows_core::Error>,
+}
+
+/// Event-driven state shared between [`MfHardwareVideoEncoder`] and MF's async work-queue
+/// callback (`IMFMediaEventGenerator::BeginGetEvent`).
+///
+/// Reuses one pre-allocated `IMFAsyncCallback` on MF's standard work queue (`GetParameters ->
+/// E_NOTIMPL`, per Microsoft's `BeginGetEvent` contract) — zero heap allocations per event, zero
+/// `sleep(1ms)` 15.6 ms timer-tick stalls, and lock-free `has_pending_output()` checks when idle.
+struct AsyncMftEventState {
+    inner: Mutex<AsyncMftEventInner>,
+    cvar: Condvar,
+    have_output_count: AtomicUsize,
+    drain_complete_flag: AtomicBool,
+}
+
+impl AsyncMftEventState {
+    fn new(event_gen: IMFMediaEventGenerator) -> Arc<Self> {
+        let state = Arc::new(Self {
+            inner: Mutex::new(AsyncMftEventInner {
+                event_gen: Some(SendCom(event_gen)),
+                ..AsyncMftEventInner::default()
+            }),
+            cvar: Condvar::new(),
+            have_output_count: AtomicUsize::new(0),
+            drain_complete_flag: AtomicBool::new(false),
+        });
+        let cb: IMFAsyncCallback = AsyncMftEventCallback {
+            state: Arc::clone(&state),
+        }
+        .into();
+        state
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .callback = Some(SendCom(cb));
+        state
+    }
+
+    fn arm_next(self: &Arc<Self>, eg: &IMFMediaEventGenerator) -> windows_core::Result<()> {
+        let cb = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.stopping || guard.closed {
+                return Ok(());
+            }
+            guard.callback.as_ref().map(|c| c.0.clone())
+        };
+        let Some(cb) = cb else {
+            return Ok(());
+        };
+        // SAFETY: Registers the reused `cb` to receive the next MFT event with zero allocations.
+        unsafe { eg.BeginGetEvent(&cb, None) }
+    }
+
+    fn mark_stopping_and_detach(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.stopping = true;
+        guard.closed = true;
+        guard.event_gen = None;
+        guard.callback = None;
+        self.cvar.notify_all();
+    }
+}
+
+#[windows_core::implement(IMFAsyncCallback)]
+struct AsyncMftEventCallback {
+    state: Arc<AsyncMftEventState>,
+}
+
+impl IMFAsyncCallback_Impl for AsyncMftEventCallback_Impl {
+    fn GetParameters(&self, _pdwflags: *mut u32, _pdwqueue: *mut u32) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Invoke(
+        &self,
+        pasyncresult: windows_core::Ref<'_, IMFAsyncResult>,
+    ) -> windows_core::Result<()> {
+        let eg = {
+            let guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.stopping || guard.closed {
+                return Ok(());
+            }
+            guard.event_gen.as_ref().map(|g| g.0.clone())
+        };
+        let Some(eg) = eg else {
+            return Ok(());
+        };
+
+        // SAFETY: Completes the pending `BeginGetEvent` call without holding our Rust lock.
+        let event = match unsafe { eg.EndGetEvent(pasyncresult.as_ref()) } {
+            Ok(ev) => ev,
+            Err(err) => {
+                let mut guard = self
+                    .state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.closed = true;
+                if !guard.stopping && err.code() != MF_E_SHUTDOWN {
+                    guard.fatal_error = Some(err);
+                }
+                self.state.cvar.notify_all();
+                return Ok(());
+            }
+        };
+
+        // SAFETY: Read-only event type query on the completed `IMFMediaEvent`.
+        let ev_type = unsafe { event.GetType() }.unwrap_or(0);
+        let mut should_rearm = true;
+
+        {
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ev_type == METransformNeedInput.0 as u32 {
+                guard.pending_input_requests = guard.pending_input_requests.saturating_add(1);
+                self.state.cvar.notify_all();
+            } else if ev_type == METransformHaveOutput.0 as u32 {
+                guard.pending_output_events = guard.pending_output_events.saturating_add(1);
+                self.state.have_output_count.fetch_add(1, Ordering::Release);
+                self.state.cvar.notify_all();
+            } else if ev_type == METransformDrainComplete.0 as u32 {
+                guard.drain_complete = true;
+                self.state
+                    .drain_complete_flag
+                    .store(true, Ordering::Release);
+                should_rearm = false;
+                self.state.cvar.notify_all();
+            } else if ev_type == MEError.0 as u32 {
+                let status = unsafe { event.GetStatus() }
+                    .err()
+                    .unwrap_or_else(|| windows_core::Error::from(MF_E_SHUTDOWN));
+                guard.fatal_error = Some(status);
+                guard.closed = true;
+                should_rearm = false;
+                self.state.cvar.notify_all();
+            } else {
+                debug!(event_type = ev_type, "ignoring auxiliary MFT event");
+            }
+            if guard.stopping || guard.closed {
+                should_rearm = false;
+            }
+        }
+
+        if should_rearm && let Err(err) = self.state.arm_next(&eg) {
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+            if !guard.stopping && err.code() != MF_E_SHUTDOWN {
+                guard.fatal_error = Some(err);
+            }
+            self.state.cvar.notify_all();
+        }
+        Ok(())
+    }
+}
+
+/// Returns `true` for integrated GPUs (AMD Radeon Vega/RDNA APUs, Intel UHD/Iris Xe) whose
+/// small dedicated VRAM carve-out (`<= 1024 MB`) is backed by shared system RAM.
+#[must_use]
+pub fn is_integrated_gpu(adapter: &AdapterInfo) -> bool {
+    !adapter.is_software
+        && adapter.dedicated_vram_mb <= 1024
+        && adapter.shared_system_mem_mb > adapter.dedicated_vram_mb
+}
+
+/// Choose `CODECAPI_AVEncCommonQualityVsSpeed` for live Instant Replay on Media Foundation MFTs.
+///
+/// AMD AMF's MFT maps `>= 67` to `QUALITY` (heavier VCN + shader pre-analysis), `34..=66` to
+/// `BALANCED`, and `0..=33` to `SPEED`. On integrated GPUs sharing DDR4/LPDDR bandwidth with
+/// games, `33` avoids GPU 3D/VCN contention; on discrete GPUs, `50` stays in `BALANCED` while
+/// keeping 20+ Mbps clips crisp.
+#[must_use]
+pub const fn select_live_mft_quality_vs_speed(fps: u32, integrated_gpu: bool) -> u32 {
+    if integrated_gpu {
+        33
+    } else if fps > 120 {
+        45
+    } else {
+        50
+    }
+}
+
+/// Decide whether `CODECAPI_AVLowLatencyMode` should be enabled on live Media Foundation MFTs.
+///
+/// Always enabled when the driver refuses `DefaultBPictureCount == 0` (to preserve `ctts`-free
+/// sync), and also enabled on integrated GPUs and AMD AMF MFTs to disable multi-frame lookahead
+/// buffering and shader pre-analysis queues that inflate GPU 3D usage and shared-memory footprint.
+#[must_use]
+pub const fn should_enable_live_mft_low_latency(
+    zero_b_frames_accepted: bool,
+    integrated_gpu: bool,
+    vendor: HardwareVendor,
+) -> bool {
+    !zero_b_frames_accepted || integrated_gpu || matches!(vendor, HardwareVendor::Amd)
+}
+
 /// GPU-agnostic Windows Media Foundation hardware video encoder MFT supporting
 /// **H.264**, **HEVC (H.265)**, and **AV1** across NVIDIA NVENC / AMD AMF / Intel QSV.
 pub struct MfHardwareVideoEncoder {
     activate: IMFActivate,
     transform: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
+    /// Event-driven `BeginGetEvent` + `Condvar` state for async hardware MFTs (replaces
+    /// `NO_WAIT` + `sleep(1ms)` polling). `None` for synchronous MFTs or fallback polling.
+    async_events: Option<Arc<AsyncMftEventState>>,
     /// On-demand `IMFTrackedSample` input pool allocated strictly when `rc_override.is_some()`
     /// (offline export / Discord shrink). Boxed so live background Instant Replay capture
     /// (`rc_override = None`) incurs only an 8-byte null pointer (`0 B` extra VRAM, `0` GPU copies).
@@ -563,8 +848,7 @@ impl MfHardwareVideoEncoder {
         rc_override: Option<EncodeRateControlOverride>,
     ) -> Result<Self, EncodeError> {
         let codec = settings.codec;
-        let hdr_10bit = settings.effective_hdr_10bit();
-        let mf_guard = MfGuard::startup()?;
+        let _mf_guard = MfGuard::startup()?;
 
         let mut reset_token = 0_u32;
         let mut manager_opt: Option<IMFDXGIDeviceManager> = None;
@@ -585,8 +869,89 @@ impl MfHardwareVideoEncoder {
             }
         })?;
 
-        let (activate, encoder_name) =
-            enumerate_hardware_video_mft(codec, d3d11.adapter_info().luid)?;
+        let adapter = d3d11.adapter_info();
+        let target_luid = adapter.luid;
+        let target_vendor = HardwareVendor::from_adapter_info(adapter);
+        let integrated_gpu = is_integrated_gpu(adapter);
+
+        // Stage 1: Prefer adapter-scoped `MFTEnum2(MFT_ENUM_ADAPTER_LUID)` so hybrid/Optimus
+        // systems select the exact MFT bound to `d3d11`'s adapter.
+        // Stage 2: Fall back to `MFTEnumEx` filtered by DXGI vendor when a driver does not bind
+        // `MFT_ENUM_ADAPTER_LUID` (common on AMD AMF and older Intel QSV drivers) or when the
+        // first enumerated MFT fails activation (e.g., broken NVIDIA MFT returning `0x8000FFFF`).
+        let mut last_err: Option<EncodeError> = None;
+        for luid_scoped in [true, false] {
+            if luid_scoped && target_luid == 0 {
+                continue;
+            }
+            let candidates = match collect_ranked_mft_candidates(
+                codec,
+                None,
+                target_luid,
+                target_vendor,
+                luid_scoped,
+            ) {
+                Ok(list) => list,
+                Err(err) => {
+                    if !luid_scoped && last_err.is_none() {
+                        last_err = Some(err);
+                    }
+                    continue;
+                }
+            };
+            for candidate in candidates {
+                let cand_name = candidate.friendly_name.clone();
+                let cand_vendor = candidate.vendor;
+                let cand_luid = candidate.luid;
+                match Self::try_init_mft_candidate(
+                    candidate.activate,
+                    cand_name.clone(),
+                    cand_vendor,
+                    d3d11,
+                    device_manager.clone(),
+                    width,
+                    height,
+                    settings,
+                    rc_override,
+                    integrated_gpu,
+                ) {
+                    Ok(encoder) => return Ok(encoder),
+                    Err(err) => {
+                        warn!(
+                            encoder = %cand_name,
+                            vendor = cand_vendor.label(),
+                            adapter = %adapter.name,
+                            luid = format_args!("{cand_luid:#018x}"),
+                            luid_scoped,
+                            error = %err,
+                            "Media Foundation hardware MFT candidate failed to initialize; trying next candidate"
+                        );
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or(EncodeError::NoHardwareEncoderFoundFor {
+            codec: codec.label(),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_init_mft_candidate(
+        activate: IMFActivate,
+        encoder_name: String,
+        vendor: HardwareVendor,
+        d3d11: &D3d11Context,
+        device_manager: IMFDXGIDeviceManager,
+        width: u32,
+        height: u32,
+        settings: &ReplaySettings,
+        rc_override: Option<EncodeRateControlOverride>,
+        integrated_gpu: bool,
+    ) -> Result<Self, EncodeError> {
+        let codec = settings.codec;
+        let hdr_10bit = settings.effective_hdr_10bit();
 
         // SAFETY: Activates the enumerated Media Foundation hardware transform.
         let transform: IMFTransform =
@@ -594,6 +959,27 @@ impl MfHardwareVideoEncoder {
                 context: "IMFActivate::ActivateObject::<IMFTransform>",
                 source,
             })?;
+
+        // Ensure `ShutdownObject` runs if any post-activation setup step fails so a failed
+        // candidate never leaks COM/driver state before trying the next MFT.
+        struct ActivateRollback<'a> {
+            activate: &'a IMFActivate,
+            armed: bool,
+        }
+        impl Drop for ActivateRollback<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    // SAFETY: Releases the partially initialized transform instance.
+                    unsafe {
+                        let _ = self.activate.ShutdownObject();
+                    }
+                }
+            }
+        }
+        let mut rollback = ActivateRollback {
+            activate: &activate,
+            armed: true,
+        };
 
         // Check async & D3D11-awareness attributes and unlock async hardware MFTs.
         let mut is_async = false;
@@ -633,7 +1019,7 @@ impl MfHardwareVideoEncoder {
         // Pre-configure rate-control `ICodecAPI` before `SetOutputType` so Intel QSV / AMD AMF
         // MFTs that lock rate-control mode on output-type negotiation honor the exact override.
         if rc_override.is_some() {
-            let _ = configure_codec_api(&transform, settings, rc_override);
+            let _ = configure_codec_api(&transform, settings, rc_override, integrated_gpu, vendor);
         }
 
         // Media Foundation encoders require setting the OUTPUT type before the INPUT type.
@@ -724,7 +1110,8 @@ impl MfHardwareVideoEncoder {
             }
         })?;
 
-        let rc_acceptance = configure_codec_api(&transform, settings, rc_override);
+        let rc_acceptance =
+            configure_codec_api(&transform, settings, rc_override, integrated_gpu, vendor);
 
         // Try reading sequence headers up front from the negotiated output type (also scanned from keyframes).
         let seq = read_sequence_header_from_mft(&transform, output_stream_id, codec);
@@ -745,7 +1132,8 @@ impl MfHardwareVideoEncoder {
             None
         };
 
-        // Start streaming.
+        // Start streaming. Arm event-driven `BeginGetEvent` BEFORE `START_OF_STREAM` so initial
+        // `METransformNeedInput` events are delivered immediately to our Condvar without polling.
         // SAFETY: Valid MFT lifecycle messages after input/output media types are set.
         unsafe {
             transform
@@ -754,19 +1142,53 @@ impl MfHardwareVideoEncoder {
                     context: "MFT_MESSAGE_NOTIFY_BEGIN_STREAMING",
                     source,
                 })?;
-            transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-                .map_err(|source| EncodeError::Win32 {
-                    context: "MFT_MESSAGE_NOTIFY_START_OF_STREAM",
-                    source,
-                })?;
         }
 
+        let async_events = if let Some(ref eg) = event_gen {
+            let state = AsyncMftEventState::new(eg.clone());
+            match state.arm_next(eg) {
+                Ok(()) => Some(state),
+                Err(err) => {
+                    debug!(
+                        encoder = %encoder_name,
+                        error = %err,
+                        "BeginGetEvent unavailable; falling back to non-blocking GetEvent polling"
+                    );
+                    state.mark_stopping_and_detach();
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(source) =
+            unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }
+        {
+            if let Some(ref state) = async_events {
+                state.mark_stopping_and_detach();
+            }
+            return Err(EncodeError::Win32 {
+                context: "MFT_MESSAGE_NOTIFY_START_OF_STREAM",
+                source,
+            });
+        }
+
+        let live_q_vs_speed = select_live_mft_quality_vs_speed(settings.fps, integrated_gpu);
+        let live_low_latency = should_enable_live_mft_low_latency(
+            rc_acceptance.zero_b_frames_accepted,
+            integrated_gpu,
+            vendor,
+        );
         info!(
             encoder = %encoder_name,
             codec = codec.label(),
             is_async,
+            event_driven = async_events.is_some(),
             d3d11_aware,
+            integrated_gpu,
+            quality_vs_speed = live_q_vs_speed,
+            low_latency = live_low_latency,
             mft_provides_output_samples,
             width,
             height,
@@ -799,10 +1221,15 @@ impl MfHardwareVideoEncoder {
             ))
         });
 
+        let mf_guard = MfGuard::startup()?;
+        rollback.armed = false;
+        drop(rollback);
+
         Ok(Self {
             activate,
             transform,
             event_gen,
+            async_events,
             input_pool,
             _device_manager: device_manager,
             encoder_name: display_name,
@@ -834,10 +1261,69 @@ impl MfHardwareVideoEncoder {
         self.rc_acceptance
     }
 
+    /// Lock-free check whether encoded output packets or MFT output events are waiting to drain.
+    #[must_use]
+    pub fn has_pending_output(&self) -> bool {
+        if !self.output_queue.is_empty() {
+            return true;
+        }
+        if let Some(ref state) = self.async_events {
+            state.have_output_count.load(Ordering::Acquire) > 0
+                || state.drain_complete_flag.load(Ordering::Acquire)
+        } else {
+            self.event_gen.is_some()
+        }
+    }
+
+    fn drain_ready_async_outputs(
+        &mut self,
+        state: &Arc<AsyncMftEventState>,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<bool, EncodeError> {
+        const MAX_PUMP_EVENTS: usize = 256;
+        if state.have_output_count.load(Ordering::Acquire) == 0
+            && !state.drain_complete_flag.load(Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+        for _ in 0..MAX_PUMP_EVENTS {
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(EncodeError::Cancelled);
+            }
+            let take_output = {
+                let mut guard = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(err) = guard.fatal_error.clone() {
+                    return Err(EncodeError::Win32 {
+                        context: "IMFMediaEventGenerator::BeginGetEvent",
+                        source: err,
+                    });
+                }
+                if guard.pending_output_events > 0 {
+                    guard.pending_output_events -= 1;
+                    state.have_output_count.fetch_sub(1, Ordering::AcqRel);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !take_output {
+                break;
+            }
+            let _ = self.pull_one_output_sample()?;
+        }
+        Ok(state.drain_complete_flag.load(Ordering::Acquire))
+    }
+
     fn pump_async_events_nonblocking(
         &mut self,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<bool, EncodeError> {
+        if let Some(state) = self.async_events.clone() {
+            return self.drain_ready_async_outputs(&state, cancel_flag);
+        }
         const MAX_PUMP_EVENTS: usize = 256;
         let Some(event_gen) = self.event_gen.clone() else {
             return Ok(false);
@@ -870,10 +1356,61 @@ impl MfHardwareVideoEncoder {
         Ok(saw_drain_complete)
     }
 
-    fn wait_for_input_request(
+    fn wait_and_consume_input_request(
         &mut self,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<(), EncodeError> {
+        if let Some(state) = self.async_events.clone() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(EncodeError::Cancelled);
+                }
+                let mut pull_output = false;
+                {
+                    let mut guard = state
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(err) = guard.fatal_error.clone() {
+                        return Err(EncodeError::Win32 {
+                            context: "IMFMediaEventGenerator::BeginGetEvent",
+                            source: err,
+                        });
+                    }
+                    if guard.pending_input_requests > 0 {
+                        guard.pending_input_requests -= 1;
+                        return Ok(());
+                    }
+                    if guard.pending_output_events > 0 {
+                        guard.pending_output_events -= 1;
+                        state.have_output_count.fetch_sub(1, Ordering::AcqRel);
+                        pull_output = true;
+                    } else {
+                        if guard.closed {
+                            return Err(EncodeError::Timeout);
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Err(EncodeError::Timeout);
+                        }
+                        let wait_slice = if cancel_flag.is_some() {
+                            rem.min(Duration::from_millis(25))
+                        } else {
+                            rem
+                        };
+                        let (_guard, _) = state
+                            .cvar
+                            .wait_timeout(guard, wait_slice)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                if pull_output {
+                    let _ = self.pull_one_output_sample()?;
+                }
+            }
+        }
+
         let Some(event_gen) = self.event_gen.clone() else {
             return Ok(());
         };
@@ -885,9 +1422,7 @@ impl MfHardwareVideoEncoder {
             if Instant::now() >= deadline {
                 return Err(EncodeError::Timeout);
             }
-            // SAFETY: Non-blocking poll avoids unbounded `GetEvent(0)` hangs on stalled MFTs and
-            // enforces both immediate cancellation and the real wall-clock deadline even under a
-            // continuous stream of auxiliary events.
+            // SAFETY: Fallback non-blocking poll when `BeginGetEvent` is unavailable.
             match unsafe { event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                 Ok(event) => {
                     let _ = self.handle_event(&event)?;
@@ -903,6 +1438,7 @@ impl MfHardwareVideoEncoder {
                 }
             }
         }
+        self.pending_input_requests = self.pending_input_requests.saturating_sub(1);
         Ok(())
     }
 
@@ -952,7 +1488,7 @@ impl MfHardwareVideoEncoder {
         }
         if self.event_gen.is_some() {
             self.pump_async_events_nonblocking(cancel_flag)?;
-            self.wait_for_input_request(cancel_flag)?;
+            self.wait_and_consume_input_request(cancel_flag)?;
         }
 
         let sample = if self.input_pool.is_some() {
@@ -970,9 +1506,6 @@ impl MfHardwareVideoEncoder {
             attach_dxgi_surface_to_sample(&sample, nv12_texture, pts_hns, duration_hns)?;
             sample
         };
-        if self.event_gen.is_some() {
-            self.pending_input_requests = self.pending_input_requests.saturating_sub(1);
-        }
 
         // SAFETY: `sample` wraps a valid DXGI surface buffer on the device registered in
         // `IMFDXGIDeviceManager`.
@@ -1009,7 +1542,61 @@ impl MfHardwareVideoEncoder {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
         }
 
-        if let Some(event_gen) = self.event_gen.clone() {
+        if let Some(state) = self.async_events.clone() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut drain_complete = false;
+            loop {
+                if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    self.shutdown_mft();
+                    return Err(EncodeError::Cancelled);
+                }
+                let mut pull_output = false;
+                {
+                    let mut guard = state
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(err) = guard.fatal_error.clone() {
+                        self.shutdown_mft();
+                        return Err(EncodeError::Win32 {
+                            context: "IMFMediaEventGenerator::BeginGetEvent(drain)",
+                            source: err,
+                        });
+                    }
+                    if guard.pending_output_events > 0 {
+                        guard.pending_output_events -= 1;
+                        state.have_output_count.fetch_sub(1, Ordering::AcqRel);
+                        pull_output = true;
+                    } else if guard.drain_complete {
+                        drain_complete = true;
+                        break;
+                    } else if guard.closed {
+                        break;
+                    } else {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let wait_slice = if cancel_flag.is_some() {
+                            rem.min(Duration::from_millis(25))
+                        } else {
+                            rem
+                        };
+                        let (_guard, _) = state
+                            .cvar
+                            .wait_timeout(guard, wait_slice)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                if pull_output {
+                    let _ = self.pull_one_output_sample()?;
+                }
+            }
+            if !drain_complete {
+                self.shutdown_mft();
+                return Err(EncodeError::Timeout);
+            }
+        } else if let Some(event_gen) = self.event_gen.clone() {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut drain_complete = false;
             loop {
@@ -1221,11 +1808,22 @@ impl MfHardwareVideoEncoder {
         let clean_point =
             unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
 
-        let buffer =
-            unsafe { sample.ConvertToContiguousBuffer() }.map_err(|source| EncodeError::Win32 {
-                context: "IMFSample::ConvertToContiguousBuffer",
-                source,
-            })?;
+        // Fast path: 99%+ of encoded MFT samples contain exactly 1 buffer, so `GetBufferByIndex(0)`
+        // avoids `ConvertToContiguousBuffer`'s extra allocation/copy check on every compressed frame.
+        let buffer = match unsafe { sample.GetBufferCount() } {
+            Ok(1) => {
+                unsafe { sample.GetBufferByIndex(0) }.map_err(|source| EncodeError::Win32 {
+                    context: "IMFSample::GetBufferByIndex(0)",
+                    source,
+                })?
+            }
+            _ => unsafe { sample.ConvertToContiguousBuffer() }.map_err(|source| {
+                EncodeError::Win32 {
+                    context: "IMFSample::ConvertToContiguousBuffer",
+                    source,
+                }
+            })?,
+        };
 
         let mut ptr: *mut u8 = std::ptr::null_mut();
         let mut current_len = 0_u32;
@@ -1325,6 +1923,9 @@ impl MfHardwareVideoEncoder {
             return;
         }
         self.shutdown_done = true;
+        if let Some(ref state) = self.async_events {
+            state.mark_stopping_and_detach();
+        }
         // SAFETY: Releasing a hardware MFT requires `IMFActivate::ShutdownObject` so NVENC/AMF/QSV
         // hardware encoder sessions are returned cleanly to the driver.
         unsafe {
@@ -1458,6 +2059,32 @@ fn query_output_stream_requirements(
     Ok((provides, info.cbSize.max(floor_bytes)))
 }
 
+/// Safely take ownership of `MFTEnumEx` / `MFTEnum2` `IMFActivate` pointers and free the COM buffer.
+unsafe fn take_mft_activates(
+    activates_ptr: *mut Option<IMFActivate>,
+    count: u32,
+) -> Vec<IMFActivate> {
+    if activates_ptr.is_null() || count == 0 {
+        if !activates_ptr.is_null() {
+            // SAFETY: Allocated by `MFTEnumEx` / `MFTEnum2`.
+            unsafe { CoTaskMemFree(Some(activates_ptr.cast())) };
+        }
+        return Vec::new();
+    }
+    let mut activates: Vec<IMFActivate> = Vec::with_capacity(count as usize);
+    // SAFETY: Caller guarantees `activates_ptr` points to `count` initialized `Option<IMFActivate>`.
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
+        for slot in slice {
+            if let Some(act) = slot.take() {
+                activates.push(act);
+            }
+        }
+        CoTaskMemFree(Some(activates_ptr.cast()));
+    }
+    activates
+}
+
 fn enumerate_hardware_video_mfts(
     codec: VideoCodec,
     input_subtype: Option<windows_core::GUID>,
@@ -1490,52 +2117,151 @@ fn enumerate_hardware_video_mfts(
         source,
     })?;
 
-    if activates_ptr.is_null() || count == 0 {
-        if !activates_ptr.is_null() {
-            // SAFETY: Allocated by `MFTEnumEx`.
-            unsafe { CoTaskMemFree(Some(activates_ptr.cast())) };
+    // SAFETY: `activates_ptr` and `count` were just populated by `MFTEnumEx`.
+    Ok(unsafe { take_mft_activates(activates_ptr, count) })
+}
+
+fn enumerate_hardware_video_mfts_for_luid(
+    codec: VideoCodec,
+    input_subtype: Option<windows_core::GUID>,
+    target_luid: u64,
+) -> Result<Vec<IMFActivate>, EncodeError> {
+    let mut attrs_opt: Option<IMFAttributes> = None;
+    // SAFETY: Allocates a 1-entry Media Foundation attribute store for `MFT_ENUM_ADAPTER_LUID`.
+    unsafe { MFCreateAttributes(&mut attrs_opt, 1) }.map_err(|source| EncodeError::Win32 {
+        context: "MFCreateAttributes(MFT_ENUM_ADAPTER_LUID)",
+        source,
+    })?;
+    let attrs = attrs_opt.ok_or(EncodeError::NoHardwareEncoderFound)?;
+    // SAFETY: Sets the target DXGI adapter LUID filter attribute.
+    unsafe { attrs.SetUINT64(&MFT_ENUM_ADAPTER_LUID, target_luid) }.map_err(|source| {
+        EncodeError::Win32 {
+            context: "IMFAttributes::SetUINT64(MFT_ENUM_ADAPTER_LUID)",
+            source,
         }
+    })?;
+
+    let input_info = input_subtype.map(|guid_subtype| MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: guid_subtype,
+    });
+    let output_info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: codec_mf_subtype(codec),
+    };
+
+    let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0_u32;
+
+    // SAFETY: `MFTEnum2` writes a `CoTaskMemAlloc`-allocated array of `count` `IMFActivate` pointers
+    // filtered to `target_luid`.
+    unsafe {
+        MFTEnum2(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            input_info.as_ref().map(std::ptr::from_ref),
+            Some(&output_info),
+            &attrs,
+            &mut activates_ptr,
+            &mut count,
+        )
+    }
+    .map_err(|source| EncodeError::Win32 {
+        context: "MFTEnum2(HARDWARE VIDEO)",
+        source,
+    })?;
+
+    // SAFETY: `activates_ptr` and `count` were just populated by `MFTEnum2`.
+    Ok(unsafe { take_mft_activates(activates_ptr, count) })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct MftCandidateMeta {
+    index: usize,
+    vendor: HardwareVendor,
+    luid: u64,
+}
+
+struct RankedMftCandidate {
+    activate: IMFActivate,
+    friendly_name: String,
+    vendor: HardwareVendor,
+    luid: u64,
+}
+
+/// Filter and rank hardware MFT candidates for a specific D3D11 adapter:
+/// 1. Drop MFTs whose known vendor conflicts with the active D3D11 adapter's known vendor so
+///    hybrid/Optimus laptops (e.g., Intel UHD display + NVIDIA dGPU) never activate a mismatched
+///    vendor MFT (`NVIDIA H.264 Encoder MFT` throwing `0x8000FFFF` on an Intel D3D11 device).
+/// 2. Prefer exact `MFT_ENUM_ADAPTER_LUID == target_luid` matches first.
+/// 3. Next prefer exact vendor matches over generic `HardwareVendor::Other` entries.
+/// 4. Preserve Windows' sorted merit order as the final tie-breaker.
+fn rank_mft_candidates(
+    candidates: &[MftCandidateMeta],
+    target_luid: u64,
+    target_vendor: HardwareVendor,
+) -> Vec<usize> {
+    let mut ranked: Vec<&MftCandidateMeta> = candidates
+        .iter()
+        .filter(|c| {
+            target_vendor == HardwareVendor::Other
+                || c.vendor == HardwareVendor::Other
+                || c.vendor == target_vendor
+        })
+        .collect();
+    ranked.sort_by_key(|c| {
+        let luid_mismatch = !(target_luid != 0 && c.luid == target_luid);
+        let vendor_mismatch =
+            !(target_vendor != HardwareVendor::Other && c.vendor == target_vendor);
+        (luid_mismatch, vendor_mismatch, c.index)
+    });
+    ranked.into_iter().map(|c| c.index).collect()
+}
+
+fn collect_ranked_mft_candidates(
+    codec: VideoCodec,
+    input_subtype: Option<windows_core::GUID>,
+    target_luid: u64,
+    target_vendor: HardwareVendor,
+    luid_scoped: bool,
+) -> Result<Vec<RankedMftCandidate>, EncodeError> {
+    let activates = if luid_scoped {
+        enumerate_hardware_video_mfts_for_luid(codec, input_subtype, target_luid)?
+    } else {
+        enumerate_hardware_video_mfts(codec, input_subtype)?
+    };
+    if activates.is_empty() {
         return Ok(Vec::new());
     }
 
-    // Take ownership of all COM pointers in the array and free the CoTaskMem buffer immediately.
-    // SAFETY: `activates_ptr` contains `count` initialized `Option<IMFActivate>` entries.
-    let mut activates: Vec<IMFActivate> = Vec::with_capacity(count as usize);
-    unsafe {
-        let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
-        for slot in slice {
-            if let Some(act) = slot.take() {
-                activates.push(act);
-            }
-        }
-        CoTaskMemFree(Some(activates_ptr.cast()));
-    }
-    Ok(activates)
-}
-
-fn enumerate_hardware_video_mft(
-    codec: VideoCodec,
-    target_luid: u64,
-) -> Result<(IMFActivate, String), EncodeError> {
-    let mut activates = enumerate_hardware_video_mfts(codec, None)?;
-    if activates.is_empty() {
-        return Err(EncodeError::NoHardwareEncoderFoundFor {
-            codec: codec.label(),
+    let mut entries: Vec<Option<RankedMftCandidate>> = Vec::with_capacity(activates.len());
+    let mut metas: Vec<MftCandidateMeta> = Vec::with_capacity(activates.len());
+    for (index, activate) in activates.into_iter().enumerate() {
+        let friendly_name = read_friendly_name(&activate);
+        let vendor = detect_hardware_vendor(&friendly_name);
+        // SAFETY: Read-only attribute lookup on `IMFActivate`.
+        let luid = unsafe { activate.GetUINT64(&MFT_ENUM_ADAPTER_LUID) }.unwrap_or(0);
+        metas.push(MftCandidateMeta {
+            index,
+            vendor,
+            luid,
         });
+        entries.push(Some(RankedMftCandidate {
+            activate,
+            friendly_name,
+            vendor,
+            luid,
+        }));
     }
 
-    // Prefer an MFT matching our D3D11 adapter LUID; otherwise take the top sorted hardware MFT.
-    let chosen_idx = activates
-        .iter()
-        .position(|act| {
-            // SAFETY: Read-only attribute lookup on `IMFActivate`.
-            unsafe { act.GetUINT64(&MFT_ENUM_ADAPTER_LUID) }.ok() == Some(target_luid)
-        })
-        .unwrap_or(0);
-
-    let chosen = activates.swap_remove(chosen_idx);
-    let friendly = read_friendly_name(&chosen);
-    Ok((chosen, friendly))
+    let order = rank_mft_candidates(&metas, target_luid, target_vendor);
+    let mut out = Vec::with_capacity(order.len());
+    for idx in order {
+        if let Some(cand) = entries[idx].take() {
+            out.push(cand);
+        }
+    }
+    Ok(out)
 }
 
 fn read_friendly_name(activate: &IMFActivate) -> String {
@@ -1771,6 +2497,8 @@ fn configure_codec_api(
     transform: &IMFTransform,
     settings: &ReplaySettings,
     rc_override: Option<EncodeRateControlOverride>,
+    integrated_gpu: bool,
+    vendor: HardwareVendor,
 ) -> RateControlAcceptance {
     let Ok(codec) = transform.cast::<ICodecAPI>() else {
         warn!("hardware MFT does not expose ICodecAPI; using media-type defaults");
@@ -1940,7 +2668,7 @@ fn configure_codec_api(
         }
     }
 
-    let q_vs_speed = if settings.fps > 120 { 55 } else { 70 };
+    let q_vs_speed = select_live_mft_quality_vs_speed(settings.fps, integrated_gpu);
     let _ = set_codec_u32(
         &codec,
         &CODECAPI_AVEncCommonQualityVsSpeed,
@@ -1948,9 +2676,9 @@ fn configure_codec_api(
         "QualityVsSpeed",
     );
     let _ = set_codec_u32(&codec, &CODECAPI_AVEncMPVGOPSize, gop_frames, "MPVGOPSize");
-    // Enforce zero B-frames (`ctts`-free lossless trimming). Only fall back to `AVLowLatencyMode`
-    // (which restricts multi-ref search & compression quality on AMD/Intel MFTs) if the driver
-    // refuses to confirm `DefaultBPictureCount == 0`.
+    // Enforce zero B-frames (`ctts`-free lossless trimming) and enable LowLatencyMode on
+    // integrated GPUs / AMD AMF MFTs (or whenever `DefaultBPictureCount == 0` is not confirmed)
+    // to prevent deep multi-frame lookahead/pre-analysis queues from hogging iGPU 3D/VCN & RAM.
     let b_set = set_codec_u32(
         &codec,
         &CODECAPI_AVEncMPVDefaultBPictureCount,
@@ -1959,10 +2687,12 @@ fn configure_codec_api(
     );
     acc.zero_b_frames_accepted =
         b_set && verify_codec_u32(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    let enable_low_latency =
+        should_enable_live_mft_low_latency(acc.zero_b_frames_accepted, integrated_gpu, vendor);
     let _ = set_codec_bool(
         &codec,
         &CODECAPI_AVLowLatencyMode,
-        !acc.zero_b_frames_accepted,
+        enable_low_latency,
         "LowLatencyMode",
     );
     acc
@@ -2044,6 +2774,163 @@ mod tests {
             detect_hardware_vendor("NVIDIA H.264 Encoder MFT"),
             HardwareVendor::Nvidia
         );
+    }
+
+    #[test]
+    fn igpu_and_amd_mft_select_low_overhead_live_presets() {
+        let amd_igpu = AdapterInfo {
+            index: 0,
+            name: "AMD Radeon(TM) Graphics".into(),
+            luid: 0x124cb,
+            vendor_id: 0x1002,
+            device_id: 0x1638,
+            dedicated_vram_mb: 495,
+            shared_system_mem_mb: 7869,
+            driver_version: Some("31.0.21925.1001".into()),
+            is_software: false,
+            owns_target_output: true,
+        };
+        let dgpu = AdapterInfo {
+            index: 0,
+            name: "NVIDIA GeForce RTX 3090".into(),
+            luid: 0x15223,
+            vendor_id: 0x10DE,
+            device_id: 0x2204,
+            dedicated_vram_mb: 24326,
+            shared_system_mem_mb: 16384,
+            driver_version: None,
+            is_software: false,
+            owns_target_output: true,
+        };
+        let software = AdapterInfo {
+            is_software: true,
+            dedicated_vram_mb: 0,
+            shared_system_mem_mb: 7869,
+            ..amd_igpu.clone()
+        };
+        assert!(is_integrated_gpu(&amd_igpu));
+        assert!(!is_integrated_gpu(&dgpu));
+        assert!(!is_integrated_gpu(&software));
+
+        assert_eq!(select_live_mft_quality_vs_speed(60, true), 33);
+        assert_eq!(select_live_mft_quality_vs_speed(60, false), 50);
+        assert_eq!(select_live_mft_quality_vs_speed(144, false), 45);
+
+        assert!(should_enable_live_mft_low_latency(
+            true,
+            true,
+            HardwareVendor::Intel
+        ));
+        assert!(should_enable_live_mft_low_latency(
+            true,
+            false,
+            HardwareVendor::Amd
+        ));
+        assert!(should_enable_live_mft_low_latency(
+            false,
+            false,
+            HardwareVendor::Intel
+        ));
+        assert!(!should_enable_live_mft_low_latency(
+            true,
+            false,
+            HardwareVendor::Intel
+        ));
+    }
+
+    #[test]
+    fn optimus_mft_ranking_skips_mismatched_vendor_and_prefers_exact_luid() {
+        // Hybrid Intel UHD + NVIDIA RTX laptop where `MFTEnumEx` returns NVIDIA MFT first with LUID 0.
+        let optimus_list = [
+            MftCandidateMeta {
+                index: 0,
+                vendor: HardwareVendor::Nvidia,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 1,
+                vendor: HardwareVendor::Intel,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 2,
+                vendor: HardwareVendor::Intel,
+                luid: 0x135dd,
+            },
+        ];
+        // On Intel UHD (`0x135dd`), NVIDIA MFT is excluded and the exact-LUID Intel MFT wins first,
+        // with the LUID-0 Intel MFT kept as fallback.
+        assert_eq!(
+            rank_mft_candidates(&optimus_list, 0x135dd, HardwareVendor::Intel),
+            vec![2, 1]
+        );
+        // When all MFTs report LUID 0, Intel QSV MFTs are still tried in order without NVIDIA.
+        let zero_luid_list = [
+            MftCandidateMeta {
+                index: 0,
+                vendor: HardwareVendor::Nvidia,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 1,
+                vendor: HardwareVendor::Intel,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 2,
+                vendor: HardwareVendor::Intel,
+                luid: 0,
+            },
+        ];
+        assert_eq!(
+            rank_mft_candidates(&zero_luid_list, 0x135dd, HardwareVendor::Intel),
+            vec![1, 2]
+        );
+        // On AMD iGPU + NVIDIA dGPU, only AMD (and unknown/generic) MFTs remain eligible.
+        let amd_nvidia = [
+            MftCandidateMeta {
+                index: 0,
+                vendor: HardwareVendor::Nvidia,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 1,
+                vendor: HardwareVendor::Other,
+                luid: 0,
+            },
+            MftCandidateMeta {
+                index: 2,
+                vendor: HardwareVendor::Amd,
+                luid: 0,
+            },
+        ];
+        assert_eq!(
+            rank_mft_candidates(&amd_nvidia, 0x124cb, HardwareVendor::Amd),
+            vec![2, 1]
+        );
+        // Unknown adapter vendor preserves all candidates in Windows merit order.
+        assert_eq!(
+            rank_mft_candidates(&zero_luid_list, 0x9999, HardwareVendor::Other),
+            vec![0, 1, 2]
+        );
+
+        let intel_adapter = AdapterInfo {
+            index: 0,
+            name: "Intel(R) UHD Graphics".into(),
+            luid: 0x135dd,
+            vendor_id: 0x8086,
+            device_id: 0x9BC4,
+            dedicated_vram_mb: 128,
+            shared_system_mem_mb: 12203,
+            driver_version: None,
+            is_software: false,
+            owns_target_output: true,
+        };
+        assert_eq!(
+            HardwareVendor::from_adapter_info(&intel_adapter),
+            HardwareVendor::Intel
+        );
+        assert!(is_integrated_gpu(&intel_adapter));
     }
 
     #[test]

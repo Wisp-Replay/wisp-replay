@@ -531,26 +531,11 @@ fn extract_app_metadata(
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
 
-    let encoder_backend =
-        (!status.runtime_telemetry.backend.encoder_backend.is_empty()).then(|| {
-            let lower = status
-                .runtime_telemetry
-                .backend
-                .encoder_backend
-                .to_ascii_lowercase();
-            if lower.contains("nvenc") || lower.contains("nvidia") {
-                "nvenc"
-            } else if lower.contains("amf") || lower.contains("amd") {
-                "amf"
-            } else if lower.contains("qsv") || lower.contains("intel") {
-                "qsv"
-            } else if lower.contains("software") || lower.contains("openh264") {
-                "software"
-            } else {
-                "unknown"
-            }
-            .to_string()
-        });
+    let encoder_backend = classify_feedback_encoder_backend(
+        &status.runtime_telemetry.backend.encoder_backend,
+        &status.encoder_name,
+        gpu_name.as_deref(),
+    );
 
     let video_codec = Some(
         match cfg.replay.codec {
@@ -579,6 +564,59 @@ fn extract_app_metadata(
         video_codec,
         host_environment,
     }
+}
+
+fn classify_feedback_encoder_backend(
+    backend_label: &str,
+    encoder_name: &str,
+    gpu_name: Option<&str>,
+) -> Option<String> {
+    if backend_label.trim().is_empty() && encoder_name.trim().is_empty() {
+        return None;
+    }
+    let backend = backend_label.to_ascii_lowercase();
+    let enc = encoder_name.to_ascii_lowercase();
+    let gpu = gpu_name.unwrap_or("").to_ascii_lowercase();
+    let matched = if backend.contains("nvenc")
+        || backend.contains("nvidia")
+        || enc.contains("nvenc")
+        || enc.contains("nvidia")
+    {
+        "nvenc"
+    } else if backend.contains("amf")
+        || backend.contains("amd")
+        || enc.contains("amf")
+        || enc.contains("amd")
+        || enc.contains("radeon")
+    {
+        "amf"
+    } else if backend.contains("qsv")
+        || backend.contains("intel")
+        || enc.contains("qsv")
+        || enc.contains("intel")
+        || enc.contains("quick sync")
+    {
+        "qsv"
+    } else if backend.contains("software")
+        || backend.contains("openh264")
+        || enc.contains("software")
+        || enc.contains("openh264")
+    {
+        "software"
+    } else if backend.contains("media_foundation") {
+        if gpu.contains("amd") || gpu.contains("radeon") {
+            "amf"
+        } else if gpu.contains("intel") {
+            "qsv"
+        } else if gpu.contains("nvidia") || gpu.contains("geforce") {
+            "nvenc"
+        } else {
+            "unknown"
+        }
+    } else {
+        "unknown"
+    };
+    Some(matched.to_string())
 }
 
 fn default_wisp_local_dir() -> PathBuf {
@@ -1100,5 +1138,46 @@ mod tests {
 
         server.join().unwrap();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn classifies_amd_and_intel_mft_encoder_backends_accurately() {
+        assert_eq!(
+            classify_feedback_encoder_backend(
+                "media_foundation_mft",
+                "AMDh264Encoder",
+                Some("AMD Radeon(TM) Graphics"),
+            )
+            .as_deref(),
+            Some("amf")
+        );
+        assert_eq!(
+            classify_feedback_encoder_backend(
+                "media_foundation_mft",
+                "Intel Quick Sync Video H.264 Encoder MFT",
+                Some("Intel(R) Iris(R) Xe Graphics"),
+            )
+            .as_deref(),
+            Some("qsv")
+        );
+        assert_eq!(
+            classify_feedback_encoder_backend(
+                "media_foundation_mft",
+                "NVIDIA H.264 Encoder MFT",
+                Some("NVIDIA GeForce RTX 3090"),
+            )
+            .as_deref(),
+            Some("nvenc")
+        );
+        assert_eq!(
+            classify_feedback_encoder_backend(
+                "direct_nvenc",
+                "Direct NVENC H.264 (Zero-Copy BGRA)",
+                Some("NVIDIA GeForce RTX 3090"),
+            )
+            .as_deref(),
+            Some("nvenc")
+        );
+        assert_eq!(classify_feedback_encoder_backend("", "", None), None);
     }
 }

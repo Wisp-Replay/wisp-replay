@@ -1471,6 +1471,11 @@ impl DirectNvencEncoder {
         self.free_slots.clear();
         self.in_flight.clear();
     }
+    /// True when Direct NVENC still has submitted in-flight GPU frames or queued output packets.
+    #[must_use]
+    pub fn has_pending_output(&self) -> bool {
+        !self.in_flight.is_empty() || !self.output_queue.is_empty()
+    }
 }
 
 impl VideoEncoder for DirectNvencEncoder {

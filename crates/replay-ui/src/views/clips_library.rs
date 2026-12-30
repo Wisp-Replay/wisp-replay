@@ -239,13 +239,10 @@ impl ControlApp {
                             vec2(rail_w, total_h),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                self.render_clips_gallery(
-                                    ui,
-                                    Arc::clone(&cached_view),
-                                    now,
-                                    &dir,
-                                    true,
-                                );
+                                // Re-fetch after pinned player actions (O(1) Arc hit on steady frames,
+                                // immediate rebuild if player mutated favourites/trim this frame).
+                                let gallery_view = self.clip_library_view(now);
+                                self.render_clips_gallery(ui, gallery_view, now, &dir, true);
                             },
                         );
                     },
@@ -259,11 +256,14 @@ impl ControlApp {
                         self.render_pinned_clip_player(ui, &cached_view, total_h, true);
                     });
             } else {
-                if has_preview {
+                let gallery_view = if has_preview {
                     self.render_pinned_clip_player(ui, &cached_view, total_h, false);
                     ui.add_space(10.0);
-                }
-                self.render_clips_gallery(ui, cached_view, now, &dir, false);
+                    self.clip_library_view(now)
+                } else {
+                    cached_view
+                };
+                self.render_clips_gallery(ui, gallery_view, now, &dir, false);
             }
         });
     }
@@ -636,8 +636,9 @@ impl ControlApp {
                             .on_hover_text("Deletes folder tag only (keeps all MP4 files on disk)")
                             .clicked()
                         {
-                            self.library_meta.delete_folder(fid);
-                            self.save_library_meta();
+                            self.mutate_and_save_library_meta(|m| {
+                                m.delete_folder(fid);
+                            });
                             self.library_filter = LibraryFilter::All;
                             self.renaming_folder = None;
                             self.show_info_toast("Folder Deleted", &cur_name);
@@ -669,7 +670,7 @@ impl ControlApp {
                     }
                 });
                 if save_rename {
-                    if self.library_meta.rename_folder(&fid, &name_buf) {
+                    if self.mutate_library_meta(|m| m.rename_folder(&fid, &name_buf)) {
                         self.save_library_meta();
                         self.show_info_toast("Folder Renamed", name_buf.trim());
                     } else {
@@ -1191,7 +1192,9 @@ impl ControlApp {
             for c in visible_clips {
                 if self.selected_clips.contains(&c.path) && !self.library_meta.is_favourite(&c.name)
                 {
-                    self.library_meta.toggle_favourite(&c.name);
+                    self.mutate_library_meta(|m| {
+                        m.toggle_favourite(&c.name);
+                    });
                     starred += 1;
                 }
             }
@@ -1228,8 +1231,7 @@ impl ControlApp {
             self.open_discord_share_modal_for_clip(path, None);
         }
         if let Some(fname) = toggle_fav {
-            let now_fav = self.library_meta.toggle_favourite(&fname);
-            self.save_library_meta();
+            let now_fav = self.mutate_and_save_library_meta(|m| m.toggle_favourite(&fname));
             self.show_info_toast(
                 if now_fav {
                     "Added to Favourites"
@@ -1240,8 +1242,9 @@ impl ControlApp {
             );
         }
         if let Some((fname, fid)) = assign_folder {
-            self.library_meta.set_clip_folder(&fname, fid.as_deref());
-            self.save_library_meta();
+            self.mutate_and_save_library_meta(|m| {
+                m.set_clip_folder(&fname, fid.as_deref());
+            });
             let label = fid
                 .as_deref()
                 .and_then(|id| self.library_meta.folders.iter().find(|f| f.id == id))
@@ -1299,8 +1302,9 @@ impl ControlApp {
             match fs::remove_file(&path) {
                 Ok(()) => {
                     remove_clip_sidecars(&path);
-                    self.library_meta.remove_clip(&name);
-                    self.save_library_meta();
+                    self.mutate_and_save_library_meta(|m| {
+                        m.remove_clip(&name);
+                    });
                     self.clip_textures.remove(&path);
                     self.clip_thumb_last_used.remove(&path);
                     self.clip_thumb_pending.remove(&path);
@@ -2201,7 +2205,7 @@ pub(crate) fn timeline_marker_chip_style(
 pub(crate) struct TimelineMarkerCacheKey {
     pub(crate) clip_path: PathBuf,
     pub(crate) bookmarks_rev: u64,
-    pub(crate) bookmarks_len: usize,
+    pub(crate) bookmarks_fp: BookmarksFingerprint,
     pub(crate) duration_bits: u32,
 }
 
@@ -2244,9 +2248,10 @@ impl CachedTimelineMarkers {
             return &[];
         }
         let duration_bits = dur.to_bits();
+        let bookmarks_fp = bookmarks_fingerprint(bookmarks);
         let hit = self.key.as_ref().is_some_and(|k| {
             k.bookmarks_rev == bookmarks_rev
-                && k.bookmarks_len == bookmarks.len()
+                && k.bookmarks_fp == bookmarks_fp
                 && k.duration_bits == duration_bits
                 && k.clip_path == clip_path
         });
@@ -2255,7 +2260,7 @@ impl CachedTimelineMarkers {
             self.key = Some(TimelineMarkerCacheKey {
                 clip_path: clip_path.to_path_buf(),
                 bookmarks_rev,
-                bookmarks_len: bookmarks.len(),
+                bookmarks_fp,
                 duration_bits,
             });
             self.rebuilds = self.rebuilds.wrapping_add(1);

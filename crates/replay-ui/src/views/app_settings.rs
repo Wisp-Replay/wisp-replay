@@ -345,13 +345,17 @@ impl ControlApp {
                         )
                         .clicked()
                     {
-                        let rep = run_storage_retention(
-                            &clips_dir,
-                            &mut self.library_meta,
-                            self.draft.retention_max_gb,
-                            self.draft.retention_max_days,
-                            SystemTime::now(),
-                        );
+                        let max_gb = self.draft.retention_max_gb;
+                        let max_days = self.draft.retention_max_days;
+                        let rep = self.mutate_library_meta(|meta| {
+                            run_storage_retention(
+                                &clips_dir,
+                                meta,
+                                max_gb,
+                                max_days,
+                                SystemTime::now(),
+                            )
+                        });
                         self.refresh_clips();
                         self.show_info_toast(
                             "Storage Cleanup Complete",

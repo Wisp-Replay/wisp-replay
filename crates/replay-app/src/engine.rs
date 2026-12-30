@@ -15,11 +15,11 @@ use replay_audio::{
     WasapiTopologyWatcher, resolve_mic_device_name, resolve_playback_device_name,
 };
 use replay_capture::{
-    CaptureError, CapturePixelFormat, CaptureSessionGuard, D3d11Context, GpuColorConverter,
-    LatestFrameSlot, LatestFrameTap, ProcessTelemetry, ResolvedTarget, WgcCapturer, WinRtGuard,
-    YuvOutputFormat, capture_d3d11_texture_rgba, capture_primary_screen_rgba,
-    detect_active_game_candidate, is_monitor_hdr, is_process_key_alive, query_qpc_timestamp,
-    resolve_target,
+    ActiveGameDetector, CaptureError, CapturePixelFormat, CaptureSessionGuard, D3d11Context,
+    GpuColorConverter, LatestFrameSlot, LatestFrameTap, ProcessTelemetry, ResolvedTarget,
+    WgcCapturer, WinRtGuard, YuvOutputFormat, capture_d3d11_texture_rgba,
+    capture_primary_screen_rgba, detect_active_game_candidate, is_monitor_hdr,
+    is_process_key_alive, query_qpc_timestamp, resolve_target,
 };
 use replay_core::{
     AppConfig, AudioCodecConfig, AudioMixParams, AudioProfilePreset, AudioRingBuffer,
@@ -2431,7 +2431,7 @@ impl SevenTrackPerAppGuard {
                         .collect();
                 let mut coordinator = ProcessIsolationCoordinator::new(
                     WasapiProcessLoopbackBackend,
-                    WasapiSessionDirectory,
+                    WasapiSessionDirectory::new(),
                     policy,
                     enabled,
                     DesktopAllMode::Disabled,
@@ -2454,6 +2454,7 @@ impl SevenTrackPerAppGuard {
                 let mut topo_events: Vec<AudioTopologyEvent> = Vec::with_capacity(16);
                 let mut last_reconcile = Instant::now() - Duration::from_secs(2);
                 let mut sticky_active_game: Option<ProcessKey> = None;
+                let mut active_game_detector = ActiveGameDetector::new();
 
                 while !stop_bg.load(Ordering::Relaxed) {
                     let now_qpc = query_qpc_timestamp()
@@ -2478,8 +2479,9 @@ impl SevenTrackPerAppGuard {
                     {
                         last_reconcile = Instant::now();
                         // Keep `active_game_process` synced with the captured window or active
-                        // fullscreen game (sticky while alive so Alt-Tab never drops Game audio).
-                        if let Some(cand) = detect_active_game_candidate(&capture_target)
+                        // fullscreen game (sticky while alive so Alt-Tab never drops Game audio),
+                        // validating the cached HWND cheaply before falling back to a full scan.
+                        if let Some(cand) = active_game_detector.detect(&capture_target)
                             && is_auto_game_candidate_allowed(
                                 coordinator.policy(),
                                 &cand.exe_name,

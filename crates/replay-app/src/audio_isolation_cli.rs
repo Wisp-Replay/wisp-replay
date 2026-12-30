@@ -75,11 +75,11 @@ fn read_handle_count() -> u32 {
 /// `wisp audio-probe [--json]`: read-only live discovery of active `eRender` endpoints,
 /// `IAudioSessionManager2` sessions, depth-bounded disjoint roots, and `SourceConfidence`.
 pub fn run_audio_probe(json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let dir = WasapiSessionDirectory;
+    let dir = WasapiSessionDirectory::new();
     let os = dir.snapshot_os();
     let endpoints = dir.snapshot_endpoints()?;
     let processes = dir.snapshot_processes()?;
-    let sessions = dir.snapshot_active_sessions()?;
+    let sessions = dir.snapshot_active_sessions_with_processes(&processes)?;
 
     let policy = CategoryPolicy {
         self_pid: Some(WasapiSessionDirectory::current_pid()),
@@ -385,7 +385,7 @@ pub fn run_audio_isolation_test(
 
     let mut coord = ProcessIsolationCoordinator::new(
         WasapiProcessLoopbackBackend,
-        WasapiSessionDirectory,
+        WasapiSessionDirectory::new(),
         policy,
         enabled,
         desktop_mode,

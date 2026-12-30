@@ -18,24 +18,27 @@ impl ControlApp {
                     ui.horizontal(|ui| {
                         mono_label(ui, &format!("SCREENSHOTS ({})", self.screenshots.len()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_sharp_button(
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if obsidian_toolbar_button(
                                 ui,
-                                WispIcon::FolderOpen,
-                                "OPEN FOLDER",
+                                Some(WispIcon::FolderOpen),
+                                "Folder",
                                 false,
-                                vec2(106.0, 24.0),
+                                24.0,
                             )
+                            .on_hover_text("Open screenshots folder in Explorer")
                             .clicked()
                             {
                                 want_open_folder = true;
                             }
-                            if icon_sharp_button(
+                            if obsidian_toolbar_button(
                                 ui,
-                                WispIcon::Refresh,
-                                "REFRESH",
+                                Some(WispIcon::Refresh),
+                                "Refresh",
                                 false,
-                                vec2(78.0, 24.0),
+                                24.0,
                             )
+                            .on_hover_text("Refresh screenshots")
                             .clicked()
                             {
                                 want_refresh = true;
@@ -308,18 +311,18 @@ impl ControlApp {
                     ui,
                     &mut g_idx,
                     &[
-                        ("MATCHES", SegmentTone::Indigo),
-                        ("ALL FLAT", SegmentTone::Indigo),
+                        ("Matches", SegmentTone::Indigo),
+                        ("All flat", SegmentTone::Indigo),
                     ],
-                    68.0,
-                    20.0,
+                    64.0,
+                    22.0,
                 ) {
                     self.library_group_by_match = g_idx == 0;
                 }
                 if !visible_clips.is_empty() {
                     let all_selected = self.selected_clips.len() == visible_clips.len();
-                    let sel_lbl = if all_selected { "DESEL" } else { "SEL ALL" };
-                    if sharp_button(ui, sel_lbl, all_selected, vec2(58.0, 20.0)).clicked() {
+                    let sel_lbl = if all_selected { "Deselect" } else { "Select" };
+                    if obsidian_toolbar_button(ui, None, sel_lbl, all_selected, 22.0).clicked() {
                         if all_selected {
                             clear_selected_all = true;
                         } else {
@@ -334,11 +337,12 @@ impl ControlApp {
                     let any_expanded = clip_groups
                         .iter()
                         .any(|g| !self.collapsed_clip_groups.contains(&g.key));
-                    if sharp_button(
+                    if obsidian_toolbar_button(
                         ui,
-                        if any_expanded { "FOLD" } else { "OPEN" },
+                        None,
+                        if any_expanded { "Fold" } else { "Open" },
                         false,
-                        vec2(46.0, 20.0),
+                        22.0,
                     )
                     .clicked()
                     {
@@ -351,29 +355,15 @@ impl ControlApp {
                         }
                     }
                 }
-                if icon_only_button(
-                    ui,
-                    WispIcon::Refresh,
-                    11.5,
-                    active_theme(ui.ctx()).icon_muted,
-                    false,
-                    vec2(22.0, 20.0),
-                )
-                .on_hover_text("Refresh clips & replays")
-                .clicked()
+                if obsidian_toolbar_button(ui, Some(WispIcon::Refresh), "", false, 22.0)
+                    .on_hover_text("Refresh clips & replays")
+                    .clicked()
                 {
                     want_refresh_clips = true;
                 }
-                if icon_only_button(
-                    ui,
-                    WispIcon::FolderOpen,
-                    11.5,
-                    active_theme(ui.ctx()).icon_muted,
-                    false,
-                    vec2(22.0, 20.0),
-                )
-                .on_hover_text("Open clips folder in Explorer")
-                .clicked()
+                if obsidian_toolbar_button(ui, Some(WispIcon::FolderOpen), "", false, 22.0)
+                    .on_hover_text("Open clips folder in Explorer")
+                    .clicked()
                 {
                     open_folder = true;
                 }
@@ -381,53 +371,60 @@ impl ControlApp {
         } else {
             ui.horizontal(|ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let mut g_idx = usize::from(!self.library_group_by_match);
                 if segmented_group_toned(
                     ui,
                     &mut g_idx,
                     &[
-                        ("BY MATCH / GAME", SegmentTone::Indigo),
-                        ("ALL FLAT", SegmentTone::Indigo),
+                        ("By match", SegmentTone::Indigo),
+                        ("All flat", SegmentTone::Indigo),
                     ],
-                    108.0,
-                    22.0,
+                    84.0,
+                    24.0,
                 ) {
                     self.library_group_by_match = g_idx == 0;
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                let clip_word = if visible_clips.len() == 1 {
+                    "clip"
+                } else {
+                    "clips"
+                };
                 let summary_lbl = if self.library_group_by_match {
                     format!(
-                        "{} CLIPS · {} {}",
+                        "{} {clip_word}   {} {}",
                         visible_clips.len(),
                         clip_groups.len(),
                         if clip_groups.len() == 1 {
-                            "GROUP"
+                            "group"
                         } else {
-                            "GROUPS"
+                            "groups"
                         }
                     )
                 } else {
-                    format!("{} CLIPS", visible_clips.len())
+                    format!("{} {clip_word}", visible_clips.len())
                 };
                 ui.label(
                     RichText::new(summary_lbl)
-                        .font(FontId::monospace(9.5))
+                        .font(FontId::monospace(10.0))
                         .color(TEXT_LABEL),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_sharp_button(
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if obsidian_toolbar_button(
                         ui,
-                        WispIcon::FolderOpen,
-                        "FOLDER",
+                        Some(WispIcon::FolderOpen),
+                        "Folder",
                         false,
-                        vec2(74.0, 22.0),
+                        24.0,
                     )
                     .on_hover_text("Open clips folder in Explorer")
                     .clicked()
                     {
                         open_folder = true;
                     }
-                    if icon_sharp_button(ui, WispIcon::Refresh, "REFRESH", false, vec2(74.0, 22.0))
+                    if obsidian_toolbar_button(ui, Some(WispIcon::Refresh), "Refresh", false, 24.0)
                         .on_hover_text("Refresh clips, thumbnails & replays")
                         .clicked()
                     {
@@ -437,12 +434,14 @@ impl ControlApp {
                         let any_expanded = clip_groups
                             .iter()
                             .any(|g| !self.collapsed_clip_groups.contains(&g.key));
-                        let toggle_lbl = if any_expanded {
-                            "COLLAPSE ALL"
+                        let (toggle_icon, toggle_lbl) = if any_expanded {
+                            (WispIcon::ChevronRight, "Collapse all")
                         } else {
-                            "EXPAND ALL"
+                            (WispIcon::ChevronDown, "Expand all")
                         };
-                        if sharp_button(ui, toggle_lbl, false, vec2(88.0, 22.0)).clicked() {
+                        if obsidian_toolbar_button(ui, Some(toggle_icon), toggle_lbl, false, 24.0)
+                            .clicked()
+                        {
                             if any_expanded {
                                 for g in &clip_groups {
                                     self.collapsed_clip_groups.insert(g.key.clone());
@@ -455,11 +454,19 @@ impl ControlApp {
                     if !visible_clips.is_empty() {
                         let all_selected = self.selected_clips.len() == visible_clips.len();
                         let sel_lbl = if all_selected {
-                            "DESELECT ALL"
+                            "Deselect all"
                         } else {
-                            "SELECT ALL"
+                            "Select all"
                         };
-                        if sharp_button(ui, sel_lbl, all_selected, vec2(86.0, 22.0)).clicked() {
+                        if obsidian_toolbar_button(
+                            ui,
+                            Some(WispIcon::Check),
+                            sel_lbl,
+                            all_selected,
+                            24.0,
+                        )
+                        .clicked()
+                        {
                             if all_selected {
                                 clear_selected_all = true;
                             } else {
@@ -577,23 +584,31 @@ impl ControlApp {
                 _ => None,
             };
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let LibraryFilter::Game(ref game) = self.library_filter {
+                    let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    if ui.is_rect_visible(icon_rect) {
+                        paint_game_icon(ui.painter(), ui.ctx(), icon_rect, game);
+                    }
+                }
                 ui.label(
                     RichText::new(format!(
-                        "FILTER: {} ({})",
+                        "{} ({})",
                         self.library_filter.label(&self.library_meta),
                         visible_clips.len()
                     ))
                     .font(FontId::monospace(10.0))
-                    .strong()
                     .color(
                         if self.library_filter == LibraryFilter::Favourites {
                             AMBER
                         } else {
-                            INDIGO_BORDER
+                            TEXT_WHITE
                         },
                     ),
                 );
-                if sharp_button(ui, "SHOW ALL", false, vec2(74.0, 22.0)).clicked() {
+                if obsidian_toolbar_button(ui, Some(WispIcon::Close), "Show all", false, 22.0)
+                    .clicked()
+                {
                     self.library_filter = LibraryFilter::All;
                     self.renaming_folder = None;
                 }

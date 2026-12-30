@@ -827,10 +827,6 @@ struct ControlApp {
     control_api_show_token: bool,
     /// Whether the collapsible "Advanced & Streamer Audio" drawer is open.
     advanced_audio_expanded: bool,
-    /// User override to pin the 268 px Right Telemetry Rail open while in focus views (`Replays (MALD)` or Clip Player Theater Mode).
-    right_rail_pinned_in_focus: bool,
-    /// User override to collapse the 268 px Right Telemetry Rail in standard views (`Home`, `Clips`, `Settings`).
-    right_rail_hidden_in_normal: bool,
     /// Cached `wisp-ipc` v1 companion manifests scanned periodically from `%LOCALAPPDATA%\Wisp\extensions`.
     cached_extensions: Vec<wisp_ipc::DiscoveredExtension>,
     extensions_last_scan: Instant,
@@ -996,8 +992,6 @@ impl ControlApp {
             control_api_port_text,
             control_api_show_token: false,
             advanced_audio_expanded,
-            right_rail_pinned_in_focus: false,
-            right_rail_hidden_in_normal: false,
             cached_extensions: scan_installed_extensions(),
             extensions_last_scan: Instant::now(),
             account_auto_refresh_triggered: false,
@@ -1951,21 +1945,6 @@ impl ControlApp {
             handle_frameless_resize_edges(ctx);
         }
 
-        // Focus views (`Replays (MALD)` & Theater clip player) auto-hide the 268 px Right Telemetry
-        // Rail to reclaim +268 px (+35%) of canvas width while keeping a 1-click toggle chip in the titlebar.
-        let in_focus_canvas = self.main_tab == MainTab::Library
-            && self.media_sub_tab == MediaSubTab::Clips
-            && self.active_preview.is_some()
-            && self.player_theater_mode;
-        let screen_w = ctx.screen_rect().width();
-        let can_show_rail = screen_w >= 1040.0;
-        let show_rail = should_show_right_rail(
-            screen_w,
-            in_focus_canvas,
-            self.right_rail_pinned_in_focus,
-            self.right_rail_hidden_in_normal,
-        );
-
         // ── Integrated Frameless Obsidian Titlebar (Brand + Breadcrumb + Quick Actions + ─ □ ×)
         egui::TopBottomPanel::top("wisp_titlebar")
             .exact_height(44.0)
@@ -2491,712 +2470,551 @@ impl ControlApp {
                 ui.add_space(10.0);
                 obs_divider(ui);
 
-                let upd_snap = self.handle.updater();
-                let show_sidebar_update = matches!(
-                    upd_snap.phase,
-                    UpdaterPhase::UpdateAvailable
-                        | UpdaterPhase::ReadyToRestart { .. }
-                        | UpdaterPhase::Downloading { .. }
-                        | UpdaterPhase::Verifying { .. }
-                        | UpdaterPhase::Installing { .. }
-                );
-                let sidebar_footer_reserve = if show_sidebar_update { 104.0 } else { 48.0 };
+                // Bottom-anchored compact Replay Buffer dock, optional update notice, and
+                // Show overlay trigger. Reserving the footer via `TopBottomPanel::bottom` lets
+                // the sub-navigation scroll area cleanly occupy the exact remaining height.
+                egui::TopBottomPanel::bottom("obs_sidebar_footer")
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        self.render_sidebar_footer(ui, status);
+                    });
 
                 // Context-Aware Sub-Navigation (changes dynamically for Home / Library / Settings)
-                egui::ScrollArea::vertical()
-                    .id_salt(("sidebar_sub_scroll", self.main_tab as u8))
-                    .auto_shrink([false, false])
-                    .max_height((ui.available_height() - sidebar_footer_reserve).max(120.0))
-                    .show(ui, |ui| match self.main_tab {
-                        MainTab::Home => {
-                            sidebar_section_header(ui, "OVERVIEW");
-                            let _ = sidebar_sub_item(
-                                ui,
-                                WispIcon::House,
-                                "Dashboard",
-                                true,
-                                None,
-                                false,
-                            );
-                            ui.add_space(2.0);
-                            let all_cnt = self.clips.len().to_string();
-                            if sidebar_sub_item(
-                                ui,
-                                WispIcon::Film,
-                                "All clips",
-                                false,
-                                Some(all_cnt.as_str()),
-                                false,
-                            ) {
-                                self.main_tab = MainTab::Library;
-                                self.media_sub_tab = MediaSubTab::Clips;
-                                self.library_filter = LibraryFilter::All;
-                                self.refresh_clips();
-                            }
-                            ui.add_space(2.0);
-                            let shot_cnt = self.screenshots.len().to_string();
-                            if sidebar_sub_item(
-                                ui,
-                                WispIcon::Image,
-                                "Screenshots",
-                                false,
-                                Some(shot_cnt.as_str()),
-                                false,
-                            ) {
-                                self.main_tab = MainTab::Library;
-                                self.media_sub_tab = MediaSubTab::Screenshots;
-                                self.refresh_clips();
-                            }
-
-                            ui.add_space(8.0);
-                            sidebar_section_header(ui, "QUICK SETTINGS");
-                            for (tab, icon, label) in [
-                                (SettingsTab::Quality, WispIcon::Sliders, "Quality & Codec"),
-                                (SettingsTab::Audio, WispIcon::Mic, "Audio & Mic"),
-                                (SettingsTab::Keybinds, WispIcon::Terminal, "Keybinds"),
-                                (SettingsTab::Storage, WispIcon::Archive, "Storage & Buffer"),
-                                (
-                                    SettingsTab::Diagnostics,
-                                    WispIcon::ShieldCheck,
-                                    "Diagnostics & Logs",
-                                ),
-                            ] {
-                                if sidebar_sub_item(ui, icon, label, false, None, false) {
-                                    self.main_tab = MainTab::Settings;
-                                    self.settings_tab = tab;
-                                    if tab == SettingsTab::Diagnostics {
-                                        self.trigger_refresh_log_tail(ui.ctx());
-                                    }
-                                }
-                                ui.add_space(2.0);
-                            }
-                        }
-                        MainTab::Library => {
-                            let now = SystemTime::now();
-                            let all_n = self.clips.len();
-                            let today_n = self
-                                .clips
-                                .iter()
-                                .filter(|c| {
-                                    LibraryFilter::Today.matches(c, now, &self.library_meta)
-                                })
-                                .count();
-                            let week_n = self
-                                .clips
-                                .iter()
-                                .filter(|c| {
-                                    LibraryFilter::ThisWeek.matches(c, now, &self.library_meta)
-                                })
-                                .count();
-                            let fav_n = self
-                                .clips
-                                .iter()
-                                .filter(|c| {
-                                    LibraryFilter::Favourites.matches(c, now, &self.library_meta)
-                                })
-                                .count();
-                            let edited_n = self
-                                .clips
-                                .iter()
-                                .filter(|c| {
-                                    LibraryFilter::Edited.matches(c, now, &self.library_meta)
-                                })
-                                .count();
-                            let shots_n = self.screenshots.len();
-                            let ui_theme = active_theme(ui.ctx());
-
-                            sidebar_section_header(ui, "CLIPS");
-                            for (filter, icon, tint, label, count) in [
-                                (LibraryFilter::All, WispIcon::Film, None, "All clips", all_n),
-                                (
-                                    LibraryFilter::Today,
-                                    WispIcon::Clock,
-                                    None,
-                                    "Today",
-                                    today_n,
-                                ),
-                                (
-                                    LibraryFilter::ThisWeek,
-                                    WispIcon::Clock,
-                                    None,
-                                    "This week",
-                                    week_n,
-                                ),
-                                (
-                                    LibraryFilter::Favourites,
-                                    WispIcon::StarFilled,
-                                    Some(ui_theme.icon_warning),
-                                    "Favourites",
-                                    fav_n,
-                                ),
-                                (
-                                    LibraryFilter::Edited,
-                                    WispIcon::Scissors,
-                                    None,
-                                    "Edited",
-                                    edited_n,
-                                ),
-                            ] {
-                                let cnt_str = count.to_string();
-                                let active = self.media_sub_tab == MediaSubTab::Clips
-                                    && self.library_filter == filter;
-                                if paint_sidebar_row(
-                                    ui,
-                                    SidebarRowStyle::Sub,
-                                    Some(icon),
-                                    tint,
-                                    label,
-                                    active,
-                                    Some(cnt_str.as_str()),
-                                    SidebarPill::None,
-                                ) {
-                                    self.media_sub_tab = MediaSubTab::Clips;
-                                    self.library_filter = filter;
-                                    self.confirm_delete_clip = None;
-                                    self.renaming_folder = None;
-                                }
-                                ui.add_space(2.0);
-                            }
-
-                            let mut detected_games: Vec<(String, usize)> = Vec::new();
-                            for clip in &self.clips {
-                                let Some(game) = self
-                                    .library_meta
-                                    .clip_meta(&clip.name)
-                                    .and_then(|m| m.game.as_deref())
-                                else {
-                                    continue;
-                                };
-                                if let Some((_, count)) = detected_games
-                                    .iter_mut()
-                                    .find(|(name, _)| name.eq_ignore_ascii_case(game))
-                                {
-                                    *count += 1;
-                                } else {
-                                    detected_games.push((game.to_string(), 1));
-                                }
-                            }
-                            detected_games.sort_by(|a, b| {
-                                a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())
-                            });
-                            if !detected_games.is_empty() {
-                                ui.add_space(8.0);
-                                sidebar_section_header(ui, "Games");
-                                for (game, count) in detected_games {
-                                    let filter = LibraryFilter::Game(game.clone());
-                                    let cnt_str = count.to_string();
-                                    let active = self.media_sub_tab == MediaSubTab::Clips
-                                        && self.library_filter == filter;
-                                    if paint_sidebar_row(
-                                        ui,
-                                        SidebarRowStyle::Sub,
-                                        Some(WispIcon::Video),
-                                        None,
-                                        &game,
-                                        active,
-                                        Some(cnt_str.as_str()),
-                                        SidebarPill::None,
-                                    ) {
-                                        self.media_sub_tab = MediaSubTab::Clips;
-                                        self.library_filter = filter;
-                                        self.confirm_delete_clip = None;
-                                        self.renaming_folder = None;
-                                    }
-                                    ui.add_space(2.0);
-                                }
-                            }
-
-                            if sidebar_sub_item(
-                                ui,
-                                WispIcon::Cloud,
-                                "Cloud",
-                                self.media_sub_tab == MediaSubTab::CloudTbd,
-                                None,
-                                true,
-                            ) {
-                                self.media_sub_tab = MediaSubTab::CloudTbd;
-                                self.confirm_delete_clip = None;
-                            }
-                            ui.add_space(2.0);
-
-                            let shots_str = shots_n.to_string();
-                            if sidebar_sub_item(
-                                ui,
-                                WispIcon::Image,
-                                "Screenshots",
-                                self.media_sub_tab == MediaSubTab::Screenshots,
-                                Some(shots_str.as_str()),
-                                false,
-                            ) {
-                                self.media_sub_tab = MediaSubTab::Screenshots;
-                                self.confirm_delete_clip = None;
-                            }
-                            ui.add_space(2.0);
-                            ui.add_space(8.0);
-                            sidebar_section_header(ui, "CREATE");
-                            if sidebar_sub_item(
-                                ui,
-                                WispIcon::Scissors,
-                                "Clip Editor",
-                                self.media_sub_tab == MediaSubTab::EditorTbd,
-                                None,
-                                true,
-                            ) {
-                                self.media_sub_tab = MediaSubTab::EditorTbd;
-                            }
-                            ui.add_space(2.0);
-                            if sidebar_sub_item(
-                                ui,
-                                WispIcon::Clapperboard,
-                                "Montages",
-                                self.media_sub_tab == MediaSubTab::MontagesTbd,
-                                None,
-                                true,
-                            ) {
-                                self.media_sub_tab = MediaSubTab::MontagesTbd;
-                            }
-
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("FOLDERS")
-                                        .font(FontId::monospace(9.5))
-                                        .strong()
-                                        .color(TEXT_LABEL),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let add_resp = icon_only_button(
-                                        ui,
-                                        if self.adding_folder {
-                                            WispIcon::Close
-                                        } else {
-                                            WispIcon::FolderPlus
-                                        },
-                                        12.0,
-                                        if self.adding_folder {
-                                            ui_theme.icon_warning
-                                        } else {
-                                            ui_theme.icon_accent
-                                        },
-                                        false,
-                                        vec2(22.0, 20.0),
-                                    )
-                                    .on_hover_text("Create a custom clip folder");
-                                    if add_resp.clicked() {
-                                        self.adding_folder = !self.adding_folder;
-                                        self.new_folder_name.clear();
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            if self.adding_folder {
-                                let edit = ui.add(
-                                    egui::TextEdit::singleline(&mut self.new_folder_name)
-                                        .hint_text("Folder name...")
-                                        .font(FontId::monospace(10.5))
-                                        .desired_width(ui.available_width()),
-                                );
-                                ui.add_space(3.0);
-                                let enter =
-                                    edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                                let create_clicked = ui
-                                    .horizontal(|ui| {
-                                        let c = primary_mini_button(ui, "CREATE", vec2(66.0, 22.0))
-                                            .clicked();
-                                        if sharp_button(ui, "CANCEL", false, vec2(60.0, 22.0))
-                                            .clicked()
-                                        {
-                                            self.adding_folder = false;
-                                            self.new_folder_name.clear();
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("sidebar_sub_scroll", self.main_tab as u8))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                match self.main_tab {
+                                    MainTab::Home => {
+                                        sidebar_section_header(ui, "OVERVIEW");
+                                        let _ = sidebar_sub_item(
+                                            ui,
+                                            WispIcon::House,
+                                            "Dashboard",
+                                            true,
+                                            None,
+                                            false,
+                                        );
+                                        ui.add_space(2.0);
+                                        let all_cnt = self.clips.len().to_string();
+                                        if sidebar_sub_item(
+                                            ui,
+                                            WispIcon::Film,
+                                            "All clips",
+                                            false,
+                                            Some(all_cnt.as_str()),
+                                            false,
+                                        ) {
+                                            self.main_tab = MainTab::Library;
+                                            self.media_sub_tab = MediaSubTab::Clips;
+                                            self.library_filter = LibraryFilter::All;
+                                            self.refresh_clips();
                                         }
-                                        c
-                                    })
-                                    .inner;
-                                if enter || create_clicked {
-                                    let candidate = self.new_folder_name.trim().to_string();
-                                    if let Some(fid) = self.library_meta.create_folder(&candidate) {
-                                        self.save_library_meta();
-                                        self.adding_folder = false;
-                                        self.new_folder_name.clear();
-                                        self.media_sub_tab = MediaSubTab::Clips;
-                                        self.library_filter = LibraryFilter::Folder(fid);
-                                        self.show_info_toast("Folder Created", &candidate);
-                                    } else if !candidate.is_empty() {
-                                        self.show_error_toast(
+                                        ui.add_space(2.0);
+                                        let shot_cnt = self.screenshots.len().to_string();
+                                        if sidebar_sub_item(
+                                            ui,
+                                            WispIcon::Image,
+                                            "Screenshots",
+                                            false,
+                                            Some(shot_cnt.as_str()),
+                                            false,
+                                        ) {
+                                            self.main_tab = MainTab::Library;
+                                            self.media_sub_tab = MediaSubTab::Screenshots;
+                                            self.refresh_clips();
+                                        }
+
+                                        ui.add_space(8.0);
+                                        sidebar_section_header(ui, "QUICK SETTINGS");
+                                        for (tab, icon, label) in [
+                                            (
+                                                SettingsTab::Quality,
+                                                WispIcon::Sliders,
+                                                "Quality & Codec",
+                                            ),
+                                            (SettingsTab::Audio, WispIcon::Mic, "Audio & Mic"),
+                                            (SettingsTab::Keybinds, WispIcon::Terminal, "Keybinds"),
+                                            (
+                                                SettingsTab::Storage,
+                                                WispIcon::Archive,
+                                                "Storage & Buffer",
+                                            ),
+                                            (
+                                                SettingsTab::Diagnostics,
+                                                WispIcon::ShieldCheck,
+                                                "Diagnostics & Logs",
+                                            ),
+                                        ] {
+                                            if sidebar_sub_item(ui, icon, label, false, None, false)
+                                            {
+                                                self.main_tab = MainTab::Settings;
+                                                self.settings_tab = tab;
+                                                if tab == SettingsTab::Diagnostics {
+                                                    self.trigger_refresh_log_tail(ui.ctx());
+                                                }
+                                            }
+                                            ui.add_space(2.0);
+                                        }
+                                    }
+                                    MainTab::Library => {
+                                        let now = SystemTime::now();
+                                        let all_n = self.clips.len();
+                                        let today_n = self
+                                            .clips
+                                            .iter()
+                                            .filter(|c| {
+                                                LibraryFilter::Today.matches(
+                                                    c,
+                                                    now,
+                                                    &self.library_meta,
+                                                )
+                                            })
+                                            .count();
+                                        let week_n = self
+                                            .clips
+                                            .iter()
+                                            .filter(|c| {
+                                                LibraryFilter::ThisWeek.matches(
+                                                    c,
+                                                    now,
+                                                    &self.library_meta,
+                                                )
+                                            })
+                                            .count();
+                                        let fav_n = self
+                                            .clips
+                                            .iter()
+                                            .filter(|c| {
+                                                LibraryFilter::Favourites.matches(
+                                                    c,
+                                                    now,
+                                                    &self.library_meta,
+                                                )
+                                            })
+                                            .count();
+                                        let edited_n = self
+                                            .clips
+                                            .iter()
+                                            .filter(|c| {
+                                                LibraryFilter::Edited.matches(
+                                                    c,
+                                                    now,
+                                                    &self.library_meta,
+                                                )
+                                            })
+                                            .count();
+                                        let shots_n = self.screenshots.len();
+                                        let ui_theme = active_theme(ui.ctx());
+
+                                        sidebar_section_header(ui, "CLIPS");
+                                        for (filter, icon, tint, label, count) in [
+                                            (
+                                                LibraryFilter::All,
+                                                WispIcon::Film,
+                                                None,
+                                                "All clips",
+                                                all_n,
+                                            ),
+                                            (
+                                                LibraryFilter::Today,
+                                                WispIcon::Clock,
+                                                None,
+                                                "Today",
+                                                today_n,
+                                            ),
+                                            (
+                                                LibraryFilter::ThisWeek,
+                                                WispIcon::Clock,
+                                                None,
+                                                "This week",
+                                                week_n,
+                                            ),
+                                            (
+                                                LibraryFilter::Favourites,
+                                                WispIcon::StarFilled,
+                                                Some(ui_theme.icon_warning),
+                                                "Favourites",
+                                                fav_n,
+                                            ),
+                                            (
+                                                LibraryFilter::Edited,
+                                                WispIcon::Scissors,
+                                                None,
+                                                "Edited",
+                                                edited_n,
+                                            ),
+                                        ] {
+                                            let cnt_str = count.to_string();
+                                            let active = self.media_sub_tab == MediaSubTab::Clips
+                                                && self.library_filter == filter;
+                                            if paint_sidebar_row(
+                                                ui,
+                                                SidebarRowStyle::Sub,
+                                                Some(icon),
+                                                tint,
+                                                label,
+                                                active,
+                                                Some(cnt_str.as_str()),
+                                                SidebarPill::None,
+                                            ) {
+                                                self.media_sub_tab = MediaSubTab::Clips;
+                                                self.library_filter = filter;
+                                                self.confirm_delete_clip = None;
+                                                self.renaming_folder = None;
+                                            }
+                                            ui.add_space(2.0);
+                                        }
+
+                                        let mut detected_games: Vec<(String, usize)> = Vec::new();
+                                        for clip in &self.clips {
+                                            let Some(game) = self
+                                                .library_meta
+                                                .clip_meta(&clip.name)
+                                                .and_then(|m| m.game.as_deref())
+                                            else {
+                                                continue;
+                                            };
+                                            if let Some((_, count)) = detected_games
+                                                .iter_mut()
+                                                .find(|(name, _)| name.eq_ignore_ascii_case(game))
+                                            {
+                                                *count += 1;
+                                            } else {
+                                                detected_games.push((game.to_string(), 1));
+                                            }
+                                        }
+                                        detected_games.sort_by(|a, b| {
+                                            a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())
+                                        });
+                                        if !detected_games.is_empty() {
+                                            ui.add_space(8.0);
+                                            sidebar_section_header(ui, "Games");
+                                            for (game, count) in detected_games {
+                                                let filter = LibraryFilter::Game(game.clone());
+                                                let cnt_str = count.to_string();
+                                                let active = self.media_sub_tab
+                                                    == MediaSubTab::Clips
+                                                    && self.library_filter == filter;
+                                                if paint_sidebar_game_row(
+                                                    ui,
+                                                    &game,
+                                                    active,
+                                                    Some(cnt_str.as_str()),
+                                                ) {
+                                                    self.media_sub_tab = MediaSubTab::Clips;
+                                                    self.library_filter = filter;
+                                                    self.confirm_delete_clip = None;
+                                                    self.renaming_folder = None;
+                                                }
+                                                ui.add_space(2.0);
+                                            }
+                                        }
+
+                                        if sidebar_sub_item(
+                                            ui,
+                                            WispIcon::Cloud,
+                                            "Cloud",
+                                            self.media_sub_tab == MediaSubTab::CloudTbd,
+                                            None,
+                                            true,
+                                        ) {
+                                            self.media_sub_tab = MediaSubTab::CloudTbd;
+                                            self.confirm_delete_clip = None;
+                                        }
+                                        ui.add_space(2.0);
+
+                                        let shots_str = shots_n.to_string();
+                                        if sidebar_sub_item(
+                                            ui,
+                                            WispIcon::Image,
+                                            "Screenshots",
+                                            self.media_sub_tab == MediaSubTab::Screenshots,
+                                            Some(shots_str.as_str()),
+                                            false,
+                                        ) {
+                                            self.media_sub_tab = MediaSubTab::Screenshots;
+                                            self.confirm_delete_clip = None;
+                                        }
+                                        ui.add_space(2.0);
+                                        ui.add_space(8.0);
+                                        sidebar_section_header(ui, "CREATE");
+                                        if sidebar_sub_item(
+                                            ui,
+                                            WispIcon::Scissors,
+                                            "Clip Editor",
+                                            self.media_sub_tab == MediaSubTab::EditorTbd,
+                                            None,
+                                            true,
+                                        ) {
+                                            self.media_sub_tab = MediaSubTab::EditorTbd;
+                                        }
+                                        ui.add_space(2.0);
+                                        if sidebar_sub_item(
+                                            ui,
+                                            WispIcon::Clapperboard,
+                                            "Montages",
+                                            self.media_sub_tab == MediaSubTab::MontagesTbd,
+                                            None,
+                                            true,
+                                        ) {
+                                            self.media_sub_tab = MediaSubTab::MontagesTbd;
+                                        }
+
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("FOLDERS")
+                                                    .font(FontId::monospace(9.5))
+                                                    .strong()
+                                                    .color(TEXT_LABEL),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    let add_resp = icon_only_button(
+                                                        ui,
+                                                        if self.adding_folder {
+                                                            WispIcon::Close
+                                                        } else {
+                                                            WispIcon::FolderPlus
+                                                        },
+                                                        12.0,
+                                                        if self.adding_folder {
+                                                            ui_theme.icon_warning
+                                                        } else {
+                                                            ui_theme.icon_accent
+                                                        },
+                                                        false,
+                                                        vec2(22.0, 20.0),
+                                                    )
+                                                    .on_hover_text("Create a custom clip folder");
+                                                    if add_resp.clicked() {
+                                                        self.adding_folder = !self.adding_folder;
+                                                        self.new_folder_name.clear();
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        if self.adding_folder {
+                                            let edit = ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.new_folder_name,
+                                                )
+                                                .hint_text("Folder name...")
+                                                .font(FontId::monospace(10.5))
+                                                .desired_width(ui.available_width()),
+                                            );
+                                            ui.add_space(3.0);
+                                            let enter = edit.lost_focus()
+                                                && ui.input(|i| i.key_pressed(Key::Enter));
+                                            let create_clicked = ui
+                                                .horizontal(|ui| {
+                                                    let c = primary_mini_button(
+                                                        ui,
+                                                        "CREATE",
+                                                        vec2(66.0, 22.0),
+                                                    )
+                                                    .clicked();
+                                                    if sharp_button(
+                                                        ui,
+                                                        "CANCEL",
+                                                        false,
+                                                        vec2(60.0, 22.0),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.adding_folder = false;
+                                                        self.new_folder_name.clear();
+                                                    }
+                                                    c
+                                                })
+                                                .inner;
+                                            if enter || create_clicked {
+                                                let candidate =
+                                                    self.new_folder_name.trim().to_string();
+                                                if let Some(fid) =
+                                                    self.library_meta.create_folder(&candidate)
+                                                {
+                                                    self.save_library_meta();
+                                                    self.adding_folder = false;
+                                                    self.new_folder_name.clear();
+                                                    self.media_sub_tab = MediaSubTab::Clips;
+                                                    self.library_filter =
+                                                        LibraryFilter::Folder(fid);
+                                                    self.show_info_toast(
+                                                        "Folder Created",
+                                                        &candidate,
+                                                    );
+                                                } else if !candidate.is_empty() {
+                                                    self.show_error_toast(
                                             "Folder Exists",
                                             &format!(
                                                 "A folder named \"{candidate}\" already exists."
                                             ),
                                         );
+                                                }
+                                            }
+                                            ui.add_space(4.0);
+                                        }
+
+                                        if self.library_meta.folders.is_empty() {
+                                            ui.label(
+                                                RichText::new("Click + to add custom folders")
+                                                    .font(FontId::monospace(9.5))
+                                                    .color(TEXT_LABEL),
+                                            );
+                                        } else {
+                                            let folders_snapshot: Vec<(String, String, usize)> =
+                                                self.library_meta
+                                                    .folders
+                                                    .iter()
+                                                    .map(|f| {
+                                                        let cnt = self
+                                                            .clips
+                                                            .iter()
+                                                            .filter(|c| {
+                                                                self.library_meta
+                                                                    .clip_in_folder(&f.id, &c.name)
+                                                            })
+                                                            .count();
+                                                        (f.id.clone(), f.name.clone(), cnt)
+                                                    })
+                                                    .collect();
+                                            for (fid, fname, cnt) in folders_snapshot {
+                                                let cnt_str = cnt.to_string();
+                                                let target_filter =
+                                                    LibraryFilter::Folder(fid.clone());
+                                                let active = self.media_sub_tab
+                                                    == MediaSubTab::Clips
+                                                    && self.library_filter == target_filter;
+                                                if sidebar_sub_item(
+                                                    ui,
+                                                    WispIcon::Folder,
+                                                    &fname,
+                                                    active,
+                                                    Some(cnt_str.as_str()),
+                                                    false,
+                                                ) {
+                                                    self.media_sub_tab = MediaSubTab::Clips;
+                                                    self.library_filter = target_filter;
+                                                    self.confirm_delete_clip = None;
+                                                    self.renaming_folder = None;
+                                                }
+                                                ui.add_space(2.0);
+                                            }
+                                        }
+                                    }
+                                    MainTab::Settings => {
+                                        sidebar_section_header(ui, "COMPANIONS");
+                                        if sidebar_sub_item(
+                                            ui,
+                                            WispIcon::Sliders,
+                                            "Extensions",
+                                            self.settings_tab == SettingsTab::Extensions,
+                                            None,
+                                            false,
+                                        ) {
+                                            self.settings_tab = SettingsTab::Extensions;
+                                        }
+                                        ui.add_space(8.0);
+                                        sidebar_section_header(ui, "RECORDING");
+                                        for (tab, icon, label, is_tbd) in [
+                                            (
+                                                SettingsTab::Quality,
+                                                WispIcon::Sliders,
+                                                "Quality",
+                                                false,
+                                            ),
+                                            (SettingsTab::Audio, WispIcon::Mic, "Audio", false),
+                                            (
+                                                SettingsTab::Keybinds,
+                                                WispIcon::Terminal,
+                                                "Keybinds",
+                                                false,
+                                            ),
+                                            (SettingsTab::Games, WispIcon::Video, "Games", true),
+                                            (
+                                                SettingsTab::AutoClips,
+                                                WispIcon::Zap,
+                                                "Auto-clips",
+                                                false,
+                                            ),
+                                        ] {
+                                            let active = self.settings_tab == tab;
+                                            if sidebar_sub_item(
+                                                ui, icon, label, active, None, is_tbd,
+                                            ) {
+                                                self.settings_tab = tab;
+                                            }
+                                            ui.add_space(2.0);
+                                        }
+
+                                        ui.add_space(8.0);
+                                        sidebar_section_header(ui, "STORAGE");
+                                        if sidebar_sub_item(
+                                            ui,
+                                            WispIcon::Archive,
+                                            "Storage & Buffer",
+                                            self.settings_tab == SettingsTab::Storage,
+                                            None,
+                                            false,
+                                        ) {
+                                            self.settings_tab = SettingsTab::Storage;
+                                        }
+
+                                        ui.add_space(8.0);
+                                        sidebar_section_header(ui, "APP SETTINGS");
+                                        let app_upd_dot =
+                                            self.handle.updater().has_available_update();
+                                        for (tab, icon, label) in [
+                                            (
+                                                SettingsTab::AppSettings,
+                                                WispIcon::Monitor,
+                                                "App Settings",
+                                            ),
+                                            (
+                                                SettingsTab::Diagnostics,
+                                                WispIcon::ShieldCheck,
+                                                "Diagnostics & Logs",
+                                            ),
+                                        ] {
+                                            let active = self.settings_tab == tab;
+                                            let pill =
+                                                if tab == SettingsTab::AppSettings && app_upd_dot {
+                                                    SidebarPill::UpdateDot
+                                                } else {
+                                                    SidebarPill::None
+                                                };
+                                            if paint_sidebar_row(
+                                                ui,
+                                                SidebarRowStyle::Sub,
+                                                Some(icon),
+                                                None,
+                                                label,
+                                                active,
+                                                None,
+                                                pill,
+                                            ) {
+                                                self.settings_tab = tab;
+                                                if tab == SettingsTab::Diagnostics {
+                                                    self.trigger_refresh_log_tail(ui.ctx());
+                                                }
+                                            }
+                                            ui.add_space(2.0);
+                                        }
                                     }
                                 }
-                                ui.add_space(4.0);
-                            }
-
-                            if self.library_meta.folders.is_empty() {
-                                ui.label(
-                                    RichText::new("Click + to add custom folders")
-                                        .font(FontId::monospace(9.5))
-                                        .color(TEXT_LABEL),
-                                );
-                            } else {
-                                let folders_snapshot: Vec<(String, String, usize)> = self
-                                    .library_meta
-                                    .folders
-                                    .iter()
-                                    .map(|f| {
-                                        let cnt = self
-                                            .clips
-                                            .iter()
-                                            .filter(|c| {
-                                                self.library_meta.clip_in_folder(&f.id, &c.name)
-                                            })
-                                            .count();
-                                        (f.id.clone(), f.name.clone(), cnt)
-                                    })
-                                    .collect();
-                                for (fid, fname, cnt) in folders_snapshot {
-                                    let cnt_str = cnt.to_string();
-                                    let target_filter = LibraryFilter::Folder(fid.clone());
-                                    let active = self.media_sub_tab == MediaSubTab::Clips
-                                        && self.library_filter == target_filter;
-                                    if sidebar_sub_item(
-                                        ui,
-                                        WispIcon::Folder,
-                                        &fname,
-                                        active,
-                                        Some(cnt_str.as_str()),
-                                        false,
-                                    ) {
-                                        self.media_sub_tab = MediaSubTab::Clips;
-                                        self.library_filter = target_filter;
-                                        self.confirm_delete_clip = None;
-                                        self.renaming_folder = None;
-                                    }
-                                    ui.add_space(2.0);
-                                }
-                            }
-                        }
-                        MainTab::Settings => {
-                            sidebar_section_header(ui, "COMPANIONS");
-                            if sidebar_sub_item(
-                                ui,
-                                WispIcon::Sliders,
-                                "Extensions",
-                                self.settings_tab == SettingsTab::Extensions,
-                                None,
-                                false,
-                            ) {
-                                self.settings_tab = SettingsTab::Extensions;
-                            }
-                            ui.add_space(8.0);
-                            sidebar_section_header(ui, "RECORDING");
-                            for (tab, icon, label, is_tbd) in [
-                                (SettingsTab::Quality, WispIcon::Sliders, "Quality", false),
-                                (SettingsTab::Audio, WispIcon::Mic, "Audio", false),
-                                (SettingsTab::Keybinds, WispIcon::Terminal, "Keybinds", false),
-                                (SettingsTab::Games, WispIcon::Video, "Games", true),
-                                (SettingsTab::AutoClips, WispIcon::Zap, "Auto-clips", false),
-                            ] {
-                                let active = self.settings_tab == tab;
-                                if sidebar_sub_item(ui, icon, label, active, None, is_tbd) {
-                                    self.settings_tab = tab;
-                                }
-                                ui.add_space(2.0);
-                            }
-
-                            ui.add_space(8.0);
-                            sidebar_section_header(ui, "STORAGE");
-                            if sidebar_sub_item(
-                                ui,
-                                WispIcon::Archive,
-                                "Storage & Buffer",
-                                self.settings_tab == SettingsTab::Storage,
-                                None,
-                                false,
-                            ) {
-                                self.settings_tab = SettingsTab::Storage;
-                            }
-
-                            ui.add_space(8.0);
-                            sidebar_section_header(ui, "APP SETTINGS");
-                            let app_upd_dot = self.handle.updater().has_available_update();
-                            for (tab, icon, label) in [
-                                (SettingsTab::AppSettings, WispIcon::Monitor, "App Settings"),
-                                (
-                                    SettingsTab::Diagnostics,
-                                    WispIcon::ShieldCheck,
-                                    "Diagnostics & Logs",
-                                ),
-                            ] {
-                                let active = self.settings_tab == tab;
-                                let pill = if tab == SettingsTab::AppSettings && app_upd_dot {
-                                    SidebarPill::UpdateDot
-                                } else {
-                                    SidebarPill::None
-                                };
-                                if paint_sidebar_row(
-                                    ui,
-                                    SidebarRowStyle::Sub,
-                                    Some(icon),
-                                    None,
-                                    label,
-                                    active,
-                                    None,
-                                    pill,
-                                ) {
-                                    self.settings_tab = tab;
-                                    if tab == SettingsTab::Diagnostics {
-                                        self.trigger_refresh_log_tail(ui.ctx());
-                                    }
-                                }
-                                ui.add_space(2.0);
-                            }
-                        }
+                                ui.add_space(6.0);
+                            });
                     });
-
-                // Bottom-pinned SHOW OVERLAY trigger + clickable update indicator when active
-                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    let w = ui.available_width();
-                    if icon_sharp_button(
-                        ui,
-                        WispIcon::Monitor,
-                        "SHOW OVERLAY",
-                        false,
-                        vec2(w, 30.0),
-                    )
-                    .on_hover_text(format_label_with_keybind(
-                        "Show lightweight floating HUD",
-                        &self.handle.config().overlay_hotkey,
-                    ))
-                    .clicked()
-                    {
-                        (self.callbacks.on_show_overlay)();
-                    }
-
-                    if show_sidebar_update {
-                        ui.add_space(8.0);
-                        let (title, version_lbl, is_ready, border_col, bg_col, title_col) =
-                            match &upd_snap.phase {
-                                UpdaterPhase::ReadyToRestart { version } => (
-                                    "Restart to update".to_string(),
-                                    format!("v{version}"),
-                                    true,
-                                    EMERALD_BORDER,
-                                    EMERALD_BG,
-                                    EMERALD,
-                                ),
-                                UpdaterPhase::UpdateAvailable => {
-                                    let ver = upd_snap
-                                        .release
-                                        .as_ref()
-                                        .map(|r| format!("v{}", r.version))
-                                        .unwrap_or_default();
-                                    (
-                                        "Update available".to_string(),
-                                        ver,
-                                        false,
-                                        INDIGO_BORDER,
-                                        INDIGO_TINT,
-                                        TEXT_WHITE,
-                                    )
-                                }
-                                UpdaterPhase::Downloading {
-                                    version,
-                                    bytes_downloaded,
-                                    ..
-                                } => {
-                                    let lbl = match upd_snap.download_progress_pct() {
-                                        Some(pct) => format!("Downloading {pct}%"),
-                                        None => format!(
-                                            "Downloading {}",
-                                            format_update_bytes(*bytes_downloaded)
-                                        ),
-                                    };
-                                    (
-                                        lbl,
-                                        format!("v{version}"),
-                                        false,
-                                        INDIGO_BORDER,
-                                        INDIGO_TINT,
-                                        TEXT_WHITE,
-                                    )
-                                }
-                                UpdaterPhase::Verifying { version } => (
-                                    "Verifying update".to_string(),
-                                    format!("v{version}"),
-                                    false,
-                                    EMERALD_BORDER,
-                                    EMERALD_BG,
-                                    EMERALD,
-                                ),
-                                UpdaterPhase::Installing { version } => (
-                                    "Installing update".to_string(),
-                                    format!("v{version}"),
-                                    false,
-                                    EMERALD_BORDER,
-                                    EMERALD_BG,
-                                    EMERALD,
-                                ),
-                                _ => (
-                                    String::new(),
-                                    String::new(),
-                                    false,
-                                    BORDER_GRID,
-                                    BG_CELL,
-                                    TEXT_WHITE,
-                                ),
-                            };
-
-                        let card_h = 44.0;
-                        let (rect, resp) = ui.allocate_exact_size(vec2(w, card_h), Sense::click());
-                        let fill = if resp.hovered() {
-                            bg_col.linear_multiply(1.18)
-                        } else {
-                            bg_col
-                        };
-                        ui.painter().rect(
-                            rect,
-                            CornerRadius::same(4),
-                            fill,
-                            Stroke::new(1.0_f32, border_col),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            pos2(rect.left() + 10.0, rect.top() + 8.0),
-                            egui::Align2::LEFT_TOP,
-                            &title,
-                            FontId::proportional(11.5),
-                            title_col,
-                        );
-                        let ver_galley = ui.painter().layout(
-                            version_lbl.clone(),
-                            FontId::monospace(10.0),
-                            TEXT_SECONDARY,
-                            (w - 20.0).max(40.0),
-                        );
-                        ui.painter().galley(
-                            pos2(rect.left() + 10.0, rect.top() + 25.0),
-                            ver_galley,
-                            TEXT_SECONDARY,
-                        );
-                        let hover_tip = if is_ready {
-                            format!("Apply {version_lbl} and relaunch Wisp")
-                        } else {
-                            format!("Open App Settings to update ({version_lbl})")
-                        };
-                        if resp.on_hover_text(hover_tip).clicked() {
-                            if is_ready {
-                                if let Err(err) = (self.callbacks.on_start_update_download)() {
-                                    self.main_tab = MainTab::Settings;
-                                    self.settings_tab = SettingsTab::AppSettings;
-                                    self.show_error_toast("Update Failed", &err);
-                                }
-                            } else {
-                                self.main_tab = MainTab::Settings;
-                                self.settings_tab = SettingsTab::AppSettings;
-                            }
-                        }
-                    }
-                });
             });
-
-        // ── Right Telemetry & Live Signal Rail (collapse/expand handle sits directly on the rail) ─
-        if show_rail {
-            let mut collapse_rail = false;
-            egui::SidePanel::right("obs_right_rail")
-                .exact_width(268.0)
-                .resizable(false)
-                .frame(
-                    Frame::NONE
-                        .fill(BG_OBSIDIAN)
-                        .inner_margin(Margin::symmetric(14, 14)),
-                )
-                .show(ctx, |ui| {
-                    let r = ui.max_rect();
-                    ui.painter().line_segment(
-                        [
-                            pos2(r.left() - 14.0, r.top() - 14.0),
-                            pos2(r.left() - 14.0, r.bottom() + 14.0),
-                        ],
-                        Stroke::new(1.0_f32, BORDER_GRID),
-                    );
-                    egui::ScrollArea::vertical()
-                        .id_salt("rail_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            collapse_rail = self.render_right_rail(ui, status, can_show_rail);
-                        });
-                });
-            if collapse_rail {
-                if in_focus_canvas {
-                    self.right_rail_pinned_in_focus = false;
-                } else {
-                    self.right_rail_hidden_in_normal = true;
-                }
-            }
-        } else if can_show_rail {
-            let mut expand_rail = false;
-            egui::SidePanel::right("obs_right_rail_collapsed")
-                .exact_width(34.0)
-                .resizable(false)
-                .frame(
-                    Frame::NONE
-                        .fill(BG_OBSIDIAN)
-                        .inner_margin(Margin::symmetric(5, 10)),
-                )
-                .show(ctx, |ui| {
-                    let r = ui.max_rect();
-                    ui.painter().line_segment(
-                        [
-                            pos2(r.left() - 5.0, r.top() - 10.0),
-                            pos2(r.left() - 5.0, r.bottom() + 10.0),
-                        ],
-                        Stroke::new(1.0_f32, BORDER_GRID),
-                    );
-                    let rail_tip = format!(
-                        "Buffer {} / {} ({:.1} MB) · CPU {:.1}% · RAM {:.0}M · VRAM {:.0}M\nClick to expand Buffer sidebar",
-                        format_mm_ss(status.buffered_secs as u16),
-                        format_mm_ss(status.target_lookback_secs),
-                        status.buffer_mb,
-                        status.cpu_pct,
-                        status.ram_mb,
-                        status.vram_mb,
-                    );
-                    let rail_fg = if status.replay_buffering {
-                        EMERALD
-                    } else {
-                        TEXT_SECONDARY
-                    };
-                    ui.vertical_centered(|ui| {
-                        if ui
-                            .add_sized(
-                                vec2(24.0, 26.0),
-                                egui::Button::new(
-                                    RichText::new("◀")
-                                        .font(FontId::monospace(9.5))
-                                        .strong()
-                                        .color(rail_fg),
-                                )
-                                .fill(BG_CELL)
-                                .stroke(Stroke::new(1.0_f32, BORDER_GRID))
-                                .corner_radius(CornerRadius::same(4)),
-                            )
-                            .on_hover_text(rail_tip)
-                            .clicked()
-                        {
-                            expand_rail = true;
-                        }
-                    });
-                });
-            if expand_rail {
-                if in_focus_canvas {
-                    self.right_rail_pinned_in_focus = true;
-                } else {
-                    self.right_rail_hidden_in_normal = false;
-                }
-            }
-        }
 
         // ── Main Content Canvas (with architectural dot grid, zero inline banner clutter) ──
         // Keep padding INSIDE `main_scroll` so the floating scrollbar sits flush at the outer
@@ -3223,9 +3041,7 @@ impl ControlApp {
                                 .inner_margin(Margin::symmetric(18, 14))
                                 .show(ui, |ui| {
                                     match self.main_tab {
-                                        MainTab::Home => {
-                                            self.render_home_tab(ui, status, is_running)
-                                        }
+                                        MainTab::Home => self.render_home_tab(ui, status),
                                         MainTab::Library => self.render_clips_tab(ui),
                                         MainTab::Settings => match self.settings_tab {
                                             SettingsTab::Extensions => {
@@ -3279,6 +3095,155 @@ impl ControlApp {
                 Stroke::new(1.0_f32, Color32::from_rgb(46, 46, 62)),
                 egui::StrokeKind::Inside,
             );
+        }
+    }
+
+    fn render_sidebar_footer(&mut self, ui: &mut egui::Ui, status: &EngineStatus) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let w = ui.available_width();
+        ui.add_space(4.0);
+
+        self.render_sidebar_buffer_dock(ui, status);
+
+        let upd_snap = self.handle.updater();
+        let show_sidebar_update = matches!(
+            upd_snap.phase,
+            UpdaterPhase::UpdateAvailable
+                | UpdaterPhase::ReadyToRestart { .. }
+                | UpdaterPhase::Downloading { .. }
+                | UpdaterPhase::Verifying { .. }
+                | UpdaterPhase::Installing { .. }
+        );
+        if show_sidebar_update {
+            ui.add_space(8.0);
+            let (title, version_lbl, is_ready, border_col, bg_col, title_col) = match &upd_snap
+                .phase
+            {
+                UpdaterPhase::ReadyToRestart { version } => (
+                    "Restart to update".to_string(),
+                    format!("v{version}"),
+                    true,
+                    EMERALD_BORDER,
+                    EMERALD_BG,
+                    EMERALD,
+                ),
+                UpdaterPhase::UpdateAvailable => {
+                    let ver = upd_snap
+                        .release
+                        .as_ref()
+                        .map(|r| format!("v{}", r.version))
+                        .unwrap_or_default();
+                    (
+                        "Update available".to_string(),
+                        ver,
+                        false,
+                        INDIGO_BORDER,
+                        INDIGO_TINT,
+                        TEXT_WHITE,
+                    )
+                }
+                UpdaterPhase::Downloading {
+                    version,
+                    bytes_downloaded,
+                    ..
+                } => {
+                    let lbl = match upd_snap.download_progress_pct() {
+                        Some(pct) => format!("Downloading {pct}%"),
+                        None => format!("Downloading {}", format_update_bytes(*bytes_downloaded)),
+                    };
+                    (
+                        lbl,
+                        format!("v{version}"),
+                        false,
+                        INDIGO_BORDER,
+                        INDIGO_TINT,
+                        TEXT_WHITE,
+                    )
+                }
+                UpdaterPhase::Verifying { version } => (
+                    "Verifying update".to_string(),
+                    format!("v{version}"),
+                    false,
+                    EMERALD_BORDER,
+                    EMERALD_BG,
+                    EMERALD,
+                ),
+                UpdaterPhase::Installing { version } => (
+                    "Installing update".to_string(),
+                    format!("v{version}"),
+                    false,
+                    EMERALD_BORDER,
+                    EMERALD_BG,
+                    EMERALD,
+                ),
+                _ => (
+                    String::new(),
+                    String::new(),
+                    false,
+                    BORDER_GRID,
+                    BG_CELL,
+                    TEXT_WHITE,
+                ),
+            };
+
+            let card_h = 42.0;
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, card_h), Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let fill = if resp.hovered() {
+                bg_col.linear_multiply(1.18)
+            } else {
+                bg_col
+            };
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(4),
+                fill,
+                Stroke::new(1.0_f32, border_col),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                pos2(rect.left() + 10.0, rect.top() + 7.0),
+                egui::Align2::LEFT_TOP,
+                &title,
+                FontId::proportional(11.5),
+                title_col,
+            );
+            let ver_galley = ui.painter().layout(
+                version_lbl.clone(),
+                FontId::monospace(10.0),
+                TEXT_SECONDARY,
+                (w - 20.0).max(40.0),
+            );
+            ui.painter().galley(
+                pos2(rect.left() + 10.0, rect.top() + 23.0),
+                ver_galley,
+                TEXT_SECONDARY,
+            );
+            let hover_tip = if is_ready {
+                format!("Apply {version_lbl} and relaunch Wisp")
+            } else {
+                format!("Open App Settings to update ({version_lbl})")
+            };
+            if resp.on_hover_text(hover_tip).clicked() {
+                if is_ready {
+                    if let Err(err) = (self.callbacks.on_start_update_download)() {
+                        self.main_tab = MainTab::Settings;
+                        self.settings_tab = SettingsTab::AppSettings;
+                        self.show_error_toast("Update Failed", &err);
+                    }
+                } else {
+                    self.main_tab = MainTab::Settings;
+                    self.settings_tab = SettingsTab::AppSettings;
+                }
+            }
+            ui.add_space(8.0);
+        } else {
+            ui.add_space(8.0);
+        }
+
+        let overlay_hotkey = self.handle.config().overlay_hotkey.clone();
+        if paint_sidebar_overlay_button(ui, w, &overlay_hotkey) {
+            (self.callbacks.on_show_overlay)();
         }
     }
 }
@@ -3695,41 +3660,6 @@ fn gain_reduction_meter_row(ui: &mut egui::Ui, label: &str, gr_db: f32, max_db: 
     });
 }
 
-fn rail_audio_meter(ui: &mut egui::Ui, title: &str, db: f32, active: bool, device: &str) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title)
-                .font(FontId::monospace(10.0))
-                .color(TEXT_SECONDARY),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let txt = if db <= -90.0 {
-                "—".to_string()
-            } else {
-                format!("{db:.0} dB")
-            };
-            ui.label(
-                RichText::new(txt)
-                    .font(FontId::monospace(10.0))
-                    .strong()
-                    .color(if db > -90.0 && active {
-                        EMERALD
-                    } else {
-                        TEXT_LABEL
-                    }),
-            );
-        });
-    });
-    ui.add_space(4.0);
-    segmented_audio_ticks(ui, db, active, 26, 7.0);
-    ui.add_space(3.0);
-    ui.label(
-        RichText::new(truncate_label(device, 30))
-            .font(FontId::monospace(9.5))
-            .color(TEXT_LABEL),
-    );
-}
-
 /// Strictly vertical KPI mini cell sized to its column width — never overflows horizontally!
 fn kpi_mini_cell(ui: &mut egui::Ui, label: &str, value: &str, bar_frac: f32) {
     Frame::NONE
@@ -3796,11 +3726,7 @@ fn render_spec_row(
     ui.add_space(bottom_gap);
 }
 
-fn spec_row(ui: &mut egui::Ui, key: &str, val: &str, val_color: Color32) {
-    render_spec_row(ui, key, val, val_color, false, Some(20), 4.0);
-}
-
-/// Full-width Settings key/value row without the narrow 20-char right-rail truncation.
+/// Full-width Settings key/value row without narrow truncation.
 fn wide_spec_row(ui: &mut egui::Ui, key: &str, val: &str, val_color: Color32) {
     render_spec_row(ui, key, val, val_color, true, None, 5.0);
 }
@@ -3992,20 +3918,65 @@ fn paint_card_size_badge(p: &egui::Painter, rect: Rect, size_txt: &str) {
     );
 }
 
-fn should_show_right_rail(
-    screen_w: f32,
-    focus_mode: bool,
-    pinned_in_focus: bool,
-    hidden_in_normal: bool,
-) -> bool {
-    if screen_w < 1040.0 {
-        return false;
+fn paint_sidebar_overlay_button(ui: &mut egui::Ui, width: f32, overlay_hotkey: &str) -> bool {
+    let theme = active_theme(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let hovered = resp.hovered();
+        p.rect(
+            rect,
+            CornerRadius::ZERO,
+            if hovered { BG_CELL_HOVER } else { BG_OBSIDIAN },
+            Stroke::new(
+                1.0_f32,
+                if hovered {
+                    theme.border_active
+                } else {
+                    BORDER_GRID
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let label = "Show overlay";
+        let font = FontId::proportional(12.0);
+        let text_color = if hovered {
+            TEXT_WHITE
+        } else {
+            theme.text_primary
+        };
+        let galley = p.layout_no_wrap(label.to_string(), font, text_color);
+        let icon_sz = 13.0;
+        let gap = 6.0;
+        let content_w = icon_sz + gap + galley.size().x;
+        let start_x = rect.center().x - content_w * 0.5;
+        paint_icon_centered(
+            p,
+            ui.ctx(),
+            pos2(start_x + icon_sz * 0.5, rect.center().y),
+            icon_sz,
+            WispIcon::Monitor,
+            if hovered {
+                theme.icon_on_accent
+            } else {
+                theme.icon_default
+            },
+        );
+        p.galley(
+            pos2(
+                start_x + icon_sz + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_color,
+        );
     }
-    if focus_mode {
-        pinned_in_focus
-    } else {
-        !hidden_in_normal
-    }
+    resp.on_hover_text(format_label_with_keybind(
+        "Show floating HUD",
+        overlay_hotkey,
+    ))
+    .clicked()
 }
 
 fn paint_update_progress_bar(ui: &mut egui::Ui, frac: f32) {
@@ -4390,6 +4361,68 @@ fn paint_sidebar_row(
                     );
                 }
             }
+        }
+    }
+
+    resp.clicked()
+}
+
+fn paint_sidebar_game_row(
+    ui: &mut egui::Ui,
+    game: &str,
+    active: bool,
+    badge: Option<&str>,
+) -> bool {
+    let w = ui.available_width().max(80.0);
+    let height = 26.0_f32;
+    let icon_sz = 15.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let (fill, stroke, txt_col) = if active {
+            (BG_CELL_HOVER, INDIGO_BORDER, TEXT_WHITE)
+        } else if hovered {
+            (BG_CELL, BORDER_GRID, TEXT_WHITE)
+        } else {
+            (Color32::TRANSPARENT, Color32::TRANSPARENT, TEXT_SECONDARY)
+        };
+        if fill != Color32::TRANSPARENT {
+            p.rect_filled(rect, CornerRadius::same(4), fill);
+        }
+        if stroke != Color32::TRANSPARENT {
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, stroke),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let icon_rect = Rect::from_center_size(
+            pos2(rect.left() + 10.0 + icon_sz * 0.5, rect.center().y),
+            vec2(icon_sz, icon_sz),
+        );
+        paint_game_icon(p, ui.ctx(), icon_rect, game);
+
+        p.text(
+            pos2(rect.left() + 10.0 + icon_sz + 8.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            game,
+            FontId::monospace(11.0),
+            txt_col,
+        );
+
+        if let Some(b) = badge {
+            p.text(
+                pos2(rect.right() - 10.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                b,
+                FontId::monospace(10.0),
+                if active { TEXT_WHITE } else { TEXT_LABEL },
+            );
         }
     }
 
@@ -5066,20 +5099,300 @@ mod tests {
     }
 
     #[test]
-    fn right_rail_auto_hides_on_focus_views_and_respects_user_overrides() {
-        // Below 1040px: always hidden regardless of mode or override.
-        assert!(!should_show_right_rail(980.0, false, true, false));
-        assert!(!should_show_right_rail(1039.0, true, true, false));
+    fn sidebar_buffer_helpers_format_clean_unslopped_copy_and_states() {
+        let mut status = EngineStatus {
+            state: EngineState::Running,
+            replay_buffering: true,
+            buffered_secs: 123.0,
+            target_lookback_secs: 120,
+            buffer_mb: 55.2,
+            buffer_ram_mb: 2.0,
+            buffer_disk_mb: 53.2,
+            buffer_storage: BufferStorageMode::DiskLowRam,
+            encoder_name: "Direct NVIDIA H.264 Encoder MFT".to_string(),
+            resolution: (1920, 1080),
+            target_fps: 160,
+            dropped_frames: 0,
+            system_audio_db: -96.0,
+            mic_audio_db: -59.0,
+            audio_device_name: "Speakers (HyperX Cloud II Wireless)".to_string(),
+            mic_device_name: "Microphone (HyperX Cloud II Wireless)".to_string(),
+            ..EngineStatus::default()
+        };
 
-        // Standard views (Home / Clips / Settings): open by default, collapsible by user.
-        assert!(should_show_right_rail(1280.0, false, false, false));
-        assert!(!should_show_right_rail(1280.0, false, false, true));
+        // Architectural status chip reflects live / off / init / err states cleanly.
+        assert_eq!(views::home::architectural_status_chip(&status).0, "LIVE");
+        status.replay_buffering = false;
+        assert_eq!(views::home::architectural_status_chip(&status).0, "OFF");
+        status.state = EngineState::Starting;
+        assert_eq!(views::home::architectural_status_chip(&status).0, "INIT");
+        status.state = EngineState::WaitingForTarget("Valorant".to_string());
+        assert_eq!(views::home::architectural_status_chip(&status).0, "WAIT");
+        status.state = EngineState::Error("encoder reset".to_string());
+        assert_eq!(views::home::architectural_status_chip(&status).0, "ERR");
+        status.state = EngineState::Running;
+        status.replay_buffering = true;
 
-        // Focus views (Replays MALD & Theater Mode): auto-hidden by default (+268 px canvas),
-        // expandable via titlebar live chip without affecting normal tabs.
-        assert!(!should_show_right_rail(1280.0, true, false, false));
-        assert!(should_show_right_rail(1280.0, true, true, false));
-        assert!(should_show_right_rail(1280.0, true, true, true));
+        // Heatmap & size distribution compute exact buckets and percentiles from real clips.
+        assert_eq!(views::home::weekday_mon0(2026, 12, 28), Some(0)); // Mon
+        assert_eq!(views::home::weekday_mon0(2026, 12, 30), Some(2)); // Wed
+        let now = SystemTime::now();
+        let sample_clips = vec![
+            ClipEntry {
+                path: PathBuf::from("wisp_20261230_211500_manual.mp4"),
+                name: "wisp_20261230_211500_manual.mp4".to_string(),
+                size_mb: 12.0,
+                modified: now,
+                bookmarks: Vec::new(),
+            },
+            ClipEntry {
+                path: PathBuf::from("wisp_20261230_214500_manual.mp4"),
+                name: "wisp_20261230_214500_manual.mp4".to_string(),
+                size_mb: 42.0,
+                modified: now,
+                bookmarks: Vec::new(),
+            },
+            ClipEntry {
+                path: PathBuf::from("wisp_20261228_090500_manual.mp4"),
+                name: "wisp_20261228_090500_manual.mp4".to_string(),
+                size_mb: 88.0,
+                modified: now,
+                bookmarks: Vec::new(),
+            },
+        ];
+        let hm = views::home::compute_clip_activity_heatmap(&sample_clips, now);
+        assert_eq!(hm[2][21], 2);
+        assert_eq!(hm[0][9], 1);
+        let dist = views::home::compute_clip_size_distribution(&sample_clips);
+        assert_eq!(dist.count, 3);
+        // p95 = 88 MB -> auto-scales to 10 MB buckets (0..160M+) instead of clamping at 80M+.
+        assert_eq!(dist.bucket_step_mb, 10);
+        assert_eq!(dist.buckets[1], 1); // 10-20 MB
+        assert_eq!(dist.buckets[4], 1); // 40-50 MB
+        assert_eq!(dist.buckets[8], 1); // 80-90 MB
+        assert!((dist.p50_mb - 42.0).abs() < 1e-6);
+        assert!((dist.total_mb - 142.0).abs() < 1e-6);
+
+        // Deduplicates codec suffix when encoder_name already mentions the active codec.
+        assert_eq!(
+            views::home::format_encoder_label(&status),
+            "Direct NVENC H.264"
+        );
+
+        // Pipeline details live cleanly in the hover tooltip with no `·` / `|` separators.
+        let tip = views::home::format_sidebar_pipeline_tooltip(&status);
+        assert!(tip.contains("Encoder: Direct NVENC H.264"));
+        assert!(tip.contains("Capture: 1920x1080 at 160 fps"));
+        assert!(tip.contains("Storage: Disk (2 MB RAM, 53 MB disk)"));
+        assert!(tip.contains("Dropped frames: 0"));
+        assert!(!tip.contains('·'));
+        assert!(!tip.contains('|'));
+
+        // Audio rows keep full device names in tooltips and crisp short readouts.
+        let sys = views::home::sidebar_system_audio_row(true, &status);
+        assert_eq!(sys.icon, WispIcon::VolumeHigh);
+        assert_eq!(sys.readout, "—");
+        assert!(sys.tooltip.contains("Speakers (HyperX Cloud II Wireless)"));
+        assert!(!sys.tooltip.contains('·'));
+
+        let sys_muted = views::home::sidebar_system_audio_row(false, &status);
+        assert_eq!(sys_muted.icon, WispIcon::VolumeOff);
+        assert_eq!(sys_muted.readout, "Muted");
+
+        let mic = views::home::sidebar_mic_audio_row(MicInputMode::AlwaysOn, &status);
+        assert_eq!(mic.icon, WispIcon::Mic);
+        assert_eq!(mic.readout, "-59 dB");
+        assert!(
+            mic.tooltip
+                .contains("Microphone (HyperX Cloud II Wireless)")
+        );
+        assert!(!mic.tooltip.contains('·'));
+
+        let mic_ptt = views::home::sidebar_mic_audio_row(MicInputMode::PushToTalk, &status);
+        assert_eq!(mic_ptt.readout, "PTT");
+        assert_eq!(mic_ptt.bar_frac, 0.0);
+
+        let mic_off = views::home::sidebar_mic_audio_row(MicInputMode::Off, &status);
+        assert_eq!(mic_off.icon, WispIcon::MicOff);
+        assert_eq!(mic_off.readout, "Off");
+    }
+
+    fn test_ui_callbacks() -> UiCallbacks {
+        UiCallbacks {
+            on_manual_save: Arc::new(|_| {}),
+            on_short_save: Arc::new(|_| {}),
+            on_screenshot: Arc::new(|_| {}),
+            on_bookmark: Arc::new(|_| {}),
+            on_shell_open: Arc::new(|_| {}),
+            on_reveal_in_explorer: Arc::new(|_| {}),
+            on_open_url: Arc::new(|_| {}),
+            on_list_audio_devices: Arc::new(|| (Vec::new(), Vec::new())),
+            on_list_running_audio_apps: Arc::new(Vec::new),
+            on_list_capture_sources: Arc::new(Vec::new),
+            on_list_monitors: Arc::new(Vec::new),
+            on_load_video_thumb: Arc::new(|_| None),
+            on_open_clip_player: Arc::new(|_, _| Err("unused in test".to_string())),
+            on_probe_duration: Arc::new(|_| Err("unused in test".to_string())),
+            on_trim_clip: Arc::new(|_, _, _, _| Err("unused in test".to_string())),
+            on_probe_clip_audio: Arc::new(|_| Err("unused in test".to_string())),
+            on_export_clip_remix: Arc::new(|_| Err("unused in test".to_string())),
+            on_copy_for_discord: Arc::new(|_, _, _| Err("unused in test".to_string())),
+            on_set_capture_excluded: Arc::new(|_| {}),
+            on_show_overlay: Arc::new(|| {}),
+            on_show_toast: Arc::new(|_| {}),
+            on_sync_toast_settings: Arc::new(|_, _, _, _, _| {}),
+            on_export_diagnostics: Arc::new(|| Err("unused in test".to_string())),
+            on_build_diagnostics_summary: Arc::new(String::new),
+            on_read_log_tail: Arc::new(String::new),
+            on_launch_companion: Arc::new(|_, _, _, _| {}),
+            on_check_updates: Arc::new(|_| {}),
+            on_start_update_download: Arc::new(|| Ok(())),
+            on_cancel_update_download: Arc::new(|| {}),
+            on_scan_vst3_plugins: Arc::new(|_| Ok(Vec::new())),
+            on_generate_control_token: Arc::new(|| Ok(String::new())),
+            on_account_snapshot: Arc::new(AccountAddonSnapshot::default),
+            on_account_sign_in: Arc::new(|| {}),
+            on_account_cancel_sign_in: Arc::new(|| {}),
+            on_account_refresh: Arc::new(|| {}),
+            on_account_sign_out: Arc::new(|| {}),
+            on_install_beta_addon: Arc::new(|| Ok(())),
+            log_file_path: PathBuf::new(),
+            ipc_poll_interval_ms: None,
+        }
+    }
+
+    #[test]
+    fn sidebar_footer_dock_is_compact_and_reclaims_full_main_viewer_width() {
+        let mut status = EngineStatus {
+            state: EngineState::Running,
+            replay_buffering: true,
+            buffered_secs: 123.0,
+            target_lookback_secs: 120,
+            buffer_mb: 55.2,
+            cpu_pct: 0.5,
+            ram_mb: 45.0,
+            vram_mb: 107.0,
+            mic_audio_db: -59.0,
+            ..EngineStatus::default()
+        };
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let handle = EngineHandle::new(
+            tx,
+            Arc::new(Mutex::new(status.clone())),
+            Arc::new(Mutex::new(AppConfig::default())),
+        );
+        let mut app = ControlApp::new(
+            handle,
+            test_ui_callbacks(),
+            InitialTab::Library,
+            Arc::new(Mutex::new(None)),
+            Arc::new(|| {}),
+        );
+
+        let ctx = egui::Context::default();
+        apply_obsidian_theme_preset(&ctx, UiThemePreset::Obsidian);
+
+        // Run two layout passes at default (1280x800) and minimum (920x580) window sizes so
+        // TopBottomPanel::show_inside settles its measured height cleanly.
+        for &(win_w, win_h) in &[(1280.0_f32, 800.0_f32), (920.0_f32, 580.0_f32)] {
+            let mut footer_rect = Rect::NOTHING;
+            let mut sidebar_rect = Rect::NOTHING;
+            let mut main_rect = Rect::NOTHING;
+            let mut right_rail_present = false;
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(win_w, win_h))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    app.render_app_window(ctx, &status, true);
+                    footer_rect =
+                        egui::panel::PanelState::load(ctx, egui::Id::new("obs_sidebar_footer"))
+                            .map(|s| s.rect)
+                            .unwrap_or(Rect::NOTHING);
+                    sidebar_rect = egui::panel::PanelState::load(ctx, egui::Id::new("obs_sidebar"))
+                        .map(|s| s.rect)
+                        .unwrap_or(Rect::NOTHING);
+                    right_rail_present =
+                        egui::panel::PanelState::load(ctx, egui::Id::new("obs_right_rail"))
+                            .is_some()
+                            || egui::panel::PanelState::load(
+                                ctx,
+                                egui::Id::new("obs_right_rail_collapsed"),
+                            )
+                            .is_some();
+                    main_rect = ctx.available_rect();
+                });
+            }
+
+            assert!(
+                !right_rail_present,
+                "right telemetry sidebar must be completely removed at {win_w}x{win_h}"
+            );
+            // Footer sits anchored at the bottom of the 214 px left sidebar with a compact height (< 195 px).
+            assert!(
+                footer_rect.height() > 140.0 && footer_rect.height() <= 195.0,
+                "expected compact footer height at {win_w}x{win_h}, got {}",
+                footer_rect.height()
+            );
+            assert!(
+                footer_rect.width() <= 214.0 && footer_rect.bottom() <= sidebar_rect.bottom() + 1.0,
+                "footer must stay inside left sidebar bounds, footer={footer_rect:?}, sidebar={sidebar_rect:?}"
+            );
+            // Sub-navigation above the footer retains ample vertical space even at min window height.
+            let sub_nav_avail_h = footer_rect.top() - (sidebar_rect.top() + 145.0);
+            assert!(
+                sub_nav_avail_h >= 180.0,
+                "expected >= 180 px sub-nav height above footer at {win_w}x{win_h}, got {sub_nav_avail_h}"
+            );
+            // Right telemetry sidebar is completely gone, giving the main viewer full remaining width.
+            assert!(
+                (main_rect.width() - (win_w - 214.0)).abs() <= 2.0,
+                "main viewer should span full width minus 214 px left sidebar at {win_w}x{win_h}, got {}",
+                main_rect.width()
+            );
+        }
+
+        // Verify active continuous recording adds only a slim strip without blowing up height.
+        status.is_recording = true;
+        status.recording_elapsed_secs = 83.0;
+        status.recording_bytes = 42 * 1024 * 1024;
+        let mut rec_footer_rect = Rect::NOTHING;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                app.render_app_window(ctx, &status, true);
+                rec_footer_rect =
+                    egui::panel::PanelState::load(ctx, egui::Id::new("obs_sidebar_footer"))
+                        .map(|s| s.rect)
+                        .unwrap_or(Rect::NOTHING);
+            });
+        }
+        assert!(
+            rec_footer_rect.height() <= 230.0,
+            "recording footer height should remain compact, got {}",
+            rec_footer_rect.height()
+        );
+
+        // Also render the upgraded Home dashboard (hero card + heatmap + distribution) headlessly.
+        app.main_tab = MainTab::Home;
+        app.clips.push(ClipEntry {
+            path: PathBuf::from("wisp_20261230_211500_manual.mp4"),
+            name: "wisp_20261230_211500_manual.mp4".to_string(),
+            size_mb: 24.5,
+            modified: SystemTime::now(),
+            bookmarks: Vec::new(),
+        });
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            app.render_app_window(ctx, &status, true);
+        });
     }
 
     #[test]

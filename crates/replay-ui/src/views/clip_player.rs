@@ -2203,7 +2203,87 @@ pub(crate) fn close_x_button(ui: &mut egui::Ui) -> egui::Response {
     resp.on_hover_text("Dismiss")
 }
 
-/// Contiguous sharp-bordered segmented selector with semantic active colors.
+/// Architectural flat-obsidian toolbar button matching the dark hairline grid aesthetic
+/// (matte `#09090B`, crisp 0 px corners, 1 px hairline border, optional Rune Icon).
+pub(crate) fn obsidian_toolbar_button(
+    ui: &mut egui::Ui,
+    icon: Option<WispIcon>,
+    label: &str,
+    active: bool,
+    height: f32,
+) -> egui::Response {
+    let theme = active_theme(ui.ctx());
+    let font = FontId::monospace(10.0);
+    let text_col = if active { TEXT_WHITE } else { TEXT_SECONDARY };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), text_col);
+    let icon_sz = 11.5_f32;
+    let icon_gap = if icon.is_some() && !label.is_empty() {
+        5.0
+    } else {
+        0.0
+    };
+    let pad_x = if label.is_empty() { 6.0 } else { 10.0 };
+    let content_w = if icon.is_some() { icon_sz } else { 0.0 } + icon_gap + galley.size().x;
+    let w = (content_w + pad_x * 2.0).ceil();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let hovered = resp.hovered();
+        let (fill, border, fg) = if active {
+            (INDIGO_TINT, INDIGO_BORDER, TEXT_WHITE)
+        } else if hovered {
+            (
+                Color32::from_rgb(18, 18, 26),
+                theme.border_active,
+                TEXT_WHITE,
+            )
+        } else {
+            (BG_OBSIDIAN, BORDER_GRID, TEXT_SECONDARY)
+        };
+        p.rect(
+            rect,
+            CornerRadius::ZERO,
+            fill,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let start_x = rect.center().x - content_w * 0.5;
+        let cy = rect.center().y;
+        if let Some(ic) = icon {
+            let ic_fill = if active {
+                theme.icon_accent
+            } else if hovered {
+                theme.icon_on_accent
+            } else {
+                theme.icon_muted
+            };
+            paint_icon_centered(
+                p,
+                ui.ctx(),
+                pos2(start_x + icon_sz * 0.5, cy),
+                icon_sz,
+                ic,
+                ic_fill,
+            );
+        }
+        if !label.is_empty() {
+            let text_x = start_x
+                + if icon.is_some() {
+                    icon_sz + icon_gap
+                } else {
+                    0.0
+                };
+            p.text(pos2(text_x, cy), egui::Align2::LEFT_CENTER, label, font, fg);
+        }
+    }
+    resp
+}
+
+/// Contiguous sharp-bordered segmented selector with semantic active colors matching
+/// the architectural hairline grid (`MINE | SYSTEM`, `1H | 24H | 7D`, `VOLUME | FAILURES`).
 /// Automatically compensates when placed inside a `right_to_left` layout so buttons ALWAYS
 /// appear in natural left-to-right order!
 pub(crate) fn segmented_group_toned(
@@ -2215,7 +2295,7 @@ pub(crate) fn segmented_group_toned(
 ) -> bool {
     let mut changed = false;
     let font = FontId::monospace(10.0);
-    let pad_x = (ui.spacing().button_padding.x * 2.0).max(12.0);
+    let pad_x = 16.0_f32;
     let widths: Vec<f32> = items
         .iter()
         .map(|(label, _)| {
@@ -2229,57 +2309,87 @@ pub(crate) fn segmented_group_toned(
         .collect();
     let total_w: f32 = widths.iter().sum();
 
-    ui.allocate_ui_with_layout(
-        vec2(total_w, height),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            let last_idx = items.len().saturating_sub(1);
-            for (i, &(label, tone)) in items.iter().enumerate() {
-                let active = *selected == i;
-                let (fill, border, text_col) = if active {
-                    tone.colors()
-                } else {
-                    (BG_OBSIDIAN, BORDER_GRID, TEXT_LABEL)
-                };
-                let radius = if items.len() <= 1 {
-                    CornerRadius::same(4)
-                } else if i == 0 {
-                    CornerRadius {
-                        nw: 4,
-                        sw: 4,
-                        ne: 0,
-                        se: 0,
-                    }
-                } else if i == last_idx {
-                    CornerRadius {
-                        nw: 0,
-                        sw: 0,
-                        ne: 4,
-                        se: 4,
-                    }
-                } else {
-                    CornerRadius::ZERO
-                };
-                let btn = ui.add_sized(
-                    vec2(widths[i], height),
-                    egui::Button::new(
-                        RichText::new(label)
-                            .font(font.clone())
-                            .strong()
-                            .color(text_col),
-                    )
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(radius),
-                );
-                if btn.clicked() && *selected != i {
-                    *selected = i;
-                    changed = true;
-                }
+    let (group_rect, group_resp) = ui.allocate_exact_size(vec2(total_w, height), Sense::hover());
+    let mut seg_rects = Vec::with_capacity(items.len());
+    let mut x = group_rect.left();
+    for &w in &widths {
+        seg_rects.push(Rect::from_min_max(
+            pos2(x, group_rect.top()),
+            pos2(x + w, group_rect.bottom()),
+        ));
+        x += w;
+    }
+
+    let mut hovered_idx = None;
+    for (i, &seg_rect) in seg_rects.iter().enumerate() {
+        let resp = ui
+            .interact(seg_rect, group_resp.id.with(i), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.hovered() {
+            hovered_idx = Some(i);
+        }
+        if resp.clicked() && *selected != i {
+            *selected = i;
+            changed = true;
+        }
+    }
+
+    if ui.is_rect_visible(group_rect) {
+        let p = ui.painter();
+        // Single matte obsidian base with crisp 1 px outer architectural border
+        p.rect_filled(group_rect, CornerRadius::ZERO, BG_OBSIDIAN);
+
+        // Paint inactive hover tint + internal 1 px vertical hairlines
+        for (i, &seg_rect) in seg_rects.iter().enumerate() {
+            let active = *selected == i;
+            if !active && hovered_idx == Some(i) {
+                p.rect_filled(seg_rect, CornerRadius::ZERO, Color32::from_rgb(18, 18, 26));
             }
-        },
-    );
+            if i > 0 {
+                p.line_segment(
+                    [
+                        pos2(seg_rect.left(), group_rect.top()),
+                        pos2(seg_rect.left(), group_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, BORDER_GRID),
+                );
+            }
+        }
+        p.rect_stroke(
+            group_rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, BORDER_GRID),
+            egui::StrokeKind::Inside,
+        );
+
+        // Paint active segment fill + 4-sided highlight stroke cleanly on top of seams
+        for (i, &(label, tone)) in items.iter().enumerate() {
+            let seg_rect = seg_rects[i];
+            let active = *selected == i;
+            let text_col = if active {
+                let (fill, border, fg) = tone.colors();
+                p.rect(
+                    seg_rect,
+                    CornerRadius::ZERO,
+                    fill,
+                    Stroke::new(1.0_f32, border),
+                    egui::StrokeKind::Inside,
+                );
+                fg
+            } else if hovered_idx == Some(i) {
+                TEXT_SECONDARY
+            } else {
+                TEXT_LABEL
+            };
+            p.text(
+                seg_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                font.clone(),
+                text_col,
+            );
+        }
+    }
     changed
 }
 

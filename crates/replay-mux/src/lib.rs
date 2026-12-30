@@ -306,8 +306,8 @@ pub fn write_encoded_video_with_prepared_audio_mp4_file(
                 write_encoded_video_sample(w, video_config, &pkt.data)?;
             }
             for a in prepared_audio {
-                for sample in &a.samples {
-                    w.write_all(&sample.bytes)?;
+                if !a.payload.is_empty() {
+                    w.write_all(&a.payload)?;
                 }
             }
             Ok(())
@@ -711,18 +711,11 @@ impl StreamingAudioTrackMeta {
         let samples = track
             .samples
             .iter()
-            .map(|s| {
-                Ok(AudioSampleMeta {
-                    byte_len: u32::try_from(s.bytes.len()).map_err(|_| {
-                        MuxError::Io(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "audio sample exceeds 4 GiB MP4 stsz limit",
-                        ))
-                    })?,
-                    delta_ticks: s.delta_ticks,
-                })
+            .map(|s| AudioSampleMeta {
+                byte_len: s.byte_len,
+                delta_ticks: s.delta_ticks,
             })
-            .collect::<Result<Vec<_>, MuxError>>()?;
+            .collect();
         Ok(Self {
             label: track.label.clone(),
             config: track.config.clone(),
@@ -746,15 +739,18 @@ impl StreamingAudioTrackMeta {
     }
 }
 
-pub(crate) struct PreparedAudioSample {
-    pub bytes: Vec<u8>,
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedAudioSampleMeta {
+    pub offset: usize,
+    pub byte_len: u32,
     pub delta_ticks: u32,
 }
 
 pub struct PreparedAudioTrack {
     pub(crate) label: String,
     pub(crate) config: AudioCodecConfig,
-    pub(crate) samples: Vec<PreparedAudioSample>,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) samples: Vec<PreparedAudioSampleMeta>,
     pub(crate) chunks: Vec<ChunkRun>,
     pub(crate) duration_ticks: u64,
     pub(crate) duration_movie_ticks: u64,
@@ -765,22 +761,58 @@ impl PreparedAudioTrack {
     pub(crate) fn new(
         label: String,
         config: AudioCodecConfig,
-        samples: Vec<PreparedAudioSample>,
+        payload: Vec<u8>,
+        samples: Vec<PreparedAudioSampleMeta>,
     ) -> Self {
         let chunks = build_audio_chunks(&samples);
         let duration_ticks: u64 = samples.iter().map(|s| u64::from(s.delta_ticks)).sum();
         let duration_movie_ticks =
             (duration_ticks * u64::from(VIDEO_TIMESCALE)) / u64::from(config.sample_rate.max(1));
-        let payload_bytes: u64 = samples.iter().map(|s| s.bytes.len() as u64).sum();
+        let payload_bytes = payload.len() as u64;
         Self {
             label,
             config,
+            payload,
             samples,
             chunks,
             duration_ticks,
             duration_movie_ticks,
             payload_bytes,
         }
+    }
+
+    fn from_raw_slices<'a>(
+        label: impl Into<String>,
+        config: AudioCodecConfig,
+        slices: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self, MuxError> {
+        if config.sample_rate == 0
+            || config.channels == 0
+            || config.audio_specific_config.is_empty()
+        {
+            return Err(MuxError::InvalidAudioConfig);
+        }
+        let mut payload = Vec::new();
+        let mut samples = Vec::new();
+        for slice in slices {
+            if slice.is_empty() {
+                continue;
+            }
+            let byte_len = u32::try_from(slice.len()).map_err(|_| {
+                MuxError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "audio sample exceeds 4 GiB MP4 stsz limit",
+                ))
+            })?;
+            let offset = payload.len();
+            payload.extend_from_slice(slice);
+            samples.push(PreparedAudioSampleMeta {
+                offset,
+                byte_len,
+                delta_ticks: AAC_LC_SAMPLES_PER_FRAME,
+            });
+        }
+        Ok(Self::new(label.into(), config, payload, samples))
     }
 
     /// Construct a [`PreparedAudioTrack`] from raw AAC-LC access units (1024 PCM samples per frame).
@@ -791,21 +823,7 @@ impl PreparedAudioTrack {
         config: AudioCodecConfig,
         frames: Vec<Vec<u8>>,
     ) -> Result<Self, MuxError> {
-        if config.sample_rate == 0
-            || config.channels == 0
-            || config.audio_specific_config.is_empty()
-        {
-            return Err(MuxError::InvalidAudioConfig);
-        }
-        let samples: Vec<PreparedAudioSample> = frames
-            .into_iter()
-            .filter(|b| !b.is_empty())
-            .map(|bytes| PreparedAudioSample {
-                bytes,
-                delta_ticks: AAC_LC_SAMPLES_PER_FRAME,
-            })
-            .collect();
-        Ok(Self::new(label.into(), config, samples))
+        Self::from_raw_slices(label, config, frames.iter().map(Vec::as_slice))
     }
 
     /// Construct a [`PreparedAudioTrack`] from encoded AAC packets produced by `NativeAacEncoder`
@@ -815,12 +833,7 @@ impl PreparedAudioTrack {
         config: AudioCodecConfig,
         packets: &[EncodedAudioPacket],
     ) -> Result<Self, MuxError> {
-        let frames: Vec<Vec<u8>> = packets
-            .iter()
-            .filter(|p| !p.data.is_empty())
-            .map(|p| p.data.to_vec())
-            .collect();
-        Self::from_aac_frames(label, config, frames)
+        Self::from_raw_slices(label, config, packets.iter().map(|p| p.data.as_ref()))
     }
 
     #[must_use]
@@ -854,7 +867,9 @@ impl PreparedAudioTrack {
     }
 
     pub fn sample_bytes(&self) -> impl Iterator<Item = &[u8]> {
-        self.samples.iter().map(|s| s.bytes.as_slice())
+        self.samples
+            .iter()
+            .map(|s| &self.payload[s.offset..s.offset + s.byte_len as usize])
     }
 }
 
@@ -889,14 +904,14 @@ fn build_video_chunks(samples: &[VideoSampleMeta]) -> Vec<ChunkRun> {
     chunks
 }
 
-fn build_audio_chunks(samples: &[PreparedAudioSample]) -> Vec<ChunkRun> {
+fn build_audio_chunks(samples: &[PreparedAudioSampleMeta]) -> Vec<ChunkRun> {
     // Group ~1 second of AAC frames (~47 frames @ 48 kHz) per chunk.
     const FRAMES_PER_CHUNK: usize = 47;
     samples
         .chunks(FRAMES_PER_CHUNK)
         .map(|slice| ChunkRun {
             sample_count: slice.len() as u32,
-            byte_len: slice.iter().map(|s| s.bytes.len() as u64).sum(),
+            byte_len: slice.iter().map(|s| u64::from(s.byte_len)).sum(),
         })
         .collect()
 }

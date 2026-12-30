@@ -14,7 +14,8 @@
 //! `<stem>.wisp.json`, `<stem>.mp4.audio.json`) remain readable as transparent fallbacks and are
 //! migrated safely into `.wisp/` by [`migrate_clips_directory`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -179,9 +180,45 @@ pub struct ClipEventMeta {
     pub local_agent: Option<String>,
 }
 
-/// Persistent library metadata for a clips folder (favourites + custom folders + clip event tags).
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct LibraryMetadataIndex {
+    favourites_lower: HashSet<String>,
+    clip_to_folder: HashMap<String, String>,
+    clip_key_lower: HashMap<String, String>,
+}
+
+#[derive(Default, Deserialize)]
 #[serde(default)]
+struct LibraryMetadataRaw {
+    favourites: Vec<String>,
+    folders: Vec<CustomFolder>,
+    clips: BTreeMap<String, ClipEventMeta>,
+}
+
+impl From<LibraryMetadataRaw> for LibraryMetadata {
+    fn from(raw: LibraryMetadataRaw) -> Self {
+        let mut meta = Self {
+            favourites: raw.favourites,
+            folders: raw.folders,
+            clips: raw.clips,
+            index: LibraryMetadataIndex::default(),
+        };
+        meta.rebuild_index();
+        meta
+    }
+}
+
+/// Persistent library metadata for a clips folder (favourites + custom folders + clip event tags).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(from = "LibraryMetadataRaw")]
 pub struct LibraryMetadata {
     /// Clip filenames starred as Favourites (strictly protected from auto-cleanup retention).
     pub favourites: Vec<String>,
@@ -189,7 +226,19 @@ pub struct LibraryMetadata {
     pub folders: Vec<CustomFolder>,
     /// Per-clip game-event metadata & `.vrf` COPE timeline calibration keyed by clip filename.
     pub clips: BTreeMap<String, ClipEventMeta>,
+    #[serde(skip)]
+    index: LibraryMetadataIndex,
 }
+
+impl PartialEq for LibraryMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.favourites == other.favourites
+            && self.folders == other.folders
+            && self.clips == other.clips
+    }
+}
+
+impl Eq for LibraryMetadata {}
 
 impl LibraryMetadata {
     /// Load metadata from `<clips_dir>/.wisp/library.toml` (falling back to legacy root
@@ -248,24 +297,52 @@ impl LibraryMetadata {
         Ok(())
     }
 
+    /// Rebuild internal lowercase lookup indices after any direct field mutation.
+    pub fn rebuild_index(&mut self) {
+        self.index.favourites_lower.clear();
+        self.index.favourites_lower.reserve(self.favourites.len());
+        for fav in &self.favourites {
+            self.index.favourites_lower.insert(fav.to_ascii_lowercase());
+        }
+
+        self.index.clip_to_folder.clear();
+        let total_folder_clips: usize = self.folders.iter().map(|f| f.clips.len()).sum();
+        self.index.clip_to_folder.reserve(total_folder_clips);
+        for folder in &self.folders {
+            for clip in &folder.clips {
+                self.index
+                    .clip_to_folder
+                    .entry(clip.to_ascii_lowercase())
+                    .or_insert_with(|| folder.id.clone());
+            }
+        }
+
+        self.index.clip_key_lower.clear();
+        self.index.clip_key_lower.reserve(self.clips.len());
+        for key in self.clips.keys() {
+            self.index
+                .clip_key_lower
+                .entry(key.to_ascii_lowercase())
+                .or_insert_with(|| key.clone());
+        }
+    }
+
     /// True if `filename` is currently starred as a Favourite.
     #[must_use]
     pub fn is_favourite(&self, filename: &str) -> bool {
-        self.favourites
-            .iter()
-            .any(|f| f.eq_ignore_ascii_case(filename))
+        let lower = ascii_lower_cow(filename);
+        self.index.favourites_lower.contains(lower.as_ref())
     }
 
     /// Toggle Favourite status for `filename` and return the new starred state.
     pub fn toggle_favourite(&mut self, filename: &str) -> bool {
-        if let Some(pos) = self
-            .favourites
-            .iter()
-            .position(|f| f.eq_ignore_ascii_case(filename))
-        {
-            self.favourites.remove(pos);
+        let lower = ascii_lower_cow(filename);
+        if self.index.favourites_lower.remove(lower.as_ref()) {
+            self.favourites
+                .retain(|f| !f.eq_ignore_ascii_case(filename));
             false
         } else {
+            self.index.favourites_lower.insert(lower.into_owned());
             self.favourites.push(filename.to_string());
             true
         }
@@ -338,58 +415,88 @@ impl LibraryMetadata {
 
     /// Delete a custom folder by `folder_id` (leaves all `.mp4` files intact on disk).
     pub fn delete_folder(&mut self, folder_id: &str) -> bool {
-        let before = self.folders.len();
-        self.folders.retain(|f| f.id != folder_id);
-        self.folders.len() != before
+        let Some(pos) = self.folders.iter().position(|f| f.id == folder_id) else {
+            return false;
+        };
+        let removed = self.folders.remove(pos);
+        for clip in &removed.clips {
+            let lower = ascii_lower_cow(clip);
+            if self
+                .index
+                .clip_to_folder
+                .get(lower.as_ref())
+                .is_some_and(|id| id == folder_id)
+            {
+                self.index.clip_to_folder.remove(lower.as_ref());
+            }
+        }
+        true
     }
 
     /// Assign `filename` to `folder_id` (or unassign from all folders when `None`).
     pub fn set_clip_folder(&mut self, filename: &str, folder_id: Option<&str>) {
-        for folder in &mut self.folders {
+        let lower = ascii_lower_cow(filename);
+        if let Some(prev_id) = self.index.clip_to_folder.remove(lower.as_ref())
+            && let Some(folder) = self.folders.iter_mut().find(|f| f.id == prev_id)
+        {
             folder.clips.retain(|c| !c.eq_ignore_ascii_case(filename));
         }
         if let Some(target_id) = folder_id
             && let Some(folder) = self.folders.iter_mut().find(|f| f.id == target_id)
         {
             folder.clips.push(filename.to_string());
+            self.index
+                .clip_to_folder
+                .insert(lower.into_owned(), folder.id.clone());
         }
     }
 
     /// Return the custom folder `id` containing `filename`, if any.
     #[must_use]
     pub fn folder_id_for_clip(&self, filename: &str) -> Option<&str> {
-        self.folders
-            .iter()
-            .find(|f| f.clips.iter().any(|c| c.eq_ignore_ascii_case(filename)))
-            .map(|f| f.id.as_str())
+        let lower = ascii_lower_cow(filename);
+        self.index
+            .clip_to_folder
+            .get(lower.as_ref())
+            .map(String::as_str)
     }
 
     /// True if `filename` belongs to the folder `folder_id`.
     #[must_use]
     pub fn clip_in_folder(&self, folder_id: &str, filename: &str) -> bool {
-        self.folders
-            .iter()
-            .find(|f| f.id == folder_id)
-            .is_some_and(|f| f.clips.iter().any(|c| c.eq_ignore_ascii_case(filename)))
+        self.folder_id_for_clip(filename) == Some(folder_id)
     }
 
     /// Look up stored game-event metadata & `.vrf` calibration for `filename`.
     #[must_use]
     pub fn clip_meta(&self, filename: &str) -> Option<&ClipEventMeta> {
-        self.clips
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(filename))
-            .map(|(_, v)| v)
+        if let Some(meta) = self.clips.get(filename) {
+            return Some(meta);
+        }
+        let lower = ascii_lower_cow(filename);
+        self.index
+            .clip_key_lower
+            .get(lower.as_ref())
+            .and_then(|canonical| self.clips.get(canonical))
+    }
+
+    fn resolve_or_insert_clip_key(&mut self, filename: &str) -> String {
+        if self.clips.contains_key(filename) {
+            return filename.to_string();
+        }
+        let lower = ascii_lower_cow(filename);
+        if let Some(existing) = self.index.clip_key_lower.get(lower.as_ref()) {
+            return existing.clone();
+        }
+        self.index
+            .clip_key_lower
+            .insert(lower.into_owned(), filename.to_string());
+        filename.to_string()
     }
 
     /// Insert or update game-event metadata for `filename`.
     pub fn set_clip_meta(&mut self, filename: &str, meta: ClipEventMeta) {
-        let key = self
-            .clips
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(filename))
-            .cloned()
-            .unwrap_or_else(|| filename.to_string());
+        let key = self.resolve_or_insert_clip_key(filename);
         self.clips.insert(key, meta);
     }
 
@@ -401,12 +508,7 @@ impl LibraryMetadata {
         vrf_offset_ms: Option<i32>,
         vrf_player_slot: Option<u8>,
     ) {
-        let key = self
-            .clips
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(filename))
-            .cloned()
-            .unwrap_or_else(|| filename.to_string());
+        let key = self.resolve_or_insert_clip_key(filename);
         let entry = self.clips.entry(key).or_default();
         if match_id.is_some() {
             entry.match_id = match_id;
@@ -417,19 +519,64 @@ impl LibraryMetadata {
 
     /// Remove all favourite, folder, & clip metadata references for a deleted clip filename.
     pub fn remove_clip(&mut self, filename: &str) {
-        self.favourites
-            .retain(|f| !f.eq_ignore_ascii_case(filename));
-        for folder in &mut self.folders {
+        let lower = ascii_lower_cow(filename);
+        if self.index.favourites_lower.remove(lower.as_ref()) {
+            self.favourites
+                .retain(|f| !f.eq_ignore_ascii_case(filename));
+        }
+        if let Some(folder_id) = self.index.clip_to_folder.remove(lower.as_ref())
+            && let Some(folder) = self.folders.iter_mut().find(|f| f.id == folder_id)
+        {
             folder.clips.retain(|c| !c.eq_ignore_ascii_case(filename));
         }
-        let stale: Vec<String> = self
-            .clips
-            .keys()
-            .filter(|k| k.eq_ignore_ascii_case(filename))
-            .cloned()
-            .collect();
-        for k in stale {
-            self.clips.remove(&k);
+        if let Some(canonical) = self.index.clip_key_lower.remove(lower.as_ref()) {
+            self.clips.remove(&canonical);
+        } else {
+            self.clips.remove(filename);
+        }
+    }
+
+    /// Batched removal of favourite, folder, & clip metadata references for multiple deleted clips
+    /// in a single linear pass over affected vectors instead of `O(K * N)`.
+    pub fn remove_clips<I, S>(&mut self, filenames: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut to_remove: HashSet<String> = HashSet::new();
+        for name in filenames {
+            to_remove.insert(name.as_ref().to_ascii_lowercase());
+        }
+        if to_remove.is_empty() {
+            return;
+        }
+
+        let mut fav_dirty = false;
+        let mut dirty_folders: HashSet<String> = HashSet::new();
+        for lower in &to_remove {
+            if self.index.favourites_lower.remove(lower.as_str()) {
+                fav_dirty = true;
+            }
+            if let Some(fid) = self.index.clip_to_folder.remove(lower.as_str()) {
+                dirty_folders.insert(fid);
+            }
+            if let Some(canonical) = self.index.clip_key_lower.remove(lower.as_str()) {
+                self.clips.remove(&canonical);
+            }
+        }
+
+        if fav_dirty {
+            self.favourites
+                .retain(|f| !to_remove.contains(ascii_lower_cow(f).as_ref()));
+        }
+        if !dirty_folders.is_empty() {
+            for folder in &mut self.folders {
+                if dirty_folders.contains(&folder.id) {
+                    folder
+                        .clips
+                        .retain(|c| !to_remove.contains(ascii_lower_cow(c).as_ref()));
+                }
+            }
         }
     }
 }
@@ -452,9 +599,53 @@ impl RetentionReport {
     }
 }
 
+/// Combined single-pass folder usage and retention preview snapshot for a clips directory.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StorageRetentionSnapshot {
+    pub clip_count: usize,
+    pub total_bytes: u64,
+    pub favourite_count: usize,
+    pub preview: RetentionReport,
+}
+
+enum LoweredFavourites<'a> {
+    Borrowed(&'a HashSet<String>),
+    Owned(HashSet<String>),
+}
+
+impl<'a> LoweredFavourites<'a> {
+    fn from_meta(meta: &'a LibraryMetadata) -> Self {
+        if meta.index.favourites_lower.is_empty() && !meta.favourites.is_empty() {
+            Self::Owned(
+                meta.favourites
+                    .iter()
+                    .map(|f| f.to_ascii_lowercase())
+                    .collect(),
+            )
+        } else {
+            Self::Borrowed(&meta.index.favourites_lower)
+        }
+    }
+
+    fn contains(&self, filename: &str) -> bool {
+        let lower = ascii_lower_cow(filename);
+        match self {
+            Self::Borrowed(set) => set.contains(lower.as_ref()),
+            Self::Owned(set) => set.contains(lower.as_ref()),
+        }
+    }
+}
+
 struct ScannedClip {
     path: PathBuf,
     filename: String,
+    size_bytes: u64,
+    modified: SystemTime,
+    is_favourite: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ScannedClipLight {
     size_bytes: u64,
     modified: SystemTime,
     is_favourite: bool,
@@ -464,11 +655,12 @@ fn scan_clips_for_retention(clips_dir: &Path, meta: &LibraryMetadata) -> Vec<Sca
     let Ok(entries) = fs::read_dir(clips_dir) else {
         return Vec::new();
     };
+    let favs = LoweredFavourites::from_meta(meta);
     let mut clips: Vec<ScannedClip> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
-            let path = entry.path();
-            let is_mp4 = path
+            let os_name = entry.file_name();
+            let is_mp4 = Path::new(&os_name)
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
@@ -479,10 +671,10 @@ fn scan_clips_for_retention(clips_dir: &Path, meta: &LibraryMetadata) -> Vec<Sca
             if !file_meta.is_file() {
                 return None;
             }
-            let filename = path.file_name()?.to_string_lossy().to_string();
-            let is_favourite = meta.is_favourite(&filename);
+            let filename = os_name.to_string_lossy().into_owned();
+            let is_favourite = favs.contains(&filename);
             Some(ScannedClip {
-                path,
+                path: entry.path(),
                 filename,
                 size_bytes: file_meta.len(),
                 modified: file_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
@@ -495,13 +687,143 @@ fn scan_clips_for_retention(clips_dir: &Path, meta: &LibraryMetadata) -> Vec<Sca
     clips
 }
 
+fn plan_retention_light(
+    clips: &[ScannedClipLight],
+    max_gb: u32,
+    max_days: u32,
+    now: SystemTime,
+    total_bytes: u64,
+    favourite_count: usize,
+) -> RetentionReport {
+    let mut report = RetentionReport {
+        scanned_clips: clips.len(),
+        protected_favourites: favourite_count,
+        remaining_bytes: total_bytes,
+        ..Default::default()
+    };
+    if max_days == 0 && max_gb == 0 {
+        return report;
+    }
+
+    let mut marked = vec![false; clips.len()];
+    let mut remaining_bytes = total_bytes;
+
+    // Pass 1: age retention (delete oldest non-favourite clips older than `max_days`).
+    if max_days > 0 {
+        let max_age = Duration::from_secs(u64::from(max_days) * 86_400);
+        for (idx, clip) in clips.iter().enumerate() {
+            if clip.is_favourite {
+                continue;
+            }
+            let age = now.duration_since(clip.modified).unwrap_or_default();
+            if age > max_age {
+                marked[idx] = true;
+                report.deleted_by_age += 1;
+                report.freed_bytes += clip.size_bytes;
+                remaining_bytes = remaining_bytes.saturating_sub(clip.size_bytes);
+            }
+        }
+    }
+
+    // Pass 2: folder size cap (delete oldest remaining non-favourite clips until <= `max_gb`).
+    if max_gb > 0 {
+        let limit_bytes = u64::from(max_gb) * 1024 * 1024 * 1024;
+        if remaining_bytes > limit_bytes {
+            for (idx, clip) in clips.iter().enumerate() {
+                if remaining_bytes <= limit_bytes {
+                    break;
+                }
+                if marked[idx] || clip.is_favourite {
+                    continue;
+                }
+                marked[idx] = true;
+                report.deleted_by_size += 1;
+                report.freed_bytes += clip.size_bytes;
+                remaining_bytes = remaining_bytes.saturating_sub(clip.size_bytes);
+            }
+        }
+    }
+
+    report.remaining_bytes = remaining_bytes;
+    report
+}
+
+/// Compute folder usage and retention cleanup preview in a single directory scan.
+#[must_use]
+pub fn compute_storage_retention_snapshot(
+    clips_dir: &Path,
+    meta: &LibraryMetadata,
+    max_gb: u32,
+    max_days: u32,
+    now: SystemTime,
+) -> StorageRetentionSnapshot {
+    let Ok(entries) = fs::read_dir(clips_dir) else {
+        return StorageRetentionSnapshot::default();
+    };
+    let favs = LoweredFavourites::from_meta(meta);
+    let need_plan = max_gb > 0 || max_days > 0;
+    let mut clips: Vec<ScannedClipLight> = Vec::new();
+    let mut clip_count = 0_usize;
+    let mut total_bytes = 0_u64;
+    let mut favourite_count = 0_usize;
+
+    for entry in entries.filter_map(Result::ok) {
+        let os_name = entry.file_name();
+        let is_mp4 = Path::new(&os_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+        if !is_mp4 {
+            continue;
+        }
+        let Ok(file_meta) = entry.metadata() else {
+            continue;
+        };
+        if !file_meta.is_file() {
+            continue;
+        }
+        let filename = os_name.to_string_lossy();
+        let is_favourite = favs.contains(&filename);
+        let size_bytes = file_meta.len();
+        clip_count += 1;
+        total_bytes = total_bytes.saturating_add(size_bytes);
+        if is_favourite {
+            favourite_count += 1;
+        }
+        if need_plan {
+            clips.push(ScannedClipLight {
+                size_bytes,
+                modified: file_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                is_favourite,
+            });
+        }
+    }
+
+    let preview = if need_plan {
+        clips.sort_by_key(|c| c.modified);
+        plan_retention_light(&clips, max_gb, max_days, now, total_bytes, favourite_count)
+    } else {
+        RetentionReport {
+            scanned_clips: clip_count,
+            protected_favourites: favourite_count,
+            remaining_bytes: total_bytes,
+            ..Default::default()
+        }
+    };
+
+    StorageRetentionSnapshot {
+        clip_count,
+        total_bytes,
+        favourite_count,
+        preview,
+    }
+}
+
 /// Compute `(clip_count, total_bytes, favourite_count)` across all `.mp4` files in `clips_dir`.
 #[must_use]
 pub fn compute_clips_folder_usage(clips_dir: &Path, meta: &LibraryMetadata) -> (usize, u64, usize) {
-    let clips = scan_clips_for_retention(clips_dir, meta);
-    let total_bytes = clips.iter().map(|c| c.size_bytes).sum();
-    let fav_count = clips.iter().filter(|c| c.is_favourite).count();
-    (clips.len(), total_bytes, fav_count)
+    let snap = compute_storage_retention_snapshot(clips_dir, meta, 0, 0, SystemTime::UNIX_EPOCH);
+    (snap.clip_count, snap.total_bytes, snap.favourite_count)
 }
 
 fn plan_retention(
@@ -572,9 +894,7 @@ pub fn preview_storage_retention(
     max_days: u32,
     now: SystemTime,
 ) -> RetentionReport {
-    let clips = scan_clips_for_retention(clips_dir, meta);
-    let (_, report) = plan_retention(&clips, max_gb, max_days, now);
-    report
+    compute_storage_retention_snapshot(clips_dir, meta, max_gb, max_days, now).preview
 }
 
 /// Execute automatic storage retention cleanup on `clips_dir`, deleting oldest non-favourite
@@ -595,18 +915,18 @@ pub fn run_storage_retention(
     }
 
     let mut actual_freed = 0_u64;
-    let mut any_removed = false;
+    let mut removed_filenames: Vec<&str> = Vec::with_capacity(to_delete.len());
     for idx in to_delete {
         let clip = &clips[idx];
         if fs::remove_file(&clip.path).is_ok() {
             remove_clip_sidecars(&clip.path);
-            meta.remove_clip(&clip.filename);
+            removed_filenames.push(&clip.filename);
             actual_freed += clip.size_bytes;
-            any_removed = true;
         }
     }
     report.freed_bytes = actual_freed;
-    if any_removed {
+    if !removed_filenames.is_empty() {
+        meta.remove_clips(removed_filenames);
         let _ = meta.save(clips_dir);
     }
     let _ = prune_orphaned_sidecars(clips_dir);
@@ -1355,6 +1675,130 @@ mod tests {
             unique_derived_clip_path(&clip, "remix", "_"),
             dir.join("match_01_remix.mp4")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_metadata_index_stays_synced_across_deser_mutations_and_bulk_remove() {
+        let raw_toml = r#"
+favourites = ["Clip_Alpha.mp4", "clip_beta.mp4"]
+
+[[folders]]
+id = "clutches"
+name = "Clutches"
+clips = ["Clip_Alpha.mp4", "clip_gamma.mp4"]
+
+[[folders]]
+id = "funny"
+name = "Funny"
+clips = ["clip_delta.mp4"]
+
+[clips."Clip_Alpha.mp4"]
+game = "Valorant"
+tags = ["ACE"]
+
+[clips."clip_gamma.mp4"]
+game = "CS2"
+"#;
+        let mut meta: LibraryMetadata = toml::from_str(raw_toml).expect("deser library metadata");
+        // Deserialization must auto-populate case-insensitive O(1) lookup indices.
+        assert!(meta.is_favourite("clip_alpha.mp4"));
+        assert!(meta.is_favourite("CLIP_ALPHA.MP4"));
+        assert!(meta.is_favourite("clip_beta.mp4"));
+        assert!(!meta.is_favourite("clip_gamma.mp4"));
+        assert_eq!(meta.folder_id_for_clip("clip_alpha.mp4"), Some("clutches"));
+        assert!(meta.clip_in_folder("clutches", "CLIP_GAMMA.MP4"));
+        assert_eq!(
+            meta.clip_meta("clip_alpha.mp4")
+                .and_then(|m| m.game.as_deref()),
+            Some("Valorant")
+        );
+        assert_eq!(
+            meta.clip_meta("Clip_Alpha.mp4")
+                .and_then(|m| m.game.as_deref()),
+            Some("Valorant")
+        );
+
+        // Add & move mutations keep indices synced.
+        assert!(meta.toggle_favourite("clip_gamma.mp4"));
+        assert!(meta.is_favourite("CLIP_GAMMA.MP4"));
+        meta.set_clip_folder("clip_alpha.mp4", Some("funny"));
+        assert_eq!(meta.folder_id_for_clip("Clip_Alpha.mp4"), Some("funny"));
+        assert!(!meta.clip_in_folder("clutches", "Clip_Alpha.mp4"));
+        assert!(meta.clip_in_folder("funny", "clip_alpha.mp4"));
+
+        // Calibration updates existing canonical key case-insensitively without duplicating keys.
+        meta.set_clip_vrf_calibration("CLIP_ALPHA.MP4", Some("match-1".into()), Some(120), Some(3));
+        assert_eq!(meta.clips.len(), 2);
+        assert_eq!(
+            meta.clip_meta("clip_alpha.mp4")
+                .and_then(|m| m.vrf_offset_ms),
+            Some(120)
+        );
+
+        // Single remove_clip clears favourite, folder, and clip meta indices.
+        meta.remove_clip("CLIP_ALPHA.MP4");
+        assert!(!meta.is_favourite("Clip_Alpha.mp4"));
+        assert_eq!(meta.folder_id_for_clip("Clip_Alpha.mp4"), None);
+        assert!(meta.clip_meta("Clip_Alpha.mp4").is_none());
+
+        // Batched remove_clips clears multiple clips in one pass.
+        meta.remove_clips(["CLIP_BETA.MP4", "clip_gamma.mp4", "missing.mp4"]);
+        assert!(!meta.is_favourite("clip_beta.mp4"));
+        assert!(!meta.is_favourite("clip_gamma.mp4"));
+        assert_eq!(meta.folder_id_for_clip("clip_gamma.mp4"), None);
+        assert!(meta.clip_meta("clip_gamma.mp4").is_none());
+        assert_eq!(meta.folder_id_for_clip("clip_delta.mp4"), Some("funny"));
+
+        // Deleting a folder removes its clips from the folder index.
+        assert!(meta.delete_folder("funny"));
+        assert_eq!(meta.folder_id_for_clip("clip_delta.mp4"), None);
+
+        // Serialized TOML schema remains unchanged (no index fields leaked).
+        let serialized = toml::to_string_pretty(&meta).expect("serialize");
+        assert!(!serialized.contains("index"));
+        assert!(!serialized.contains("favourites_lower"));
+    }
+
+    #[test]
+    fn storage_retention_snapshot_matches_usage_and_preview_parity() {
+        let dir = temp_dir("snapshot_parity");
+        let fav = dir.join("01_Fav_Clip.mp4");
+        let old = dir.join("02_old.mp4");
+        let recent = dir.join("03_recent.mp4");
+        let non_mp4 = dir.join("notes.txt");
+
+        fs::write(&fav, vec![1_u8; 3000]).expect("write fav");
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(&old, vec![2_u8; 5000]).expect("write old");
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(&recent, vec![3_u8; 7000]).expect("write recent");
+        fs::write(&non_mp4, b"ignore me").expect("write txt");
+
+        let mut meta = LibraryMetadata::default();
+        meta.toggle_favourite("01_fav_clip.mp4");
+
+        let future_now = SystemTime::now() + Duration::from_secs(45 * 86_400);
+        for &(max_gb, max_days) in &[(0, 0), (0, 30), (1, 0), (1, 30)] {
+            let snap =
+                compute_storage_retention_snapshot(&dir, &meta, max_gb, max_days, future_now);
+            let usage = compute_clips_folder_usage(&dir, &meta);
+            let preview = preview_storage_retention(&dir, &meta, max_gb, max_days, future_now);
+            assert_eq!(
+                (snap.clip_count, snap.total_bytes, snap.favourite_count),
+                usage
+            );
+            assert_eq!(snap.preview, preview);
+            assert_eq!(snap.clip_count, 3);
+            assert_eq!(snap.total_bytes, 15_000);
+            assert_eq!(snap.favourite_count, 1);
+        }
+
+        let snap_age = compute_storage_retention_snapshot(&dir, &meta, 0, 30, future_now);
+        assert_eq!(snap_age.preview.deleted_by_age, 2);
+        assert_eq!(snap_age.preview.freed_bytes, 12_000);
+        assert_eq!(snap_age.preview.remaining_bytes, 3_000);
 
         let _ = fs::remove_dir_all(&dir);
     }

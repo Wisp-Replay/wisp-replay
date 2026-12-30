@@ -883,10 +883,36 @@ impl ControlApp {
         }
     }
 
-    fn render_home_clip_telemetry_strip(&self, ui: &mut egui::Ui) {
+    pub(crate) fn ensure_home_telemetry_cache(&mut self, now: SystemTime) -> &CachedHomeTelemetry {
+        let clips_meta_rev = self.library_meta_rev.get();
+        let clips_len = self.clips.len();
+        let unix_hour = system_time_unix_hour(now);
+        let cache_hit = self.home_telemetry_cache.as_ref().is_some_and(|c| {
+            c.clips_meta_rev == clips_meta_rev
+                && c.clips_len == clips_len
+                && c.unix_hour == unix_hour
+        });
+        if !cache_hit {
+            let heatmap = compute_clip_activity_heatmap(&self.clips, now);
+            let size_dist = compute_clip_size_distribution(&self.clips);
+            self.home_telemetry_cache = Some(CachedHomeTelemetry {
+                clips_meta_rev,
+                clips_len,
+                unix_hour,
+                heatmap,
+                size_dist,
+            });
+        }
+        self.home_telemetry_cache
+            .as_ref()
+            .expect("home telemetry cache initialized")
+    }
+
+    fn render_home_clip_telemetry_strip(&mut self, ui: &mut egui::Ui) {
         let total_w = ui.available_width();
-        let heatmap = compute_clip_activity_heatmap(&self.clips, SystemTime::now());
-        let dist = compute_clip_size_distribution(&self.clips);
+        let cached = self.ensure_home_telemetry_cache(SystemTime::now());
+        let heatmap = &cached.heatmap;
+        let dist = &cached.size_dist;
 
         Frame::NONE
             .fill(Color32::TRANSPARENT)
@@ -900,18 +926,18 @@ impl ControlApp {
                         ui.allocate_ui_with_layout(
                             vec2(col_w, 166.0),
                             Layout::top_down(Align::Min),
-                            |ui| paint_clip_activity_heatmap_panel(ui, col_w, &heatmap),
+                            |ui| paint_clip_activity_heatmap_panel(ui, col_w, heatmap),
                         );
                         ui.allocate_ui_with_layout(
                             vec2(col_w, 166.0),
                             Layout::top_down(Align::Min),
-                            |ui| paint_clip_size_distribution_panel(ui, col_w, &dist),
+                            |ui| paint_clip_size_distribution_panel(ui, col_w, dist),
                         );
                     });
                 } else {
-                    paint_clip_activity_heatmap_panel(ui, total_w, &heatmap);
+                    paint_clip_activity_heatmap_panel(ui, total_w, heatmap);
                     ui.add_space(16.0);
-                    paint_clip_size_distribution_panel(ui, total_w, &dist);
+                    paint_clip_size_distribution_panel(ui, total_w, dist);
                 }
             });
     }
@@ -1679,6 +1705,20 @@ pub(crate) fn weekday_mon0(year: i32, month: u32, day: u32) -> Option<usize> {
     Some((sun0 + 6) % 7)
 }
 
+pub(crate) struct CachedHomeTelemetry {
+    pub(crate) clips_meta_rev: u64,
+    pub(crate) clips_len: usize,
+    pub(crate) unix_hour: u64,
+    pub(crate) heatmap: [[u32; 24]; 7],
+    pub(crate) size_dist: ClipSizeDistribution,
+}
+
+#[inline]
+pub(crate) fn system_time_unix_hour(now: SystemTime) -> u64 {
+    now.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 3600)
+}
+
 pub(crate) fn compute_clip_activity_heatmap(
     clips: &[ClipEntry],
     now: SystemTime,
@@ -1691,22 +1731,11 @@ pub(crate) fn compute_clip_activity_heatmap(
         {
             continue;
         }
-        if let Some((date_s, time_s)) = parse_clip_date_time(&clip.name) {
-            let mut dp = date_s.split('-');
-            let y = dp.next().and_then(|s| s.parse::<i32>().ok());
-            let m = dp.next().and_then(|s| s.parse::<u32>().ok());
-            let d = dp.next().and_then(|s| s.parse::<u32>().ok());
-            let hour = time_s
-                .split(':')
-                .next()
-                .and_then(|s| s.parse::<usize>().ok());
-            if let (Some(y), Some(m), Some(d), Some(h)) = (y, m, d, hour)
-                && h < 24
-                && let Some(wd) = weekday_mon0(y, m, d)
-            {
-                grid[wd][h] = grid[wd][h].saturating_add(1);
-                continue;
-            }
+        if let Some((y, m, d, h)) = parse_clip_ymd_hour(&clip.name)
+            && let Some(wd) = weekday_mon0(y, m, d)
+        {
+            grid[wd][h] = grid[wd][h].saturating_add(1);
+            continue;
         }
         // Fallback for non-standard clip filenames using Unix UTC day/hour.
         if let Ok(dur) = clip.modified.duration_since(std::time::UNIX_EPOCH) {

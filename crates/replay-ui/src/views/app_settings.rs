@@ -208,16 +208,12 @@ impl ControlApp {
         // ── Auto-Cleanup Storage Retention (Max GB / Max Days, protects Favourites) ──
         grid_panel(ui, |ui| {
             let clips_dir = self.handle.config().clips_dir;
-            let (clip_cnt, total_bytes, fav_cnt) =
-                compute_clips_folder_usage(&clips_dir, &self.library_meta);
+            let storage_snap = self.storage_retention_snapshot();
+            let clip_cnt = storage_snap.clip_count;
+            let total_bytes = storage_snap.total_bytes;
+            let fav_cnt = storage_snap.favourite_count;
             let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let preview = preview_storage_retention(
-                &clips_dir,
-                &self.library_meta,
-                self.draft.retention_max_gb,
-                self.draft.retention_max_days,
-                SystemTime::now(),
-            );
+            let preview = storage_snap.preview;
 
             split_setting_row(
                 ui,
@@ -1806,7 +1802,14 @@ impl ControlApp {
             self.account_auto_refresh_triggered = true;
             (self.callbacks.on_account_refresh)();
         }
-        let just_installed = matches!(account.state, AccountAddonState::Installed { .. });
+        let installed_version = match &account.state {
+            AccountAddonState::Installed { version } => Some(version.as_str()),
+            _ => None,
+        };
+        let just_installed = should_force_extension_rescan(
+            &mut self.last_seen_installed_addon_version,
+            installed_version,
+        );
         self.refresh_extensions_if_stale(just_installed);
         let discovered = self.cached_extensions.clone();
         if self.logo_texture.is_none() {

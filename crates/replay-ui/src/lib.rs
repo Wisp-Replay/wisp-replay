@@ -15,6 +15,7 @@ use views::capture_settings::{AutoClipGame, KeybindSlot};
 use views::clip_player::*;
 use views::clips_library::*;
 use views::feedback::{FeedbackModalState, PassiveFeedbackBanner};
+use views::home::CachedHomeTelemetry;
 
 use icons::{
     WispIcon, icon_button_styled, icon_only_button, icon_primary_button, icon_sharp_button,
@@ -56,14 +57,14 @@ use replay_core::{
     NoiseSuppressionMode, NotificationPosition, OutputResolution, PreviewImage, QualityPreset,
     ReleaseSummaryEntry, RemixMasterSettings, RemixMixConfig, RemixMuteRegion, RemixNormalizeMode,
     RemixTrackGain, RemoteControlStatus, RunningAudioApp, SharedGpuTextureFrame,
-    SmartBitrateQuality, SourceConfidence, SubmixBus, TelemetryLevel, ToastAction, ToastMessage,
-    ToastTone, TrackWaveformData, UiThemePreset, UiWakeFn, UpdateTrack, UpdaterPhase,
-    UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
-    compute_clips_folder_usage, compute_remix_normalize_gain, default_flat_eq_bands,
+    SmartBitrateQuality, SourceConfidence, StorageRetentionSnapshot, SubmixBus, TelemetryLevel,
+    ToastAction, ToastMessage, ToastTone, TrackWaveformData, UiThemePreset, UiWakeFn, UpdateTrack,
+    UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
+    compute_remix_normalize_gain, compute_storage_retention_snapshot, default_flat_eq_bands,
     detect_game_from_executable, detect_game_from_text, discord_hard_cap_bytes,
     find_bookmarks_sidecar_path, format_mm_ss, migrate_clips_directory, parse_hotkey_spec,
-    parse_ptt_key_vk, preview_storage_retention, remove_clip_sidecars, run_storage_retention,
-    unique_derived_clip_path, unique_derived_path_with_ext, validate_feedback_draft,
+    parse_ptt_key_vk, remove_clip_sidecars, run_storage_retention, unique_derived_clip_path,
+    unique_derived_path_with_ext, validate_feedback_draft,
 };
 use serde::Deserialize;
 
@@ -727,6 +728,58 @@ impl<T: Send + 'static> SingleFlightJob<T> {
     }
 }
 
+const STORAGE_RETENTION_CACHE_TTL: Duration = Duration::from_secs(30);
+
+struct CachedStorageRetention {
+    clips_dir: PathBuf,
+    library_meta_rev: u64,
+    retention_max_gb: u32,
+    retention_max_days: u32,
+    computed_at: Instant,
+    snapshot: StorageRetentionSnapshot,
+}
+
+/// Returns `true` only when `current` transitions to an unseen path that is not already loaded,
+/// preventing an infinite per-frame `refresh_clips()` loop after deleting the latest clip or
+/// screenshot.
+pub(crate) fn should_refresh_for_new_media_path(
+    last_seen: &mut Option<PathBuf>,
+    current: Option<&Path>,
+    already_loaded: impl FnOnce() -> bool,
+) -> bool {
+    let Some(path) = current else {
+        *last_seen = None;
+        return false;
+    };
+    if last_seen.as_deref() == Some(path) {
+        return false;
+    }
+    *last_seen = Some(path.to_path_buf());
+    !already_loaded()
+}
+
+/// Returns `true` once when `AccountAddonState::Installed { version }` transitions to a newly
+/// installed version, avoiding per-frame extension directory scans while remaining installed.
+pub(crate) fn should_force_extension_rescan(
+    last_seen_version: &mut Option<String>,
+    current_installed_version: Option<&str>,
+) -> bool {
+    match current_installed_version {
+        Some(ver) => {
+            if last_seen_version.as_deref() != Some(ver) {
+                *last_seen_version = Some(ver.to_string());
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            *last_seen_version = None;
+            false
+        }
+    }
+}
+
 struct ControlApp {
     handle: EngineHandle,
     callbacks: UiCallbacks,
@@ -751,6 +804,10 @@ struct ControlApp {
     clips: Vec<ClipEntry>,
     screenshots: Vec<ScreenshotEntry>,
     last_clips_scan_dir: Option<PathBuf>,
+    last_seen_saved_clip: Option<PathBuf>,
+    last_seen_screenshot: Option<PathBuf>,
+    storage_retention_cache: Option<CachedStorageRetention>,
+    home_telemetry_cache: Option<CachedHomeTelemetry>,
     clip_textures: HashMap<PathBuf, Option<TextureHandle>>,
     clip_thumb_last_used: HashMap<PathBuf, u64>,
     thumb_use_clock: u64,
@@ -843,6 +900,8 @@ struct ControlApp {
     /// Cached `wisp-ipc` v1 companion manifests scanned periodically from `%LOCALAPPDATA%\Wisp\extensions`.
     cached_extensions: Vec<wisp_ipc::DiscoveredExtension>,
     extensions_last_scan: Instant,
+    /// Last seen `AccountAddonState::Installed { version }` so extension rescan triggers once per install.
+    last_seen_installed_addon_version: Option<String>,
     /// Ensures signed-in users trigger one automatic Closed Beta access check when opening Settings -> Extensions.
     account_auto_refresh_triggered: bool,
     /// Open In-App Bug Report & Feedback modal state (never auto-submitted).
@@ -900,6 +959,9 @@ impl ControlApp {
                 Ok(meta) => (meta, None),
                 Err(err) => (LibraryMetadata::default(), Some(err.to_string())),
             };
+        let initial_status = handle.status();
+        let last_seen_saved_clip = initial_status.last_saved_clip.map(|c| c.path);
+        let last_seen_screenshot = initial_status.last_screenshot.map(|s| s.path);
         let last_clips_scan_dir = Some(draft.clips_dir.clone());
         let diag_log_tail = "Loading recent log tail...".to_string();
 
@@ -976,6 +1038,10 @@ impl ControlApp {
             clips,
             screenshots,
             last_clips_scan_dir,
+            last_seen_saved_clip,
+            last_seen_screenshot,
+            storage_retention_cache: None,
+            home_telemetry_cache: None,
             clip_textures: HashMap::new(),
             clip_thumb_last_used: HashMap::new(),
             thumb_use_clock: 0,
@@ -1036,6 +1102,7 @@ impl ControlApp {
             advanced_audio_expanded,
             cached_extensions: scan_installed_extensions(),
             extensions_last_scan: Instant::now(),
+            last_seen_installed_addon_version: None,
             account_auto_refresh_triggered: false,
             feedback_modal: None,
             pending_open_feedback,
@@ -1049,6 +1116,46 @@ impl ControlApp {
             self.cached_extensions = scan_installed_extensions();
             self.extensions_last_scan = Instant::now();
         }
+    }
+
+    pub(crate) fn storage_retention_snapshot(&mut self) -> StorageRetentionSnapshot {
+        self.storage_retention_snapshot_at(Instant::now(), SystemTime::now())
+    }
+
+    pub(crate) fn storage_retention_snapshot_at(
+        &mut self,
+        now_mono: Instant,
+        now_wall: SystemTime,
+    ) -> StorageRetentionSnapshot {
+        let clips_dir = self.handle.config().clips_dir;
+        let meta_rev = self.library_meta_rev.get();
+        let max_gb = self.draft.retention_max_gb;
+        let max_days = self.draft.retention_max_days;
+        if let Some(ref cached) = self.storage_retention_cache
+            && cached.clips_dir == clips_dir
+            && cached.library_meta_rev == meta_rev
+            && cached.retention_max_gb == max_gb
+            && cached.retention_max_days == max_days
+            && now_mono.saturating_duration_since(cached.computed_at) < STORAGE_RETENTION_CACHE_TTL
+        {
+            return cached.snapshot;
+        }
+        let snapshot = compute_storage_retention_snapshot(
+            &clips_dir,
+            &self.library_meta,
+            max_gb,
+            max_days,
+            now_wall,
+        );
+        self.storage_retention_cache = Some(CachedStorageRetention {
+            clips_dir,
+            library_meta_rev: meta_rev,
+            retention_max_gb: max_gb,
+            retention_max_days: max_days,
+            computed_at: now_mono,
+            snapshot,
+        });
+        snapshot
     }
 
     pub(crate) fn find_compatible_extension_with_capability(
@@ -1661,6 +1768,8 @@ impl ControlApp {
         }
         self.library_meta_rev
             .set(self.library_meta_rev.get().wrapping_add(1));
+        self.storage_retention_cache = None;
+        self.home_telemetry_cache = None;
         self.last_clips_scan_dir = Some(dir);
         // Prune deleted clip & screenshot textures from GPU cache.
         let keep: HashSet<&PathBuf> = self
@@ -1780,6 +1889,7 @@ impl ControlApp {
         let mut deleted = 0_usize;
         let mut freed_bytes = 0_u64;
         let mut failed = 0_usize;
+        let mut removed_names: Vec<String> = Vec::with_capacity(targets.len());
 
         for (path, name) in targets {
             if self.trim_modal.as_ref().is_some_and(|t| t.path == path) {
@@ -1795,7 +1905,7 @@ impl ControlApp {
             match fs::remove_file(&path) {
                 Ok(()) => {
                     remove_clip_sidecars(&path);
-                    self.library_meta.remove_clip(&name);
+                    removed_names.push(name);
                     self.clip_audio_probe_cache.remove(&path);
                     self.clip_waveform_cache.remove(&path);
                     self.clip_textures.remove(&path);
@@ -1809,6 +1919,9 @@ impl ControlApp {
                     failed += 1;
                 }
             }
+        }
+        if !removed_names.is_empty() {
+            self.library_meta.remove_clips(&removed_names);
         }
 
         self.confirm_delete_clip = None;
@@ -2097,14 +2210,27 @@ impl D3d11EguiApp for ControlApp {
             }
         }
 
-        if let Some(ref saved) = status.last_saved_clip
-            && !self.clips.iter().any(|c| c.path == saved.path)
-        {
-            self.refresh_clips();
-        }
-        if let Some(ref shot) = status.last_screenshot
-            && !self.screenshots.iter().any(|s| s.path == shot.path)
-        {
+        let need_clip_refresh = should_refresh_for_new_media_path(
+            &mut self.last_seen_saved_clip,
+            status.last_saved_clip.as_ref().map(|c| c.path.as_path()),
+            || {
+                status
+                    .last_saved_clip
+                    .as_ref()
+                    .is_some_and(|saved| self.clips.iter().any(|c| c.path == saved.path))
+            },
+        );
+        let need_shot_refresh = should_refresh_for_new_media_path(
+            &mut self.last_seen_screenshot,
+            status.last_screenshot.as_ref().map(|s| s.path.as_path()),
+            || {
+                status
+                    .last_screenshot
+                    .as_ref()
+                    .is_some_and(|shot| self.screenshots.iter().any(|s| s.path == shot.path))
+            },
+        );
+        if need_clip_refresh || need_shot_refresh {
             self.refresh_clips();
         }
 
@@ -5644,5 +5770,207 @@ mod tests {
             Some("2026-12-22")
         );
         assert_eq!(format_published_date("invalid"), None);
+    }
+
+    #[test]
+    fn deleted_latest_clip_and_screenshot_trigger_single_refresh_not_per_frame_loop() {
+        let mut last_seen_clip = None;
+        let clip_a = PathBuf::from(r"C:\Clips\wisp_20261230_120000_manual.mp4");
+        let clip_b = PathBuf::from(r"C:\Clips\wisp_20261230_120500_manual.mp4");
+
+        // Initial unseen saved clip triggers exactly one refresh.
+        assert!(should_refresh_for_new_media_path(
+            &mut last_seen_clip,
+            Some(&clip_a),
+            || false
+        ));
+        // Even after deleting clip_a from `self.clips` (so already_loaded == false),
+        // subsequent frames with the same status path MUST NOT trigger another refresh.
+        for _ in 0..100 {
+            assert!(!should_refresh_for_new_media_path(
+                &mut last_seen_clip,
+                Some(&clip_a),
+                || false
+            ));
+        }
+        // Transitioning to a new saved clip triggers exactly one refresh again.
+        assert!(should_refresh_for_new_media_path(
+            &mut last_seen_clip,
+            Some(&clip_b),
+            || false
+        ));
+        assert!(!should_refresh_for_new_media_path(
+            &mut last_seen_clip,
+            Some(&clip_b),
+            || false
+        ));
+        // Clearing status resets tracking cleanly.
+        assert!(!should_refresh_for_new_media_path(
+            &mut last_seen_clip,
+            None,
+            || false
+        ));
+        assert!(last_seen_clip.is_none());
+    }
+
+    #[test]
+    fn installed_addon_state_triggers_extension_rescan_only_once_per_transition() {
+        let mut last_seen = None;
+        assert!(!should_force_extension_rescan(&mut last_seen, None));
+        assert!(should_force_extension_rescan(&mut last_seen, Some("0.2.0")));
+        // Staying in Installed { version: "0.2.0" } never forces rescan again.
+        for _ in 0..50 {
+            assert!(!should_force_extension_rescan(
+                &mut last_seen,
+                Some("0.2.0")
+            ));
+        }
+        // Upgrading to a new version triggers once.
+        assert!(should_force_extension_rescan(&mut last_seen, Some("0.3.0")));
+        assert!(!should_force_extension_rescan(
+            &mut last_seen,
+            Some("0.3.0")
+        ));
+        // Leaving Installed (e.g. reinstall flow) resets, then completing reinstall triggers once.
+        assert!(!should_force_extension_rescan(&mut last_seen, None));
+        assert!(should_force_extension_rescan(&mut last_seen, Some("0.3.0")));
+    }
+
+    #[test]
+    fn home_telemetry_cache_reuses_within_hour_and_invalidates_on_hour_rollover_or_refresh() {
+        let dir =
+            std::env::temp_dir().join(format!("wisp_ui_home_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = AppConfig {
+            clips_dir: dir.clone(),
+            ..AppConfig::default()
+        };
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let handle = EngineHandle::new(
+            tx,
+            Arc::new(Mutex::new(EngineStatus::default())),
+            Arc::new(Mutex::new(cfg)),
+        );
+        let mut app = ControlApp::new(
+            handle,
+            test_ui_callbacks(),
+            InitialTab::Home,
+            Arc::new(Mutex::new(None)),
+            Arc::new(|| {}),
+        );
+
+        let base_hour = std::time::UNIX_EPOCH + Duration::from_secs(1_798_600_000 / 3600 * 3600);
+        // Clip is 29d 23h 30m old at `base_hour`, so it falls inside the 30-day window at
+        // `base_hour` and ages out after the next hour rollover (`base_hour + 3600s`).
+        let aging_clip_time = base_hour - Duration::from_secs(30 * 86_400 - 1800);
+        app.clips.push(ClipEntry {
+            path: dir.join("wisp_20261201_140000_manual.mp4"),
+            name: "wisp_20261201_140000_manual.mp4".to_string(),
+            size_mb: 25.0,
+            modified: aging_clip_time,
+            bookmarks: Vec::new(),
+        });
+
+        let c1 = app.ensure_home_telemetry_cache(base_hour);
+        let total1: u32 = c1.heatmap.iter().flatten().sum();
+        assert_eq!(total1, 1);
+        assert_eq!(c1.size_dist.count, 1);
+        let cached_hour = c1.unix_hour;
+
+        // Same hour reuses cached entry without recomputing.
+        let c2 = app.ensure_home_telemetry_cache(base_hour + Duration::from_secs(1200));
+        assert_eq!(c2.unix_hour, cached_hour);
+        assert_eq!(c2.heatmap.iter().flatten().sum::<u32>(), 1);
+
+        // Next hour rolls over `unix_hour`, invalidating cache and aging out the 30-day clip.
+        let c3 = app.ensure_home_telemetry_cache(base_hour + Duration::from_secs(3600));
+        assert_eq!(c3.unix_hour, cached_hour + 1);
+        assert_eq!(c3.heatmap.iter().flatten().sum::<u32>(), 0);
+
+        // `refresh_clips()` clears the cache immediately.
+        app.refresh_clips();
+        assert!(app.home_telemetry_cache.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_retention_cache_invalidates_on_retention_change_refresh_and_ttl() {
+        let dir =
+            std::env::temp_dir().join(format!("wisp_ui_storage_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("wisp_20261215_120000_a.mp4"), vec![0_u8; 4096]).expect("clip a");
+
+        let cfg = AppConfig {
+            clips_dir: dir.clone(),
+            ..AppConfig::default()
+        };
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let handle = EngineHandle::new(
+            tx,
+            Arc::new(Mutex::new(EngineStatus::default())),
+            Arc::new(Mutex::new(cfg)),
+        );
+        let mut app = ControlApp::new(
+            handle,
+            test_ui_callbacks(),
+            InitialTab::Storage,
+            Arc::new(Mutex::new(None)),
+            Arc::new(|| {}),
+        );
+
+        let t0 = Instant::now();
+        let wall = SystemTime::now();
+        let s1 = app.storage_retention_snapshot_at(t0, wall);
+        assert_eq!(s1.clip_count, 1);
+
+        // Adding a clip externally is hidden within the 30s TTL cache window.
+        fs::write(dir.join("wisp_20261215_120500_b.mp4"), vec![0_u8; 4096]).expect("clip b");
+        let s2 = app.storage_retention_snapshot_at(t0 + Duration::from_secs(10), wall);
+        assert_eq!(s2.clip_count, 1);
+
+        // Changing retention limits invalidates immediately.
+        app.draft.retention_max_days = if app.draft.retention_max_days == 7 {
+            14
+        } else {
+            7
+        };
+        let s3 = app.storage_retention_snapshot_at(t0 + Duration::from_secs(10), wall);
+        assert_eq!(s3.clip_count, 2);
+
+        // Advancing past 30s TTL also recomputes.
+        fs::write(dir.join("wisp_20261215_121000_c.mp4"), vec![0_u8; 4096]).expect("clip c");
+        let s4 = app.storage_retention_snapshot_at(t0 + Duration::from_secs(41), wall);
+        assert_eq!(s4.clip_count, 3);
+
+        // `refresh_clips()` clears cache immediately.
+        app.refresh_clips();
+        assert!(app.storage_retention_cache.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_clip_ymd_hour_matches_parse_clip_date_time() {
+        for sample in [
+            "wisp_20261215_143012_456-0001_rec.mp4",
+            "replay_20260101_000000_manual.mp4",
+            "wisp_20261231_235959.mp4",
+            "wisp_20261231_240000.mp4",
+            "custom_clip.mp4",
+        ] {
+            let parsed = parse_clip_ymd_hour(sample);
+            let legacy = parse_clip_date_time(sample).and_then(|(d, t)| {
+                let mut dp = d.split('-');
+                let y = dp.next()?.parse::<i32>().ok()?;
+                let m = dp.next()?.parse::<u32>().ok()?;
+                let day = dp.next()?.parse::<u32>().ok()?;
+                let h = t.split(':').next()?.parse::<usize>().ok()?;
+                (h < 24).then_some((y, m, day, h))
+            });
+            assert_eq!(parsed, legacy, "mismatch for {sample}");
+        }
     }
 }

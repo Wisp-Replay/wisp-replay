@@ -8,13 +8,20 @@
 mod d3d11_host;
 pub mod icons;
 pub mod theme;
+mod tracked_state;
 mod views;
+
+use tracked_state::{
+    BookmarksFingerprint, ClipsFingerprint, LibraryMetaFingerprint, TrackedBookmarks, TrackedClips,
+    TrackedLibraryMeta, bookmarks_fingerprint,
+};
 
 use views::audio_remix_editor::*;
 use views::capture_settings::{AutoClipGame, KeybindSlot};
 use views::clip_player::*;
 use views::clips_library::*;
 use views::feedback::{FeedbackModalState, PassiveFeedbackBanner};
+use views::home::CachedHomeTelemetry;
 
 use icons::{
     WispIcon, icon_button_styled, icon_only_button, icon_primary_button, icon_sharp_button,
@@ -44,25 +51,26 @@ use replay_core::{
     AccountAddonSnapshot, AccountAddonState, AppConfig, AudioDeviceInfo, AudioProfilePreset,
     AudioTrackCategory, AudioTrackMode, BufferStorageMode, CaptureSourceKind, CaptureSourcePreview,
     CaptureTarget, ClipAudioTrackInfo, ClipAudioWaveforms, ClipBookmark, ClipEventMeta,
-    ClipPlayerSession, ClipRemixProbe, ClipRemixRequest, ClipRemixSummary, Cs2GsiStatus,
-    CustomFolder, DEFAULT_TOAST_DURATION_MS, DISCORD_SHARE_PRESETS_MB, EngineCommand, EngineHandle,
-    EngineState, EngineStatus, FEEDBACK_ACTUAL_MAX_CHARS, FEEDBACK_ACTUAL_MIN_CHARS,
-    FEEDBACK_CONTACT_MAX_CHARS, FEEDBACK_EXPECTED_MAX_CHARS, FEEDBACK_REDACTION_MARKER,
-    FEEDBACK_WORKAROUND_MAX_CHARS, FeedbackCategory, FeedbackDraftContext, FeedbackDraftInput,
-    FeedbackKind, FeedbackPreviewSummary, FeedbackReportSubmitResponseV1, FeedbackTriggerSource,
-    LibraryMetadata, LiveMixMeterSnapshot, MAX_LOOKBACK_SECS, MAX_SHORT_CLIP_SECS, MAX_TARGET_FPS,
-    MAX_VST3_SLOTS, MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT, MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS,
+    ClipPlayerSession, ClipRemixProbe, ClipRemixRequest, ClipRemixSummary,
+    ClipsLayoutMigrationReport, Cs2GsiStatus, CustomFolder, DEFAULT_TOAST_DURATION_MS,
+    DISCORD_SHARE_PRESETS_MB, EngineCommand, EngineHandle, EngineState, EngineStatus,
+    FEEDBACK_ACTUAL_MAX_CHARS, FEEDBACK_ACTUAL_MIN_CHARS, FEEDBACK_CONTACT_MAX_CHARS,
+    FEEDBACK_EXPECTED_MAX_CHARS, FEEDBACK_REDACTION_MARKER, FEEDBACK_WORKAROUND_MAX_CHARS,
+    FeedbackCategory, FeedbackDraftContext, FeedbackDraftInput, FeedbackKind,
+    FeedbackPreviewSummary, FeedbackReportSubmitResponseV1, FeedbackTriggerSource, LibraryMetadata,
+    LiveMixMeterSnapshot, MAX_LOOKBACK_SECS, MAX_SHORT_CLIP_SECS, MAX_TARGET_FPS, MAX_VST3_SLOTS,
+    MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT, MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS,
     MIN_SHORT_CLIP_SECS, MicChannelMode, MicDspPreset, MicInputMode, MixerChannelId,
     NoiseSuppressionMode, NotificationPosition, OutputResolution, PreviewImage, QualityPreset,
     ReleaseSummaryEntry, RemixMasterSettings, RemixMixConfig, RemixMuteRegion, RemixNormalizeMode,
     RemixTrackGain, RemoteControlStatus, RunningAudioApp, SharedGpuTextureFrame,
-    SmartBitrateQuality, SourceConfidence, SubmixBus, TelemetryLevel, ToastAction, ToastMessage,
-    ToastTone, TrackWaveformData, UiThemePreset, UiWakeFn, UpdateTrack, UpdaterPhase,
-    UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
-    compute_clips_folder_usage, compute_remix_normalize_gain, default_flat_eq_bands,
+    SmartBitrateQuality, SourceConfidence, StorageRetentionSnapshot, SubmixBus, TelemetryLevel,
+    ToastAction, ToastMessage, ToastTone, TrackWaveformData, UiThemePreset, UiWakeFn, UpdateTrack,
+    UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
+    compute_remix_normalize_gain, compute_storage_retention_snapshot, default_flat_eq_bands,
     detect_game_from_executable, detect_game_from_text, discord_hard_cap_bytes,
-    find_bookmarks_sidecar_path, format_mm_ss, migrate_clips_directory, parse_hotkey_spec,
-    parse_ptt_key_vk, preview_storage_retention, remove_clip_sidecars, run_storage_retention,
+    find_bookmarks_sidecar_path, format_mm_ss, organize_clips_directory_if_needed,
+    parse_hotkey_spec, parse_ptt_key_vk, remove_clip_sidecars, run_storage_retention,
     unique_derived_clip_path, unique_derived_path_with_ext, validate_feedback_draft,
 };
 use serde::Deserialize;
@@ -399,6 +407,7 @@ impl LibraryFilter {
         }
     }
 
+    #[cfg(test)]
     fn matches(&self, clip: &ClipEntry, now: SystemTime, meta: &LibraryMetadata) -> bool {
         match self {
             Self::All => true,
@@ -448,10 +457,103 @@ struct LoadedSourceCard {
     texture: Option<TextureHandle>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ClipLibraryCacheKey {
+    pub(crate) clips_rev: u64,
+    pub(crate) clips_fp: ClipsFingerprint,
+    pub(crate) library_meta_rev: u64,
+    pub(crate) library_meta_fp: LibraryMetaFingerprint,
+    pub(crate) filter: LibraryFilter,
+    pub(crate) group_by_match: bool,
+}
+
+pub(crate) struct CachedClipLibraryView {
+    pub(crate) key: ClipLibraryCacheKey,
+    pub(crate) built_at: SystemTime,
+    /// Earliest timestamp when a time-window filter (`Today` / `ThisWeek`) could drop a clip.
+    pub(crate) expires_at: Option<SystemTime>,
+    pub(crate) visible_clips: Vec<ClipEntry>,
+    pub(crate) visible_index_by_path: HashMap<PathBuf, usize>,
+    pub(crate) clip_groups: Vec<ClipGroup>,
+}
+
+impl CachedClipLibraryView {
+    fn is_valid(&self, key: &ClipLibraryCacheKey, now: SystemTime) -> bool {
+        if self.key != *key {
+            return false;
+        }
+        if matches!(
+            self.key.filter,
+            LibraryFilter::Today | LibraryFilter::ThisWeek
+        ) {
+            if now < self.built_at {
+                return false;
+            }
+            if let Some(exp) = self.expires_at
+                && now >= exp
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LibrarySidebarCacheKey {
+    clips_rev: u64,
+    clips_fp: ClipsFingerprint,
+    library_meta_rev: u64,
+    library_meta_fp: LibraryMetaFingerprint,
+}
+
+struct CachedLibrarySidebarStats {
+    key: LibrarySidebarCacheKey,
+    built_at: SystemTime,
+    expires_at: Option<SystemTime>,
+    all_n: usize,
+    today_n: usize,
+    week_n: usize,
+    fav_n: usize,
+    edited_n: usize,
+    detected_games: Vec<(String, usize)>,
+    folder_counts: Vec<(String, String, usize)>,
+}
+
+impl CachedLibrarySidebarStats {
+    fn is_valid(&self, key: &LibrarySidebarCacheKey, now: SystemTime) -> bool {
+        if self.key != *key || now < self.built_at {
+            return false;
+        }
+        if let Some(exp) = self.expires_at
+            && now >= exp
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn earliest_window_expiry(
+    current: Option<SystemTime>,
+    modified: SystemTime,
+    window: Duration,
+) -> Option<SystemTime> {
+    let exp = modified
+        .checked_add(window)
+        .and_then(|t| t.checked_add(Duration::from_nanos(1)));
+    match (current, exp) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (None, b) => b,
+        (a, None) => a,
+    }
+}
+
 struct ActiveClipPreview {
     path: PathBuf,
     name: String,
-    bookmarks: Vec<ClipBookmark>,
+    bookmarks: TrackedBookmarks,
+    timeline_markers_cache: CachedTimelineMarkers,
     session: Box<dyn ClipPlayerSession>,
     texture: Option<TextureHandle>,
     shared_gpu_enabled: bool,
@@ -463,6 +565,51 @@ struct ActiveClipPreview {
     /// Active mouse drag-scrub PTS (seconds) while dragging the COPE velocity curve so the
     /// curve tracks the cursor smoothly at 60+ FPS while video frames lockstep underneath.
     scrub_pts_secs: Option<f64>,
+}
+
+impl ActiveClipPreview {
+    fn new(
+        path: PathBuf,
+        name: String,
+        bookmarks: Vec<ClipBookmark>,
+        session: Box<dyn ClipPlayerSession>,
+    ) -> Self {
+        Self {
+            path,
+            name,
+            bookmarks: TrackedBookmarks::new(bookmarks),
+            timeline_markers_cache: CachedTimelineMarkers::default(),
+            session,
+            texture: None,
+            shared_gpu_enabled: true,
+            shared_gpu_frame: None,
+            last_frame_seq: 0,
+            displayed_pts_secs: 0.0,
+            scrub_pts_secs: None,
+        }
+    }
+
+    pub(crate) fn bookmarks(&self) -> &[ClipBookmark] {
+        self.bookmarks.as_slice()
+    }
+
+    pub(crate) fn set_bookmarks(&mut self, bookmarks: Vec<ClipBookmark>) {
+        self.bookmarks.replace(bookmarks);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mutate_bookmarks<R>(&mut self, f: impl FnOnce(&mut Vec<ClipBookmark>) -> R) -> R {
+        self.bookmarks.mutate(f)
+    }
+
+    pub(crate) fn timeline_markers(&mut self, dur: f32) -> &[CachedTimelineMarker] {
+        self.timeline_markers_cache.get_or_build(
+            &self.path,
+            self.bookmarks.as_slice(),
+            self.bookmarks.rev(),
+            dur,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -727,6 +874,150 @@ impl<T: Send + 'static> SingleFlightJob<T> {
     }
 }
 
+const STORAGE_RETENTION_CACHE_TTL: Duration = Duration::from_secs(30);
+
+struct CachedStorageRetention {
+    clips_dir: PathBuf,
+    library_meta_rev: u64,
+    retention_max_gb: u32,
+    retention_max_days: u32,
+    computed_at: Instant,
+    snapshot: StorageRetentionSnapshot,
+}
+
+/// Returns `true` only when `current` transitions to an unseen path that is not already loaded,
+/// preventing an infinite per-frame `refresh_clips()` loop after deleting the latest clip or
+/// screenshot.
+pub(crate) fn should_refresh_for_new_media_path(
+    last_seen: &mut Option<PathBuf>,
+    current: Option<&Path>,
+    already_loaded: impl FnOnce() -> bool,
+) -> bool {
+    let Some(path) = current else {
+        *last_seen = None;
+        return false;
+    };
+    if last_seen.as_deref() == Some(path) {
+        return false;
+    }
+    *last_seen = Some(path.to_path_buf());
+    !already_loaded()
+}
+
+/// Returns `true` once when `AccountAddonState::Installed { version }` transitions to a newly
+/// installed version, avoiding per-frame extension directory scans while remaining installed.
+pub(crate) fn should_force_extension_rescan(
+    last_seen_version: &mut Option<String>,
+    current_installed_version: Option<&str>,
+) -> bool {
+    match current_installed_version {
+        Some(ver) => {
+            if last_seen_version.as_deref() != Some(ver) {
+                *last_seen_version = Some(ver.to_string());
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            *last_seen_version = None;
+            false
+        }
+    }
+}
+
+struct ClipsDirMigrationOutcome {
+    clips_dir: PathBuf,
+    report: std::io::Result<ClipsLayoutMigrationReport>,
+}
+
+/// Non-blocking single-flight background `.wisp/` migration coordinator so opening the app window
+/// or switching clips folders never stalls the UI thread on legacy clip libraries.
+///
+/// Deduplicates requests for the same directory while in-flight, queues at most one pending
+/// folder switch, and suppresses late wakeups after UI teardown via [`SingleFlightJob`].
+struct ClipsDirMigrationWorker {
+    job: SingleFlightJob<ClipsDirMigrationOutcome>,
+    in_flight_dir: Option<PathBuf>,
+    pending_dir: Option<PathBuf>,
+    completed_dirs: HashSet<PathBuf>,
+}
+
+impl ClipsDirMigrationWorker {
+    fn new() -> Self {
+        Self {
+            job: SingleFlightJob::new(),
+            in_flight_dir: None,
+            pending_dir: None,
+            completed_dirs: HashSet::new(),
+        }
+    }
+
+    fn request(&mut self, clips_dir: PathBuf, wake: UiWakeFn) -> bool {
+        self.request_with_runner(clips_dir, wake, |dir| {
+            organize_clips_directory_if_needed(&dir)
+        })
+    }
+
+    fn request_with_runner<F>(&mut self, clips_dir: PathBuf, wake: UiWakeFn, runner: F) -> bool
+    where
+        F: FnOnce(PathBuf) -> std::io::Result<ClipsLayoutMigrationReport> + Send + 'static,
+    {
+        if self.completed_dirs.contains(&clips_dir) {
+            return false;
+        }
+        if self.in_flight_dir.as_ref() == Some(&clips_dir) {
+            self.pending_dir = None;
+            return false;
+        }
+        if self.job.is_busy() {
+            self.pending_dir = Some(clips_dir);
+            return false;
+        }
+        let dir_for_worker = clips_dir.clone();
+        match self.job.trigger(
+            "wisp-clips-migrate",
+            move || {
+                let report = runner(dir_for_worker.clone());
+                ClipsDirMigrationOutcome {
+                    clips_dir: dir_for_worker,
+                    report,
+                }
+            },
+            move || {
+                (wake)();
+            },
+        ) {
+            Ok(true) => {
+                self.in_flight_dir = Some(clips_dir);
+                true
+            }
+            Ok(false) | Err(_) => false,
+        }
+    }
+
+    fn poll(&mut self, wake: UiWakeFn) -> Option<ClipsDirMigrationOutcome> {
+        let polled = self.job.poll()?;
+        self.in_flight_dir = None;
+        let outcome = match polled {
+            Ok(outcome) => {
+                if let Ok(report) = outcome.report
+                    && report.skipped_conflicts == 0
+                    && report.failed_ops == 0
+                {
+                    self.completed_dirs.insert(outcome.clips_dir.clone());
+                }
+                Some(outcome)
+            }
+            Err(()) => None,
+        };
+        if let Some(next_dir) = self.pending_dir.take() {
+            self.request(next_dir, wake);
+        }
+        outcome
+    }
+}
+
 struct ControlApp {
     handle: EngineHandle,
     callbacks: UiCallbacks,
@@ -748,9 +1039,16 @@ struct ControlApp {
     sources_loading: bool,
     source_rx: Option<Receiver<Vec<CaptureSourcePreview>>>,
     // Async MP4 clip & PNG screenshot thumbnails + inline delete confirmation & lossless trimmer
-    clips: Vec<ClipEntry>,
+    clips: TrackedClips,
+    clip_library_cache: Option<Arc<CachedClipLibraryView>>,
+    library_sidebar_cache: Option<Arc<CachedLibrarySidebarStats>>,
     screenshots: Vec<ScreenshotEntry>,
     last_clips_scan_dir: Option<PathBuf>,
+    last_seen_saved_clip: Option<PathBuf>,
+    last_seen_screenshot: Option<PathBuf>,
+    storage_retention_cache: Option<CachedStorageRetention>,
+    home_telemetry_cache: Option<CachedHomeTelemetry>,
+    clips_migration: ClipsDirMigrationWorker,
     clip_textures: HashMap<PathBuf, Option<TextureHandle>>,
     clip_thumb_last_used: HashMap<PathBuf, u64>,
     thumb_use_clock: u64,
@@ -773,11 +1071,10 @@ struct ControlApp {
     active_preview: Option<ActiveClipPreview>,
     ui_wake: UiWakeFn,
     // Favourites & custom folders metadata persisted to `<clips_dir>/.wisp/library.toml`
-    library_meta: LibraryMetadata,
+    library_meta: TrackedLibraryMeta,
     /// Non-`None` when `.wisp/library.toml` could not be loaded for the active clips folder;
     /// prevents overwriting an unreadable/locked metadata file with empty defaults.
     library_meta_load_error: Option<String>,
-    library_meta_rev: std::cell::Cell<u64>,
     library_group_by_match: bool,
     collapsed_clip_groups: HashSet<String>,
     selected_clips: HashSet<PathBuf>,
@@ -843,6 +1140,8 @@ struct ControlApp {
     /// Cached `wisp-ipc` v1 companion manifests scanned periodically from `%LOCALAPPDATA%\Wisp\extensions`.
     cached_extensions: Vec<wisp_ipc::DiscoveredExtension>,
     extensions_last_scan: Instant,
+    /// Last seen `AccountAddonState::Installed { version }` so extension rescan triggers once per install.
+    last_seen_installed_addon_version: Option<String>,
     /// Ensures signed-in users trigger one automatic Closed Beta access check when opening Settings -> Extensions.
     account_auto_refresh_triggered: bool,
     /// Open In-App Bug Report & Feedback modal state (never auto-submitted).
@@ -853,6 +1152,8 @@ struct ControlApp {
     passive_feedback_banner: Option<PassiveFeedbackBanner>,
     /// Banner keys dismissed during this session.
     dismissed_feedback_banners: HashSet<String>,
+    /// Last `EngineStatus::overlay_exclusive_fs_events` count dismissed in the UI.
+    dismissed_overlay_fse_event_count: u64,
 }
 
 /// Poll an active background worker slot (`discord_share_job`, `cope_export_job`, or
@@ -892,7 +1193,6 @@ impl ControlApp {
         };
         let monitors = (callbacks.on_list_monitors)();
         let (playback_devices, mic_devices) = (callbacks.on_list_audio_devices)();
-        let _ = migrate_clips_directory(&draft.clips_dir);
         let clips = scan_clips_dir(&draft.clips_dir);
         let screenshots = scan_screenshots_dir(&draft.clips_dir);
         let (library_meta, library_meta_load_error) =
@@ -900,7 +1200,12 @@ impl ControlApp {
                 Ok(meta) => (meta, None),
                 Err(err) => (LibraryMetadata::default(), Some(err.to_string())),
             };
+        let initial_status = handle.status();
+        let last_seen_saved_clip = initial_status.last_saved_clip.map(|c| c.path);
+        let last_seen_screenshot = initial_status.last_screenshot.map(|s| s.path);
         let last_clips_scan_dir = Some(draft.clips_dir.clone());
+        let mut clips_migration = ClipsDirMigrationWorker::new();
+        clips_migration.request(draft.clips_dir.clone(), Arc::clone(&ui_wake));
         let diag_log_tail = "Loading recent log tail...".to_string();
 
         // Single lightweight background worker for MP4 & PNG thumbnails (blocks when idle = 0% CPU).
@@ -973,9 +1278,16 @@ impl ControlApp {
             source_cards: Vec::new(),
             sources_loading: false,
             source_rx: None,
-            clips,
+            clips: TrackedClips::new(clips),
+            clip_library_cache: None,
+            library_sidebar_cache: None,
             screenshots,
             last_clips_scan_dir,
+            last_seen_saved_clip,
+            last_seen_screenshot,
+            storage_retention_cache: None,
+            home_telemetry_cache: None,
+            clips_migration,
             clip_textures: HashMap::new(),
             clip_thumb_last_used: HashMap::new(),
             thumb_use_clock: 0,
@@ -991,9 +1303,8 @@ impl ControlApp {
             last_remix_export: None,
             active_preview: None,
             ui_wake,
-            library_meta,
+            library_meta: TrackedLibraryMeta::new(library_meta),
             library_meta_load_error,
-            library_meta_rev: std::cell::Cell::new(0),
             library_group_by_match: true,
             collapsed_clip_groups: HashSet::new(),
             selected_clips: HashSet::new(),
@@ -1036,11 +1347,13 @@ impl ControlApp {
             advanced_audio_expanded,
             cached_extensions: scan_installed_extensions(),
             extensions_last_scan: Instant::now(),
+            last_seen_installed_addon_version: None,
             account_auto_refresh_triggered: false,
             feedback_modal: None,
             pending_open_feedback,
             passive_feedback_banner,
             dismissed_feedback_banners: HashSet::new(),
+            dismissed_overlay_fse_event_count: 0,
         }
     }
 
@@ -1049,6 +1362,46 @@ impl ControlApp {
             self.cached_extensions = scan_installed_extensions();
             self.extensions_last_scan = Instant::now();
         }
+    }
+
+    pub(crate) fn storage_retention_snapshot(&mut self) -> StorageRetentionSnapshot {
+        self.storage_retention_snapshot_at(Instant::now(), SystemTime::now())
+    }
+
+    pub(crate) fn storage_retention_snapshot_at(
+        &mut self,
+        now_mono: Instant,
+        now_wall: SystemTime,
+    ) -> StorageRetentionSnapshot {
+        let clips_dir = self.handle.config().clips_dir;
+        let meta_rev = self.library_meta.rev();
+        let max_gb = self.draft.retention_max_gb;
+        let max_days = self.draft.retention_max_days;
+        if let Some(ref cached) = self.storage_retention_cache
+            && cached.clips_dir == clips_dir
+            && cached.library_meta_rev == meta_rev
+            && cached.retention_max_gb == max_gb
+            && cached.retention_max_days == max_days
+            && now_mono.saturating_duration_since(cached.computed_at) < STORAGE_RETENTION_CACHE_TTL
+        {
+            return cached.snapshot;
+        }
+        let snapshot = compute_storage_retention_snapshot(
+            &clips_dir,
+            &self.library_meta,
+            max_gb,
+            max_days,
+            now_wall,
+        );
+        self.storage_retention_cache = Some(CachedStorageRetention {
+            clips_dir,
+            library_meta_rev: meta_rev,
+            retention_max_gb: max_gb,
+            retention_max_days: max_days,
+            computed_at: now_mono,
+            snapshot,
+        });
+        snapshot
     }
 
     pub(crate) fn find_compatible_extension_with_capability(
@@ -1632,12 +1985,294 @@ impl ControlApp {
         }
     }
 
+    fn invalidate_library_caches(&mut self) {
+        self.clip_library_cache = None;
+        self.library_sidebar_cache = None;
+    }
+
+    fn sync_active_preview_bookmarks_from_clips(&mut self) {
+        let Some(ref mut preview) = self.active_preview else {
+            return;
+        };
+        if let Some(clip) = self.clips.iter().find(|c| c.path == preview.path)
+            && preview.bookmarks() != clip.bookmarks.as_slice()
+        {
+            preview.set_bookmarks(clip.bookmarks.clone());
+        }
+    }
+
+    pub(crate) fn replace_clips(&mut self, clips: Vec<ClipEntry>) {
+        self.clips.replace(clips);
+        self.invalidate_library_caches();
+        self.sync_active_preview_bookmarks_from_clips();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mutate_clips<R>(&mut self, f: impl FnOnce(&mut Vec<ClipEntry>) -> R) -> R {
+        let out = self.clips.mutate(f);
+        self.invalidate_library_caches();
+        self.sync_active_preview_bookmarks_from_clips();
+        out
+    }
+
+    pub(crate) fn replace_library_meta(&mut self, meta: LibraryMetadata) {
+        self.library_meta.replace(meta);
+        self.invalidate_library_caches();
+    }
+
+    pub(crate) fn mutate_library_meta<R>(
+        &mut self,
+        f: impl FnOnce(&mut LibraryMetadata) -> R,
+    ) -> R {
+        let out = self.library_meta.mutate(f);
+        self.invalidate_library_caches();
+        out
+    }
+
+    pub(crate) fn mutate_and_save_library_meta<R>(
+        &mut self,
+        f: impl FnOnce(&mut LibraryMetadata) -> R,
+    ) -> R {
+        let out = self.mutate_library_meta(f);
+        self.save_library_meta();
+        out
+    }
+
+    pub(crate) fn clip_library_view(&mut self, now: SystemTime) -> Arc<CachedClipLibraryView> {
+        let key = ClipLibraryCacheKey {
+            clips_rev: self.clips.rev(),
+            clips_fp: self.clips.fingerprint(),
+            library_meta_rev: self.library_meta.rev(),
+            library_meta_fp: self.library_meta.fingerprint(),
+            filter: self.library_filter.clone(),
+            group_by_match: self.library_group_by_match,
+        };
+        if let Some(ref cached) = self.clip_library_cache
+            && cached.is_valid(&key, now)
+        {
+            return Arc::clone(cached);
+        }
+
+        // Pre-index metadata for O(N) filtering on large libraries instead of O(N^2) linear scans.
+        let mut visible_clips: Vec<ClipEntry> = Vec::new();
+        let mut expires_at: Option<SystemTime> = None;
+
+        match &self.library_filter {
+            LibraryFilter::All => {
+                visible_clips.extend_from_slice(self.clips.as_slice());
+            }
+            LibraryFilter::Today => {
+                let window = Duration::from_secs(24 * 3600);
+                for c in &self.clips {
+                    if now.duration_since(c.modified).unwrap_or_default() <= window {
+                        expires_at = earliest_window_expiry(expires_at, c.modified, window);
+                        visible_clips.push(c.clone());
+                    }
+                }
+            }
+            LibraryFilter::ThisWeek => {
+                let window = Duration::from_secs(7 * 24 * 3600);
+                for c in &self.clips {
+                    if now.duration_since(c.modified).unwrap_or_default() <= window {
+                        expires_at = earliest_window_expiry(expires_at, c.modified, window);
+                        visible_clips.push(c.clone());
+                    }
+                }
+            }
+            LibraryFilter::Favourites => {
+                let favs_lower: HashSet<String> = self
+                    .library_meta
+                    .favourites
+                    .iter()
+                    .map(|f| f.to_ascii_lowercase())
+                    .collect();
+                for c in &self.clips {
+                    if favs_lower.contains(&c.name.to_ascii_lowercase()) {
+                        visible_clips.push(c.clone());
+                    }
+                }
+            }
+            LibraryFilter::Edited => {
+                for c in &self.clips {
+                    if is_edited_clip_name(&c.name) {
+                        visible_clips.push(c.clone());
+                    }
+                }
+            }
+            LibraryFilter::Game(game_name) => {
+                let matching_lower: HashSet<String> = self
+                    .library_meta
+                    .clips
+                    .iter()
+                    .filter(|(_, m)| {
+                        m.game
+                            .as_deref()
+                            .is_some_and(|g| g.eq_ignore_ascii_case(game_name))
+                    })
+                    .map(|(k, _)| k.to_ascii_lowercase())
+                    .collect();
+                for c in &self.clips {
+                    if matching_lower.contains(&c.name.to_ascii_lowercase()) {
+                        visible_clips.push(c.clone());
+                    }
+                }
+            }
+            LibraryFilter::Folder(folder_id) => {
+                let folder_clips_lower: HashSet<String> = self
+                    .library_meta
+                    .folders
+                    .iter()
+                    .find(|f| f.id == *folder_id)
+                    .map(|f| f.clips.iter().map(|c| c.to_ascii_lowercase()).collect())
+                    .unwrap_or_default();
+                for c in &self.clips {
+                    if folder_clips_lower.contains(&c.name.to_ascii_lowercase()) {
+                        visible_clips.push(c.clone());
+                    }
+                }
+            }
+        }
+
+        let mut visible_index_by_path: HashMap<PathBuf, usize> =
+            HashMap::with_capacity(visible_clips.len());
+        for (idx, clip) in visible_clips.iter().enumerate() {
+            visible_index_by_path.insert(clip.path.clone(), idx);
+        }
+
+        let clip_groups = if self.library_group_by_match {
+            build_clip_groups(&visible_clips, &self.library_meta)
+        } else {
+            Vec::new()
+        };
+
+        let cached = Arc::new(CachedClipLibraryView {
+            key,
+            built_at: now,
+            expires_at,
+            visible_clips,
+            visible_index_by_path,
+            clip_groups,
+        });
+        self.clip_library_cache = Some(Arc::clone(&cached));
+        cached
+    }
+
+    fn library_sidebar_stats(&mut self, now: SystemTime) -> Arc<CachedLibrarySidebarStats> {
+        let key = LibrarySidebarCacheKey {
+            clips_rev: self.clips.rev(),
+            clips_fp: self.clips.fingerprint(),
+            library_meta_rev: self.library_meta.rev(),
+            library_meta_fp: self.library_meta.fingerprint(),
+        };
+        if let Some(ref cached) = self.library_sidebar_cache
+            && cached.is_valid(&key, now)
+        {
+            return Arc::clone(cached);
+        }
+
+        let day_window = Duration::from_secs(24 * 3600);
+        let week_window = Duration::from_secs(7 * 24 * 3600);
+        let favs_lower: HashSet<String> = self
+            .library_meta
+            .favourites
+            .iter()
+            .map(|f| f.to_ascii_lowercase())
+            .collect();
+        let meta_by_lower: HashMap<String, &ClipEventMeta> = if self.library_meta.clips.is_empty() {
+            HashMap::new()
+        } else {
+            self.library_meta
+                .clips
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                .collect()
+        };
+        let mut clip_folder_by_lower: HashMap<String, Vec<usize>> = HashMap::new();
+        for (fi, folder) in self.library_meta.folders.iter().enumerate() {
+            for cname in &folder.clips {
+                clip_folder_by_lower
+                    .entry(cname.to_ascii_lowercase())
+                    .or_default()
+                    .push(fi);
+            }
+        }
+
+        let mut today_n = 0_usize;
+        let mut week_n = 0_usize;
+        let mut fav_n = 0_usize;
+        let mut edited_n = 0_usize;
+        let mut expires_at: Option<SystemTime> = None;
+        let mut game_counts: HashMap<String, (String, usize)> = HashMap::new();
+        let mut folder_tallies = vec![0_usize; self.library_meta.folders.len()];
+
+        for clip in &self.clips {
+            let age = now.duration_since(clip.modified).unwrap_or_default();
+            if age <= day_window {
+                today_n += 1;
+                expires_at = earliest_window_expiry(expires_at, clip.modified, day_window);
+            }
+            if age <= week_window {
+                week_n += 1;
+                expires_at = earliest_window_expiry(expires_at, clip.modified, week_window);
+            }
+            if is_edited_clip_name(&clip.name) {
+                edited_n += 1;
+            }
+            let lower_name = clip.name.to_ascii_lowercase();
+            if favs_lower.contains(&lower_name) {
+                fav_n += 1;
+            }
+            if let Some(game) = self
+                .library_meta
+                .clips
+                .get(&clip.name)
+                .or_else(|| meta_by_lower.get(&lower_name).copied())
+                .and_then(|m| m.game.as_deref())
+            {
+                let game_key = game.to_ascii_lowercase();
+                game_counts
+                    .entry(game_key)
+                    .and_modify(|(_, count)| *count += 1)
+                    .or_insert_with(|| (game.to_string(), 1));
+            }
+            if let Some(indices) = clip_folder_by_lower.get(&lower_name) {
+                for &fi in indices {
+                    folder_tallies[fi] += 1;
+                }
+            }
+        }
+
+        let mut detected_games: Vec<(String, usize)> = game_counts.into_values().collect();
+        detected_games.sort_by_key(|a| a.0.to_ascii_lowercase());
+
+        let folder_counts: Vec<(String, String, usize)> = self
+            .library_meta
+            .folders
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| (f.id.clone(), f.name.clone(), folder_tallies[fi]))
+            .collect();
+
+        let cached = Arc::new(CachedLibrarySidebarStats {
+            key,
+            built_at: now,
+            expires_at,
+            all_n: self.clips.len(),
+            today_n,
+            week_n,
+            fav_n,
+            edited_n,
+            detected_games,
+            folder_counts,
+        });
+        self.library_sidebar_cache = Some(Arc::clone(&cached));
+        cached
+    }
+
     fn refresh_clips(&mut self) {
         let dir = self.handle.config().clips_dir;
-        if self.last_clips_scan_dir.as_ref() != Some(&dir) {
-            let _ = migrate_clips_directory(&dir);
-        }
-        self.clips = scan_clips_dir(&dir);
+        let dir_changed = self.last_clips_scan_dir.as_ref() != Some(&dir);
+        self.replace_clips(scan_clips_dir(&dir));
         self.screenshots = scan_screenshots_dir(&dir);
         match LibraryMetadata::try_load(&dir) {
             Ok(mut meta) => {
@@ -1645,12 +2280,12 @@ impl ControlApp {
                 if changed {
                     let _ = meta.save(&dir);
                 }
-                self.library_meta = meta;
+                self.replace_library_meta(meta);
                 self.library_meta_load_error = None;
             }
             Err(err) => {
                 if self.last_clips_scan_dir.as_ref() != Some(&dir) {
-                    self.library_meta = LibraryMetadata::default();
+                    self.replace_library_meta(LibraryMetadata::default());
                     self.library_meta_load_error = Some(err.to_string());
                 }
                 self.show_error_toast(
@@ -1659,9 +2294,12 @@ impl ControlApp {
                 );
             }
         }
-        self.library_meta_rev
-            .set(self.library_meta_rev.get().wrapping_add(1));
-        self.last_clips_scan_dir = Some(dir);
+        self.storage_retention_cache = None;
+        self.home_telemetry_cache = None;
+        self.last_clips_scan_dir = Some(dir.clone());
+        if dir_changed {
+            self.clips_migration.request(dir, Arc::clone(&self.ui_wake));
+        }
         // Prune deleted clip & screenshot textures from GPU cache.
         let keep: HashSet<&PathBuf> = self
             .clips
@@ -1674,6 +2312,18 @@ impl ControlApp {
         // Thumbnails load lazily on visibility inside Library galleries (zero eager decode spikes).
     }
 
+    fn poll_clips_migration(&mut self) {
+        let Some(outcome) = self.clips_migration.poll(Arc::clone(&self.ui_wake)) else {
+            return;
+        };
+        if let Ok(report) = outcome.report
+            && report.total_changes() > 0
+            && self.handle.config().clips_dir == outcome.clips_dir
+        {
+            self.refresh_clips();
+        }
+    }
+
     fn open_clip_preview(
         &mut self,
         path: PathBuf,
@@ -1683,9 +2333,12 @@ impl ControlApp {
     ) {
         self.confirm_delete_clip = None;
         self.confirm_delete_bulk = None;
-        if let Some(ref existing) = self.active_preview
+        if let Some(ref mut existing) = self.active_preview
             && existing.path == path
         {
+            if existing.bookmarks() != bookmarks.as_slice() {
+                existing.set_bookmarks(bookmarks);
+            }
             existing.session.set_loop_range(None);
             existing.session.set_playing(autoplay);
             return;
@@ -1700,18 +2353,7 @@ impl ControlApp {
                 if autoplay {
                     session.set_playing(true);
                 }
-                self.active_preview = Some(ActiveClipPreview {
-                    path,
-                    name,
-                    bookmarks,
-                    session,
-                    texture: None,
-                    shared_gpu_enabled: true,
-                    shared_gpu_frame: None,
-                    last_frame_seq: 0,
-                    displayed_pts_secs: 0.0,
-                    scrub_pts_secs: None,
-                });
+                self.active_preview = Some(ActiveClipPreview::new(path, name, bookmarks, session));
             }
             Err(err) => {
                 self.show_error_toast("Preview Unavailable", &err);
@@ -1758,8 +2400,6 @@ impl ControlApp {
     }
 
     fn save_library_meta(&self) {
-        self.library_meta_rev
-            .set(self.library_meta_rev.get().wrapping_add(1));
         if let Some(ref reason) = self.library_meta_load_error {
             self.show_error_toast(
                 "Library Save Blocked",
@@ -1780,6 +2420,7 @@ impl ControlApp {
         let mut deleted = 0_usize;
         let mut freed_bytes = 0_u64;
         let mut failed = 0_usize;
+        let mut removed_names: Vec<String> = Vec::with_capacity(targets.len());
 
         for (path, name) in targets {
             if self.trim_modal.as_ref().is_some_and(|t| t.path == path) {
@@ -1795,7 +2436,7 @@ impl ControlApp {
             match fs::remove_file(&path) {
                 Ok(()) => {
                     remove_clip_sidecars(&path);
-                    self.library_meta.remove_clip(&name);
+                    removed_names.push(name);
                     self.clip_audio_probe_cache.remove(&path);
                     self.clip_waveform_cache.remove(&path);
                     self.clip_textures.remove(&path);
@@ -1809,6 +2450,9 @@ impl ControlApp {
                     failed += 1;
                 }
             }
+        }
+        if !removed_names.is_empty() {
+            self.mutate_library_meta(|m| m.remove_clips(&removed_names));
         }
 
         self.confirm_delete_clip = None;
@@ -1877,6 +2521,7 @@ impl D3d11EguiApp for ControlApp {
         }
         self.poll_diagnostics_jobs(ctx);
         self.poll_feedback_jobs(ctx);
+        self.poll_clips_migration();
 
         if let Some(pending_ctx) = self.pending_open_feedback.take() {
             self.open_feedback_modal(ctx, pending_ctx);
@@ -2097,14 +2742,27 @@ impl D3d11EguiApp for ControlApp {
             }
         }
 
-        if let Some(ref saved) = status.last_saved_clip
-            && !self.clips.iter().any(|c| c.path == saved.path)
-        {
-            self.refresh_clips();
-        }
-        if let Some(ref shot) = status.last_screenshot
-            && !self.screenshots.iter().any(|s| s.path == shot.path)
-        {
+        let need_clip_refresh = should_refresh_for_new_media_path(
+            &mut self.last_seen_saved_clip,
+            status.last_saved_clip.as_ref().map(|c| c.path.as_path()),
+            || {
+                status
+                    .last_saved_clip
+                    .as_ref()
+                    .is_some_and(|saved| self.clips.iter().any(|c| c.path == saved.path))
+            },
+        );
+        let need_shot_refresh = should_refresh_for_new_media_path(
+            &mut self.last_seen_screenshot,
+            status.last_screenshot.as_ref().map(|s| s.path.as_path()),
+            || {
+                status
+                    .last_screenshot
+                    .as_ref()
+                    .is_some_and(|shot| self.screenshots.iter().any(|s| s.path == shot.path))
+            },
+        );
+        if need_clip_refresh || need_shot_refresh {
             self.refresh_clips();
         }
 
@@ -2742,51 +3400,12 @@ impl ControlApp {
                                     }
                                     MainTab::Library => {
                                         let now = SystemTime::now();
-                                        let all_n = self.clips.len();
-                                        let today_n = self
-                                            .clips
-                                            .iter()
-                                            .filter(|c| {
-                                                LibraryFilter::Today.matches(
-                                                    c,
-                                                    now,
-                                                    &self.library_meta,
-                                                )
-                                            })
-                                            .count();
-                                        let week_n = self
-                                            .clips
-                                            .iter()
-                                            .filter(|c| {
-                                                LibraryFilter::ThisWeek.matches(
-                                                    c,
-                                                    now,
-                                                    &self.library_meta,
-                                                )
-                                            })
-                                            .count();
-                                        let fav_n = self
-                                            .clips
-                                            .iter()
-                                            .filter(|c| {
-                                                LibraryFilter::Favourites.matches(
-                                                    c,
-                                                    now,
-                                                    &self.library_meta,
-                                                )
-                                            })
-                                            .count();
-                                        let edited_n = self
-                                            .clips
-                                            .iter()
-                                            .filter(|c| {
-                                                LibraryFilter::Edited.matches(
-                                                    c,
-                                                    now,
-                                                    &self.library_meta,
-                                                )
-                                            })
-                                            .count();
+                                        let mut sidebar_stats = self.library_sidebar_stats(now);
+                                        let all_n = sidebar_stats.all_n;
+                                        let today_n = sidebar_stats.today_n;
+                                        let week_n = sidebar_stats.week_n;
+                                        let fav_n = sidebar_stats.fav_n;
+                                        let edited_n = sidebar_stats.edited_n;
                                         let shots_n = self.screenshots.len();
                                         let ui_theme = active_theme(ui.ctx());
 
@@ -2849,31 +3468,10 @@ impl ControlApp {
                                             ui.add_space(2.0);
                                         }
 
-                                        let mut detected_games: Vec<(String, usize)> = Vec::new();
-                                        for clip in &self.clips {
-                                            let Some(game) = self
-                                                .library_meta
-                                                .clip_meta(&clip.name)
-                                                .and_then(|m| m.game.as_deref())
-                                            else {
-                                                continue;
-                                            };
-                                            if let Some((_, count)) = detected_games
-                                                .iter_mut()
-                                                .find(|(name, _)| name.eq_ignore_ascii_case(game))
-                                            {
-                                                *count += 1;
-                                            } else {
-                                                detected_games.push((game.to_string(), 1));
-                                            }
-                                        }
-                                        detected_games.sort_by(|a, b| {
-                                            a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())
-                                        });
-                                        if !detected_games.is_empty() {
+                                        if !sidebar_stats.detected_games.is_empty() {
                                             ui.add_space(8.0);
                                             sidebar_section_header(ui, "Games");
-                                            for (game, count) in detected_games {
+                                            for (game, count) in &sidebar_stats.detected_games {
                                                 let filter = LibraryFilter::Game(game.clone());
                                                 let cnt_str = count.to_string();
                                                 let active = self.media_sub_tab
@@ -2881,7 +3479,7 @@ impl ControlApp {
                                                     && self.library_filter == filter;
                                                 if paint_sidebar_game_row(
                                                     ui,
-                                                    &game,
+                                                    game,
                                                     active,
                                                     Some(cnt_str.as_str()),
                                                 ) {
@@ -3017,10 +3615,11 @@ impl ControlApp {
                                             if enter || create_clicked {
                                                 let candidate =
                                                     self.new_folder_name.trim().to_string();
-                                                if let Some(fid) =
-                                                    self.library_meta.create_folder(&candidate)
-                                                {
+                                                if let Some(fid) = self.mutate_library_meta(|m| {
+                                                    m.create_folder(&candidate)
+                                                }) {
                                                     self.save_library_meta();
+                                                    sidebar_stats = self.library_sidebar_stats(now);
                                                     self.adding_folder = false;
                                                     self.new_folder_name.clear();
                                                     self.media_sub_tab = MediaSubTab::Clips;
@@ -3042,30 +3641,14 @@ impl ControlApp {
                                             ui.add_space(4.0);
                                         }
 
-                                        if self.library_meta.folders.is_empty() {
+                                        if sidebar_stats.folder_counts.is_empty() {
                                             ui.label(
                                                 RichText::new("Click + to add custom folders")
                                                     .font(FontId::monospace(9.5))
                                                     .color(TEXT_LABEL),
                                             );
                                         } else {
-                                            let folders_snapshot: Vec<(String, String, usize)> =
-                                                self.library_meta
-                                                    .folders
-                                                    .iter()
-                                                    .map(|f| {
-                                                        let cnt = self
-                                                            .clips
-                                                            .iter()
-                                                            .filter(|c| {
-                                                                self.library_meta
-                                                                    .clip_in_folder(&f.id, &c.name)
-                                                            })
-                                                            .count();
-                                                        (f.id.clone(), f.name.clone(), cnt)
-                                                    })
-                                                    .collect();
-                                            for (fid, fname, cnt) in folders_snapshot {
+                                            for (fid, fname, cnt) in &sidebar_stats.folder_counts {
                                                 let cnt_str = cnt.to_string();
                                                 let target_filter =
                                                     LibraryFilter::Folder(fid.clone());
@@ -3075,7 +3658,7 @@ impl ControlApp {
                                                 if sidebar_sub_item(
                                                     ui,
                                                     WispIcon::Folder,
-                                                    &fname,
+                                                    fname,
                                                     active,
                                                     Some(cnt_str.as_str()),
                                                     false,
@@ -3210,6 +3793,7 @@ impl ControlApp {
                         .inner_margin(Margin::symmetric(18, 14))
                         .show(ui, |ui| {
                             self.render_passive_feedback_banner(ctx, ui);
+                            self.render_overlay_exclusive_fs_notice(ui, status);
                             self.render_clips_tab(ui);
                         });
                 } else {
@@ -3221,6 +3805,7 @@ impl ControlApp {
                                 .inner_margin(Margin::symmetric(18, 14))
                                 .show(ui, |ui| {
                                     self.render_passive_feedback_banner(ctx, ui);
+                                    self.render_overlay_exclusive_fs_notice(ui, status);
                                     match self.main_tab {
                                         MainTab::Home => self.render_home_tab(ui, status),
                                         MainTab::Library => self.render_clips_tab(ui),
@@ -3428,6 +4013,63 @@ impl ControlApp {
             (self.callbacks.on_show_overlay)();
         }
     }
+
+    fn render_overlay_exclusive_fs_notice(&mut self, ui: &mut egui::Ui, status: &EngineStatus) {
+        if !should_show_overlay_exclusive_fs_notice(status, self.dismissed_overlay_fse_event_count)
+        {
+            return;
+        }
+        let mut dismiss = false;
+        Frame::NONE
+            .fill(AMBER_BG)
+            .stroke(Stroke::new(1.0_f32, AMBER_BORDER))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    icon_widget(ui, WispIcon::AlertTriangle, 16.0, AMBER);
+                    ui.vertical(|ui| {
+                        ui.set_max_width((ui.available_width() - 96.0).max(180.0));
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("Game was in Exclusive Fullscreen")
+                                .font(FontId::proportional(12.5))
+                                .strong()
+                                .color(AMBER),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Windows minimizes legacy Exclusive Fullscreen games when an anti-cheat-safe overlay opens. Switch the game to Windowed Fullscreen to use the overlay without Alt-Tabbing.",
+                            )
+                            .font(FontId::proportional(11.5))
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_sharp_button(ui, WispIcon::Close, "Dismiss", false, vec2(76.0, 26.0))
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(10.0);
+        if dismiss {
+            self.dismissed_overlay_fse_event_count = status.overlay_exclusive_fs_events;
+        }
+    }
+}
+
+const fn should_show_overlay_exclusive_fs_notice(
+    status: &EngineStatus,
+    dismissed_event_count: u64,
+) -> bool {
+    status.overlay_opened_over_exclusive_fullscreen
+        && status.overlay_exclusive_fs_events > dismissed_event_count
 }
 
 // ── Visual Preview Cards ─────────────────────────────────────────────────────────────────────
@@ -5545,12 +6187,14 @@ mod tests {
 
         // Also render the upgraded Home dashboard (hero card + heatmap + distribution) headlessly.
         app.main_tab = MainTab::Home;
-        app.clips.push(ClipEntry {
-            path: PathBuf::from("wisp_20261230_211500_manual.mp4"),
-            name: "wisp_20261230_211500_manual.mp4".to_string(),
-            size_mb: 24.5,
-            modified: SystemTime::now(),
-            bookmarks: Vec::new(),
+        app.mutate_clips(|clips| {
+            clips.push(ClipEntry {
+                path: PathBuf::from("wisp_20261230_211500_manual.mp4"),
+                name: "wisp_20261230_211500_manual.mp4".to_string(),
+                size_mb: 24.5,
+                modified: SystemTime::now(),
+                bookmarks: Vec::new(),
+            });
         });
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
@@ -5644,5 +6288,1237 @@ mod tests {
             Some("2026-12-22")
         );
         assert_eq!(format_published_date("invalid"), None);
+    }
+
+    #[test]
+    fn overlay_exclusive_fs_notice_respects_dismiss_retrigger_and_clear() {
+        let mut st = EngineStatus::default();
+        assert!(!should_show_overlay_exclusive_fs_notice(&st, 0));
+
+        st.overlay_opened_over_exclusive_fullscreen = true;
+        st.overlay_exclusive_fs_events = 1;
+        assert!(should_show_overlay_exclusive_fs_notice(&st, 0));
+        // Dismissing at count 1 hides until a newer Exclusive Fullscreen open occurs.
+        assert!(!should_show_overlay_exclusive_fs_notice(&st, 1));
+
+        // Pressing Alt+X again while Exclusive Fullscreen is foreground re-shows the notice.
+        st.overlay_exclusive_fs_events = 2;
+        assert!(should_show_overlay_exclusive_fs_notice(&st, 1));
+
+        // Opening the HUD cleanly clears the notice regardless of count.
+        st.overlay_opened_over_exclusive_fullscreen = false;
+        assert!(!should_show_overlay_exclusive_fs_notice(&st, 1));
+    }
+
+    struct StubPlayerSession {
+        path: PathBuf,
+        duration_secs: f64,
+    }
+
+    impl ClipPlayerSession for StubPlayerSession {
+        fn snapshot(&self) -> replay_core::PlayerSnapshot {
+            replay_core::PlayerSnapshot {
+                path: self.path.clone(),
+                duration_secs: self.duration_secs,
+                position_secs: 0.0,
+                width: 1920,
+                height: 1080,
+                is_playing: true,
+                has_audio: true,
+                volume: 1.0,
+                muted: false,
+                playback_speed: 1.0,
+                error: None,
+                frame_seq: 1,
+            }
+        }
+        fn take_latest_frame(&self, _last_seen_seq: u64) -> Option<(u64, f64, PreviewImage)> {
+            None
+        }
+        fn set_playing(&self, _playing: bool) {}
+        fn seek(&self, _secs: f64) {}
+        fn set_volume(&self, _volume: f32) {}
+        fn set_muted(&self, _muted: bool) {}
+        fn set_loop_range(&self, _range: Option<(f64, f64)>) {}
+        fn set_playback_speed(&self, _speed: f32) {}
+    }
+
+    fn make_test_control_app() -> ControlApp {
+        let cfg = AppConfig {
+            clips_dir: PathBuf::from("nonexistent_wisp_ui_cache_test_dir"),
+            ..AppConfig::default()
+        };
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let handle = EngineHandle::new(
+            tx,
+            Arc::new(Mutex::new(EngineStatus::default())),
+            Arc::new(Mutex::new(cfg.clone())),
+        );
+        let mut app = ControlApp::new(
+            handle,
+            test_ui_callbacks(),
+            InitialTab::Library,
+            Arc::new(Mutex::new(None)),
+            Arc::new(|| {}),
+        );
+        app.last_clips_scan_dir = Some(cfg.clips_dir);
+        app.replace_clips(Vec::new());
+        app.replace_library_meta(LibraryMetadata::default());
+        app.library_meta_load_error = None;
+        app
+    }
+
+    #[test]
+    fn clip_library_cache_hits_on_playback_frames_and_invalidates_on_mutations() {
+        let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut app = make_test_control_app();
+
+        let make_clip = |name: &str, age_secs: u64| ClipEntry {
+            path: PathBuf::from(format!("clips/{name}")),
+            name: name.to_string(),
+            size_mb: 25.0,
+            modified: base_time - Duration::from_secs(age_secs),
+            bookmarks: Vec::new(),
+        };
+
+        app.replace_clips(vec![
+            make_clip("wisp_20261230_200000_val.mp4", 60),
+            make_clip("wisp_20261230_190000_cs2_trim.mp4", 3600),
+            make_clip("wisp_20261220_180000_old.mp4", 10 * 24 * 3600),
+        ]);
+        app.mutate_library_meta(|m| {
+            m.set_clip_meta(
+                "wisp_20261230_200000_val.mp4",
+                ClipEventMeta {
+                    game: Some("Valorant".into()),
+                    match_id: Some("match-1".into()),
+                    ..ClipEventMeta::default()
+                },
+            );
+            m.set_clip_meta(
+                "wisp_20261230_190000_cs2_trim.mp4",
+                ClipEventMeta {
+                    game: Some("Counter-Strike 2".into()),
+                    match_id: Some("match-2".into()),
+                    ..ClipEventMeta::default()
+                },
+            );
+        });
+
+        // 1. Repeated playback frames with unchanged state must return the exact same Arc (cache hit).
+        let v1 = app.clip_library_view(base_time);
+        let v2 = app.clip_library_view(base_time + Duration::from_millis(7));
+        assert!(
+            Arc::ptr_eq(&v1, &v2),
+            "expected cache hit across playback frames"
+        );
+        assert_eq!(v1.visible_clips.len(), 3);
+        assert_eq!(v1.clip_groups.len(), 3);
+
+        // Verify O(1) prev/next lookup index matches visible_clips order.
+        for (idx, clip) in v1.visible_clips.iter().enumerate() {
+            assert_eq!(v1.visible_index_by_path.get(&clip.path), Some(&idx));
+        }
+
+        // 2. Group-mode toggle invalidates and skips group building in flat mode.
+        app.library_group_by_match = false;
+        let v_flat = app.clip_library_view(base_time);
+        assert!(!Arc::ptr_eq(&v1, &v_flat));
+        assert_eq!(v_flat.visible_clips.len(), 3);
+        assert!(v_flat.clip_groups.is_empty());
+        app.library_group_by_match = true;
+
+        // 3. Favourite mutation invalidates Favourites filter and sidebar stats (even without save).
+        app.library_filter = LibraryFilter::Favourites;
+        let fav_empty = app.clip_library_view(base_time);
+        assert!(fav_empty.visible_clips.is_empty());
+
+        app.mutate_library_meta(|m| {
+            m.toggle_favourite("wisp_20261230_200000_val.mp4");
+        });
+        let fav_one = app.clip_library_view(base_time);
+        assert!(!Arc::ptr_eq(&fav_empty, &fav_one));
+        assert_eq!(fav_one.visible_clips.len(), 1);
+        assert_eq!(
+            fav_one.visible_clips[0].name,
+            "wisp_20261230_200000_val.mp4"
+        );
+
+        // 4. Folder mutation invalidates Folder filter.
+        let fid = app
+            .mutate_library_meta(|m| m.create_folder("Clutch"))
+            .expect("create folder");
+        app.mutate_library_meta(|m| {
+            m.set_clip_folder("wisp_20261230_190000_cs2_trim.mp4", Some(&fid));
+        });
+        app.library_filter = LibraryFilter::Folder(fid.clone());
+        let folder_view = app.clip_library_view(base_time);
+        assert_eq!(folder_view.visible_clips.len(), 1);
+        assert_eq!(
+            folder_view.visible_clips[0].name,
+            "wisp_20261230_190000_cs2_trim.mp4"
+        );
+
+        // 5. Game metadata mutation invalidates Game filter.
+        app.library_filter = LibraryFilter::Game("Valorant".to_string());
+        let val_before = app.clip_library_view(base_time);
+        assert_eq!(val_before.visible_clips.len(), 1);
+        app.mutate_library_meta(|m| {
+            m.set_clip_meta(
+                "wisp_20261220_180000_old.mp4",
+                ClipEventMeta {
+                    game: Some("Valorant".into()),
+                    ..ClipEventMeta::default()
+                },
+            );
+        });
+        let val_after = app.clip_library_view(base_time);
+        assert_eq!(val_after.visible_clips.len(), 2);
+
+        // 6. Add & delete clip invalidates cache and updates visible_index_by_path.
+        app.library_filter = LibraryFilter::All;
+        let all_before = app.clip_library_view(base_time);
+        app.mutate_clips(|clips| {
+            clips.push(make_clip("wisp_20261230_210000_new.mp4", 10));
+        });
+        let all_added = app.clip_library_view(base_time);
+        assert!(!Arc::ptr_eq(&all_before, &all_added));
+        assert_eq!(all_added.visible_clips.len(), 4);
+        assert_eq!(
+            all_added
+                .visible_index_by_path
+                .get(&PathBuf::from("clips/wisp_20261230_210000_new.mp4")),
+            Some(&3)
+        );
+        app.mutate_clips(|clips| {
+            clips.remove(1);
+        });
+        let all_deleted = app.clip_library_view(base_time);
+        assert_eq!(all_deleted.visible_clips.len(), 3);
+        assert!(
+            !all_deleted
+                .visible_index_by_path
+                .contains_key(&PathBuf::from("clips/wisp_20261230_190000_cs2_trim.mp4"))
+        );
+
+        // 7. Time-window filter (`Today`) hits cache before expiry and invalidates right at expiry.
+        app.library_filter = LibraryFilter::Today;
+        let today_a = app.clip_library_view(base_time);
+        let today_b = app.clip_library_view(base_time + Duration::from_secs(10));
+        assert!(Arc::ptr_eq(&today_a, &today_b));
+        assert_eq!(today_a.visible_clips.len(), 2);
+        // Advance past the 24h window for the 60s-old clip (which expires at base_time + 24h - 60s).
+        let after_expiry = base_time + Duration::from_secs(24 * 3600 - 30);
+        let today_c = app.clip_library_view(after_expiry);
+        assert!(!Arc::ptr_eq(&today_a, &today_c));
+        assert_eq!(today_c.visible_clips.len(), 1);
+        assert_eq!(
+            today_c.visible_clips[0].name,
+            "wisp_20261230_210000_new.mp4"
+        );
+
+        // 8. Cross-check every filter variant against legacy `LibraryFilter::matches` semantics.
+        for filter in [
+            LibraryFilter::All,
+            LibraryFilter::Today,
+            LibraryFilter::ThisWeek,
+            LibraryFilter::Favourites,
+            LibraryFilter::Edited,
+            LibraryFilter::Game("valorant".into()),
+            LibraryFilter::Folder(fid),
+        ] {
+            app.library_filter = filter.clone();
+            let cached = app.clip_library_view(base_time);
+            let expected: Vec<String> = app
+                .clips
+                .iter()
+                .filter(|c| filter.matches(c, base_time, &app.library_meta))
+                .map(|c| c.name.clone())
+                .collect();
+            let actual: Vec<String> = cached
+                .visible_clips
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            assert_eq!(actual, expected, "filter mismatch for {filter:?}");
+        }
+
+        // 9. Sidebar stats cache hits on steady frames and invalidates on metadata/time changes.
+        let s1 = app.library_sidebar_stats(base_time);
+        let s2 = app.library_sidebar_stats(base_time + Duration::from_secs(5));
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(s1.all_n, 3);
+        assert_eq!(s1.today_n, 2);
+        assert_eq!(s1.fav_n, 1);
+        assert_eq!(s1.detected_games, vec![("Valorant".to_string(), 2)]);
+        let s_expired = app.library_sidebar_stats(after_expiry);
+        assert!(!Arc::ptr_eq(&s1, &s_expired));
+        assert_eq!(s_expired.today_n, 1);
+    }
+
+    #[test]
+    fn timeline_marker_cache_preserves_indices_staggering_duplicates_and_invalidates() {
+        let mk_bm = |offset_secs: f64, label: &str| ClipBookmark {
+            offset_secs,
+            label: label.to_string(),
+            created_label: "2026-12-30".to_string(),
+        };
+        let path_a = PathBuf::from("clips/clip_a.mp4");
+        let path_b = PathBuf::from("clips/clip_b.mp4");
+        let bookmarks = vec![
+            mk_bm(30.0, "R4 KILL [HS]"),  // orig_idx 0
+            mk_bm(10.0, "R2 DEATH"),      // orig_idx 1 (duplicate timestamp)
+            mk_bm(10.0, "R2 ASSIST"),     // orig_idx 2 (duplicate timestamp)
+            mk_bm(-5.0, "CLAMPED EARLY"), // orig_idx 3 -> norm_x 0.0
+            mk_bm(90.0, "CLAMPED LATE"),  // orig_idx 4 -> norm_x 1.0
+        ];
+
+        let mut preview = ActiveClipPreview::new(
+            path_a.clone(),
+            "clip_a.mp4".to_string(),
+            bookmarks,
+            Box::new(StubPlayerSession {
+                path: path_a.clone(),
+                duration_secs: 60.0,
+            }),
+        );
+
+        // First call builds cache; subsequent playback frames hit without rebuilding.
+        let first_ptr = {
+            let m = preview.timeline_markers(60.0);
+            assert_eq!(m.len(), 5);
+            // Sorted by norm_x ascending, preserving original bookmark indices & duplicate order.
+            assert_eq!(
+                m.iter().map(|x| x.orig_idx).collect::<Vec<_>>(),
+                vec![3, 1, 2, 0, 4]
+            );
+            assert_eq!(m[0].norm_x, 0.0);
+            assert!((m[1].norm_x - (10.0 / 60.0)).abs() < 1e-6);
+            assert!((m[2].norm_x - (10.0 / 60.0)).abs() < 1e-6);
+            assert_eq!(m[1].kind, TimelineMarkerKind::Death);
+            assert_eq!(m[2].kind, TimelineMarkerKind::Assist);
+            assert_eq!(m[3].kind, TimelineMarkerKind::HeadshotKill);
+            assert_eq!(m[4].norm_x, 1.0);
+            m.as_ptr()
+        };
+        assert_eq!(preview.timeline_markers_cache.rebuilds, 1);
+
+        let second_ptr = preview.timeline_markers(60.0).as_ptr();
+        assert_eq!(
+            first_ptr, second_ptr,
+            "steady playback must hit marker cache"
+        );
+        assert_eq!(preview.timeline_markers_cache.rebuilds, 1);
+
+        // Duplicate timestamps & nearby markers stagger across row 0 and row 1 deterministically.
+        let mut last_r0 = f32::NEG_INFINITY;
+        let mut last_r1 = f32::NEG_INFINITY;
+        let bar_w = 600.0_f32;
+        let rows: Vec<bool> = preview
+            .timeline_markers(60.0)
+            .iter()
+            .map(|m| timeline_marker_row_stagger(m.norm_x * bar_w, &mut last_r0, &mut last_r1))
+            .collect();
+        // orig_idx 1 (x=100) -> row 0, orig_idx 2 (duplicate x=100) -> row 1.
+        assert_eq!(rows, vec![false, false, true, false, false]);
+
+        // Duration change (e.g. decoder update or entering trim mode with probed duration) rebuilds.
+        {
+            let m_trim = preview.timeline_markers(40.0);
+            assert!((m_trim[1].norm_x - 0.25).abs() < 1e-6);
+            assert!((m_trim[3].norm_x - 0.75).abs() < 1e-6);
+        }
+        assert_eq!(preview.timeline_markers_cache.rebuilds, 2);
+
+        // Bookmark edit invalidates cache and updates sorted layout.
+        preview.mutate_bookmarks(|bms| {
+            bms[0].offset_secs = 2.0;
+            bms[0].label = "SPIKE DEFUSED".to_string();
+        });
+        {
+            let m_edited = preview.timeline_markers(40.0);
+            assert_eq!(
+                m_edited.iter().map(|x| x.orig_idx).collect::<Vec<_>>(),
+                vec![3, 0, 1, 2, 4]
+            );
+            assert_eq!(m_edited[1].kind, TimelineMarkerKind::SpikeDefused);
+            assert!(m_edited[1].hover_text.contains("SPIKE DEFUSED"));
+        }
+        assert_eq!(preview.timeline_markers_cache.rebuilds, 3);
+
+        // Switching clip path invalidates cache even with identical duration and rev.
+        preview.path = path_b;
+        let _ = preview.timeline_markers(40.0);
+        assert_eq!(preview.timeline_markers_cache.rebuilds, 4);
+
+        // Zero / non-finite duration returns empty slice safely.
+        assert!(preview.timeline_markers(0.0).is_empty());
+        assert!(preview.timeline_markers(f32::NAN).is_empty());
+    }
+
+    #[test]
+    fn pinned_player_preserves_prev_next_lookup_and_trim_mode_marker_invalidation() {
+        let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut app = make_test_control_app();
+        let path_0 = PathBuf::from("clips/wisp_20261230_200000_first.mp4");
+        let path_1 = PathBuf::from("clips/wisp_20261230_200100_second.mp4");
+        let path_2 = PathBuf::from("clips/wisp_20261230_200200_third.mp4");
+        let bms_1 = vec![
+            ClipBookmark {
+                offset_secs: 25.0,
+                label: "R4 KILL [HS]".to_string(),
+                created_label: "2026-12-30".to_string(),
+            },
+            ClipBookmark {
+                offset_secs: 10.0,
+                label: "R2 KILL".to_string(),
+                created_label: "2026-12-30".to_string(),
+            },
+        ];
+        app.replace_clips(vec![
+            ClipEntry {
+                path: path_0.clone(),
+                name: "wisp_20261230_200000_first.mp4".to_string(),
+                size_mb: 20.0,
+                modified: base_time,
+                bookmarks: Vec::new(),
+            },
+            ClipEntry {
+                path: path_1.clone(),
+                name: "wisp_20261230_200100_second.mp4".to_string(),
+                size_mb: 20.0,
+                modified: base_time,
+                bookmarks: bms_1.clone(),
+            },
+            ClipEntry {
+                path: path_2.clone(),
+                name: "wisp_20261230_200200_third.mp4".to_string(),
+                size_mb: 20.0,
+                modified: base_time,
+                bookmarks: Vec::new(),
+            },
+        ]);
+        app.active_preview = Some(ActiveClipPreview::new(
+            path_1.clone(),
+            "wisp_20261230_200100_second.mp4".to_string(),
+            bms_1,
+            Box::new(StubPlayerSession {
+                path: path_1.clone(),
+                duration_secs: 50.0,
+            }),
+        ));
+
+        let ctx = egui::Context::default();
+        apply_obsidian_theme_preset(&ctx, UiThemePreset::Obsidian);
+
+        // Render two playback frames in normal mode: cache builds once and hits on frame 2.
+        let cached_view = app.clip_library_view(base_time);
+        assert_eq!(cached_view.visible_index_by_path.get(&path_0), Some(&0));
+        assert_eq!(cached_view.visible_index_by_path.get(&path_1), Some(&1));
+        assert_eq!(cached_view.visible_index_by_path.get(&path_2), Some(&2));
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_pinned_clip_player(ui, &cached_view, 700.0, true);
+                });
+            });
+        }
+        {
+            let p = app.active_preview.as_ref().expect("preview active");
+            assert_eq!(p.timeline_markers_cache.rebuilds, 1);
+            assert!((p.timeline_markers_cache.markers[0].norm_x - 0.2).abs() < 1e-6);
+            assert!((p.timeline_markers_cache.markers[1].norm_x - 0.5).abs() < 1e-6);
+        }
+
+        // Entering trim mode with a different probed duration invalidates and recomputes marker layout.
+        app.trim_modal = Some(TrimModalState {
+            path: path_1,
+            duration_secs: 40.0,
+            start_secs: 5.0,
+            end_secs: 35.0,
+            active_drag: None,
+        });
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_pinned_clip_player(ui, &cached_view, 700.0, true);
+                });
+            });
+        }
+        {
+            let p = app.active_preview.as_ref().expect("preview active");
+            assert_eq!(p.timeline_markers_cache.rebuilds, 2);
+            assert!((p.timeline_markers_cache.markers[0].norm_x - 0.25).abs() < 1e-6);
+            assert!((p.timeline_markers_cache.markers[1].norm_x - 0.625).abs() < 1e-6);
+        }
+    }
+
+    fn make_test_control_app_in_dir(dir: PathBuf) -> ControlApp {
+        let cfg = AppConfig {
+            clips_dir: dir.clone(),
+            ..AppConfig::default()
+        };
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let handle = EngineHandle::new(
+            tx,
+            Arc::new(Mutex::new(EngineStatus::default())),
+            Arc::new(Mutex::new(cfg)),
+        );
+        let mut app = ControlApp::new(
+            handle,
+            test_ui_callbacks(),
+            InitialTab::Library,
+            Arc::new(Mutex::new(None)),
+            Arc::new(|| {}),
+        );
+        app.last_clips_scan_dir = Some(dir);
+        app
+    }
+
+    #[test]
+    fn structural_o1_fingerprints_detect_mutations_even_without_rev_bump() {
+        let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mk_bm = |t: f64, label: &str| ClipBookmark {
+            offset_secs: t,
+            label: label.to_string(),
+            created_label: "2026-12-30".to_string(),
+        };
+
+        // 1. CachedTimelineMarkers O(1) structural guard catches edited bookmarks even with stale rev=0.
+        let path = PathBuf::from("clips/guard.mp4");
+        let mut cache = CachedTimelineMarkers::default();
+        let mut bms = vec![mk_bm(5.0, "R1 KILL"), mk_bm(15.0, "R2 DEATH")];
+        let _ = cache.get_or_build(&path, &bms, 0, 60.0);
+        assert_eq!(cache.rebuilds, 1);
+
+        // Mutate endpoint label & offset WITHOUT bumping bookmarks_rev (stays 0).
+        bms[1].offset_secs = 22.0;
+        bms[1].label = "R2 ACE".to_string();
+        {
+            let rebuilt = cache.get_or_build(&path, &bms, 0, 60.0);
+            assert!((rebuilt[1].norm_x - (22.0 / 60.0)).abs() < 1e-6);
+            assert!(rebuilt[1].hover_text.contains("R2 ACE"));
+        }
+        assert_eq!(
+            cache.rebuilds, 2,
+            "O(1) bookmark fingerprint must invalidate even on unchanged rev"
+        );
+
+        // 2. TrackedClips fingerprint reacts to count, endpoint path, size, and bookmark changes.
+        let mut tracked_clips = TrackedClips::new(vec![ClipEntry {
+            path: PathBuf::from("clips/a.mp4"),
+            name: "a.mp4".into(),
+            size_mb: 10.0,
+            modified: base_time,
+            bookmarks: vec![mk_bm(3.0, "KILL")],
+        }]);
+        let fp0 = tracked_clips.fingerprint();
+        let rev0 = tracked_clips.rev();
+        tracked_clips.mutate(|v| v[0].size_mb = 12.5);
+        assert_ne!(tracked_clips.rev(), rev0);
+        assert_ne!(tracked_clips.fingerprint(), fp0);
+
+        let fp1 = tracked_clips.fingerprint();
+        tracked_clips.mutate(|v| v[0].bookmarks.push(mk_bm(9.0, "CLUTCH")));
+        assert_ne!(tracked_clips.fingerprint(), fp1);
+
+        // 3. TrackedLibraryMeta fingerprint reacts to favourites, folder rename, folder membership, and game tags.
+        let mut tracked_meta = TrackedLibraryMeta::new(LibraryMetadata::default());
+        let mfp0 = tracked_meta.fingerprint();
+        tracked_meta.mutate(|m| m.toggle_favourite("a.mp4"));
+        let mfp1 = tracked_meta.fingerprint();
+        assert_ne!(mfp0, mfp1);
+
+        let fid = tracked_meta
+            .mutate(|m| m.create_folder("Highlights"))
+            .expect("create folder");
+        let mfp2 = tracked_meta.fingerprint();
+        assert_ne!(mfp1, mfp2);
+
+        assert!(tracked_meta.mutate(|m| m.rename_folder(&fid, "Best Clutches")));
+        let mfp3 = tracked_meta.fingerprint();
+        assert_ne!(mfp2, mfp3);
+
+        tracked_meta.mutate(|m| {
+            m.set_clip_meta(
+                "a.mp4",
+                ClipEventMeta {
+                    game: Some("Valorant".into()),
+                    tags: vec!["3K".into()],
+                    ..ClipEventMeta::default()
+                },
+            );
+        });
+        let mfp4 = tracked_meta.fingerprint();
+        assert_ne!(mfp3, mfp4);
+    }
+
+    #[test]
+    fn library_cache_edge_cases_refresh_rename_delete_trim_folders_and_game_tags() {
+        let unique = format!(
+            "wisp_ui_cache_edge_{}_{:?}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp clips dir");
+
+        let clip_a = dir.join("wisp_20261230_200000_alpha.mp4");
+        let clip_b = dir.join("wisp_20261230_200500_beta.mp4");
+        fs::write(&clip_a, vec![0_u8; 2048]).expect("write clip_a");
+        fs::write(&clip_b, vec![0_u8; 4096]).expect("write clip_b");
+        replay_core::write_bytes_atomic(
+            &replay_core::bookmarks_sidecar_path(&clip_a),
+            "tmp",
+            b"[[bookmark]]\noffset_secs = 4.0\nlabel = \"R1 KILL\"\ncreated_label = \"2026-12-30\"\n",
+        )
+        .expect("write clip_a bookmarks");
+
+        let mut app = make_test_control_app_in_dir(dir.clone());
+        let now = SystemTime::now();
+
+        // 1. Refresh loads clips from disk and populates caches.
+        app.refresh_clips();
+        let v_init = app.clip_library_view(now);
+        assert_eq!(v_init.visible_clips.len(), 2);
+        assert!(v_init.visible_index_by_path.contains_key(&clip_a));
+        assert!(v_init.visible_index_by_path.contains_key(&clip_b));
+
+        // Open active preview on clip_a and verify initial timeline marker build.
+        let initial_bms = app
+            .clips
+            .iter()
+            .find(|c| c.path == clip_a)
+            .expect("clip_a present")
+            .bookmarks
+            .clone();
+        app.active_preview = Some(ActiveClipPreview::new(
+            clip_a.clone(),
+            "wisp_20261230_200000_alpha.mp4".into(),
+            initial_bms,
+            Box::new(StubPlayerSession {
+                path: clip_a.clone(),
+                duration_secs: 40.0,
+            }),
+        ));
+        {
+            let p = app.active_preview.as_mut().expect("preview");
+            assert_eq!(p.timeline_markers(40.0).len(), 1);
+            assert_eq!(p.timeline_markers_cache.rebuilds, 1);
+        }
+
+        // 2. Updating clip_a's bookmark sidecar on disk + refresh_clips syncs active_preview & invalidates markers.
+        replay_core::write_bytes_atomic(
+            &replay_core::bookmarks_sidecar_path(&clip_a),
+            "tmp",
+            b"[[bookmark]]\noffset_secs = 4.0\nlabel = \"R1 KILL\"\ncreated_label = \"2026-12-30\"\n\n[[bookmark]]\noffset_secs = 18.0\nlabel = \"R3 ACE\"\ncreated_label = \"2026-12-30\"\n",
+        )
+        .expect("update clip_a bookmarks");
+        app.refresh_clips();
+        {
+            let p = app.active_preview.as_mut().expect("preview");
+            assert_eq!(p.bookmarks().len(), 2);
+            let m = p.timeline_markers(40.0);
+            assert_eq!(m.len(), 2);
+            assert!(m[1].hover_text.contains("R3 ACE"));
+            assert_eq!(p.timeline_markers_cache.rebuilds, 2);
+        }
+
+        // 3. Folder create, assign, rename, remove, and delete all invalidate view + sidebar stats.
+        let fid_a = app
+            .mutate_and_save_library_meta(|m| m.create_folder("Clutches"))
+            .expect("create folder A");
+        let fid_b = app
+            .mutate_and_save_library_meta(|m| m.create_folder("Fails"))
+            .expect("create folder B");
+        app.mutate_and_save_library_meta(|m| {
+            m.set_clip_folder("wisp_20261230_200000_alpha.mp4", Some(&fid_a));
+        });
+        app.library_filter = LibraryFilter::Folder(fid_a.clone());
+        assert_eq!(app.clip_library_view(now).visible_clips.len(), 1);
+        let stats_before_rename = app.library_sidebar_stats(now);
+        assert!(
+            stats_before_rename
+                .folder_counts
+                .iter()
+                .any(|(id, name, cnt)| id == &fid_a && name == "Clutches" && *cnt == 1)
+        );
+
+        assert!(app.mutate_library_meta(|m| m.rename_folder(&fid_a, "Insane Clutches")));
+        app.save_library_meta();
+        let stats_after_rename = app.library_sidebar_stats(now);
+        assert!(!Arc::ptr_eq(&stats_before_rename, &stats_after_rename));
+        assert!(
+            stats_after_rename
+                .folder_counts
+                .iter()
+                .any(|(id, name, cnt)| id == &fid_a && name == "Insane Clutches" && *cnt == 1)
+        );
+
+        // Reassign to folder B then unassign (None), verifying both folder filters update.
+        app.mutate_and_save_library_meta(|m| {
+            m.set_clip_folder("wisp_20261230_200000_alpha.mp4", Some(&fid_b));
+        });
+        assert!(app.clip_library_view(now).visible_clips.is_empty());
+        app.library_filter = LibraryFilter::Folder(fid_b.clone());
+        assert_eq!(app.clip_library_view(now).visible_clips.len(), 1);
+        app.mutate_and_save_library_meta(|m| {
+            m.set_clip_folder("wisp_20261230_200000_alpha.mp4", None);
+        });
+        assert!(app.clip_library_view(now).visible_clips.is_empty());
+        app.mutate_and_save_library_meta(|m| m.delete_folder(&fid_b));
+        assert!(
+            !app.library_sidebar_stats(now)
+                .folder_counts
+                .iter()
+                .any(|(id, _, _)| id == &fid_b)
+        );
+
+        // 4. Game & tag mutation invalidates Game filter, detected_games, and clip_groups top_tags.
+        app.library_filter = LibraryFilter::All;
+        app.mutate_and_save_library_meta(|m| {
+            m.set_clip_meta(
+                "wisp_20261230_200000_alpha.mp4",
+                ClipEventMeta {
+                    game: Some("Valorant".into()),
+                    match_id: Some("match-edge-1".into()),
+                    tags: vec!["3K".into()],
+                    ..ClipEventMeta::default()
+                },
+            );
+        });
+        let v_tag1 = app.clip_library_view(now);
+        assert!(
+            v_tag1
+                .clip_groups
+                .iter()
+                .any(|g| g.top_tags.iter().any(|(t, _)| t == "3K"))
+        );
+        app.mutate_and_save_library_meta(|m| {
+            m.set_clip_meta(
+                "wisp_20261230_200000_alpha.mp4",
+                ClipEventMeta {
+                    game: Some("Counter-Strike 2".into()),
+                    match_id: Some("match-edge-1".into()),
+                    tags: vec!["ACE".into()],
+                    ..ClipEventMeta::default()
+                },
+            );
+        });
+        let v_tag2 = app.clip_library_view(now);
+        assert!(!Arc::ptr_eq(&v_tag1, &v_tag2));
+        assert!(
+            v_tag2
+                .clip_groups
+                .iter()
+                .any(|g| g.game_badge == "COUNTER-STRIKE 2"
+                    && g.top_tags.iter().any(|(t, _)| t == "ACE"))
+        );
+        assert_eq!(
+            app.library_sidebar_stats(now).detected_games,
+            vec![("Counter-Strike 2".to_string(), 1)]
+        );
+
+        // 5. Trim save (creating `_trim.mp4` + copying metadata + refresh_clips) updates Edited & All views.
+        let trimmed = replay_core::unique_derived_clip_path(&clip_a, "trim", "");
+        let trimmed_name = trimmed
+            .file_name()
+            .expect("trimmed name")
+            .to_string_lossy()
+            .into_owned();
+        fs::write(&trimmed, vec![0_u8; 1024]).expect("write trimmed mp4");
+        let orig_meta = app
+            .library_meta
+            .clip_meta("wisp_20261230_200000_alpha.mp4")
+            .cloned()
+            .expect("orig meta");
+        app.mutate_and_save_library_meta(|m| m.set_clip_meta(&trimmed_name, orig_meta));
+        app.refresh_clips();
+        app.library_filter = LibraryFilter::Edited;
+        let v_edited = app.clip_library_view(now);
+        assert_eq!(v_edited.visible_clips.len(), 1);
+        assert_eq!(v_edited.visible_clips[0].path, trimmed);
+        assert_eq!(app.library_sidebar_stats(now).edited_n, 1);
+
+        // 6. External file rename on disk + refresh_clips updates visible_index_by_path cleanly.
+        let clip_b_renamed = dir.join("wisp_20261230_200500_beta_renamed.mp4");
+        fs::rename(&clip_b, &clip_b_renamed).expect("rename clip_b");
+        app.library_filter = LibraryFilter::All;
+        app.refresh_clips();
+        let v_renamed = app.clip_library_view(now);
+        assert!(!v_renamed.visible_index_by_path.contains_key(&clip_b));
+        assert!(
+            v_renamed
+                .visible_index_by_path
+                .contains_key(&clip_b_renamed)
+        );
+
+        // 7. Deleting the currently active clip via delete_clips_bulk closes preview and updates caches.
+        app.delete_clips_bulk(vec![(
+            clip_a.clone(),
+            "wisp_20261230_200000_alpha.mp4".into(),
+        )]);
+        assert!(
+            app.active_preview.is_none(),
+            "deleting active clip must close preview"
+        );
+        let v_after_del = app.clip_library_view(now);
+        assert!(!v_after_del.visible_index_by_path.contains_key(&clip_a));
+        assert_eq!(v_after_del.visible_clips.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn today_and_this_week_midnight_rollover_and_clock_rollback_invalidate_caches() {
+        // Explicit UTC calendar boundary: 2026-12-30 23:59:55Z -> 2026-12-31 00:00:05Z.
+        // Unix timestamp for 2026-12-31 00:00:00Z = 1_798_675_200.
+        let midnight = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_675_200);
+        let before_midnight = midnight - Duration::from_secs(5);
+        let two_secs_later = midnight - Duration::from_secs(3);
+        let after_midnight = midnight + Duration::from_secs(5);
+
+        let mut app = make_test_control_app();
+        let mk = |name: &str, modified: SystemTime| ClipEntry {
+            path: PathBuf::from(format!("clips/{name}")),
+            name: name.into(),
+            size_mb: 12.0,
+            modified,
+            bookmarks: Vec::new(),
+        };
+
+        // Clip 1: fresh clip recorded 10s before midnight (stays in Today & ThisWeek across midnight).
+        // Clip 2: recorded 23h59m57s before `before_midnight` -> expires 2s after `before_midnight`
+        //         (specifically at `midnight - 2s + 1ns`, crossing the 24h boundary right at midnight).
+        // Clip 3: recorded 6d 23h 59m 55s before `before_midnight` -> rolls out of ThisWeek at midnight!
+        let clip_fresh = mk("fresh.mp4", midnight - Duration::from_secs(10));
+        let clip_day_edge = mk(
+            "day_edge.mp4",
+            midnight - Duration::from_secs(24 * 3600 + 2),
+        );
+        let clip_week_edge = mk(
+            "week_edge.mp4",
+            midnight - Duration::from_secs(7 * 24 * 3600 + 2),
+        );
+        // Shift clip_day_edge & clip_week_edge by +4s so they are inside window at `before_midnight`
+        // (age = 24h-3s and 7d-3s) and outside window at `after_midnight` (age = 24h+7s and 7d+7s).
+        let mut clip_day_edge = clip_day_edge;
+        clip_day_edge.modified += Duration::from_secs(4);
+        let mut clip_week_edge = clip_week_edge;
+        clip_week_edge.modified += Duration::from_secs(4);
+
+        app.replace_clips(vec![clip_fresh, clip_day_edge, clip_week_edge]);
+
+        // Before midnight: Today has 2 clips (fresh + day_edge), hits cache 2s later.
+        app.library_filter = LibraryFilter::Today;
+        let t_pre1 = app.clip_library_view(before_midnight);
+        let t_pre2 = app.clip_library_view(two_secs_later);
+        assert!(Arc::ptr_eq(&t_pre1, &t_pre2));
+        assert_eq!(t_pre1.visible_clips.len(), 2);
+
+        let sb_pre = app.library_sidebar_stats(before_midnight);
+        assert_eq!(sb_pre.today_n, 2);
+        assert_eq!(sb_pre.week_n, 3);
+
+        // Cross midnight: day_edge drops out of Today, week_edge drops out of ThisWeek!
+        let t_post = app.clip_library_view(after_midnight);
+        assert!(!Arc::ptr_eq(&t_pre1, &t_post));
+        assert_eq!(t_post.visible_clips.len(), 1);
+        assert_eq!(t_post.visible_clips[0].name, "fresh.mp4");
+
+        app.library_filter = LibraryFilter::ThisWeek;
+        let w_pre = app.clip_library_view(before_midnight);
+        assert_eq!(w_pre.visible_clips.len(), 3);
+        let w_post = app.clip_library_view(after_midnight);
+        assert!(!Arc::ptr_eq(&w_pre, &w_post));
+        assert_eq!(w_post.visible_clips.len(), 2);
+
+        let sb_post = app.library_sidebar_stats(after_midnight);
+        assert!(!Arc::ptr_eq(&sb_pre, &sb_post));
+        assert_eq!(sb_post.today_n, 1);
+        assert_eq!(sb_post.week_n, 2);
+
+        // Backwards clock step across midnight (NTP adjustment) must also invalidate cleanly.
+        let w_rollback = app.clip_library_view(before_midnight);
+        assert!(!Arc::ptr_eq(&w_post, &w_rollback));
+        assert_eq!(w_rollback.visible_clips.len(), 3);
+        let sb_rollback = app.library_sidebar_stats(before_midnight);
+        assert!(!Arc::ptr_eq(&sb_post, &sb_rollback));
+        assert_eq!(sb_rollback.today_n, 2);
+        assert_eq!(sb_rollback.week_n, 3);
+    }
+
+    #[test]
+    fn prev_next_navigation_and_audio_studio_bookmarks_stay_consistent_across_mutations() {
+        let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut app = make_test_control_app();
+        let path_0 = PathBuf::from("clips/wisp_20261230_200000_0.mp4");
+        let path_1 = PathBuf::from("clips/wisp_20261230_200100_1.mp4");
+        let path_2 = PathBuf::from("clips/wisp_20261230_200200_2.mp4");
+
+        let mk_bm = |t: f64, label: &str| ClipBookmark {
+            offset_secs: t,
+            label: label.into(),
+            created_label: "2026-12-30".into(),
+        };
+
+        app.replace_clips(vec![
+            ClipEntry {
+                path: path_0.clone(),
+                name: "wisp_20261230_200000_0.mp4".into(),
+                size_mb: 15.0,
+                modified: base_time,
+                bookmarks: Vec::new(),
+            },
+            ClipEntry {
+                path: path_1.clone(),
+                name: "wisp_20261230_200100_1.mp4".into(),
+                size_mb: 18.0,
+                modified: base_time,
+                bookmarks: vec![mk_bm(12.0, "R3 KILL")],
+            },
+            ClipEntry {
+                path: path_2.clone(),
+                name: "wisp_20261230_200200_2.mp4".into(),
+                size_mb: 22.0,
+                modified: base_time,
+                bookmarks: Vec::new(),
+            },
+        ]);
+        app.mutate_library_meta(|m| {
+            m.toggle_favourite("wisp_20261230_200000_0.mp4");
+            m.toggle_favourite("wisp_20261230_200100_1.mp4");
+            m.toggle_favourite("wisp_20261230_200200_2.mp4");
+        });
+
+        // Open active preview + Audio Studio on the middle clip (index 1).
+        app.active_preview = Some(ActiveClipPreview::new(
+            path_1.clone(),
+            "wisp_20261230_200100_1.mp4".into(),
+            vec![mk_bm(12.0, "R3 KILL")],
+            Box::new(StubPlayerSession {
+                path: path_1.clone(),
+                duration_secs: 40.0,
+            }),
+        ));
+        let probe = ClipRemixProbe {
+            tracks: vec![
+                replay_core::ClipAudioTrackInfo {
+                    index: 0,
+                    label: "MasterMix".into(),
+                    category: Some(AudioTrackCategory::MasterMix),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    duration_secs: 40.0,
+                    confidence: Some(replay_core::SourceConfidence::IsolatedVerified),
+                    is_aggregate: true,
+                },
+                replay_core::ClipAudioTrackInfo {
+                    index: 1,
+                    label: "Game".into(),
+                    category: Some(AudioTrackCategory::Game),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    duration_secs: 40.0,
+                    confidence: Some(replay_core::SourceConfidence::IsolatedVerified),
+                    is_aggregate: false,
+                },
+                replay_core::ClipAudioTrackInfo {
+                    index: 2,
+                    label: "Microphone".into(),
+                    category: Some(AudioTrackCategory::Microphone),
+                    sample_rate: 48_000,
+                    channels: 1,
+                    duration_secs: 40.0,
+                    confidence: Some(replay_core::SourceConfidence::IsolatedVerified),
+                    is_aggregate: false,
+                },
+            ],
+            manifest: None,
+            uncategorized_in_desktop: false,
+            uncategorized_processes: Vec::new(),
+        };
+        app.clip_audio_probe_cache
+            .insert(path_1.clone(), probe.clone());
+        app.remix_panel = Some(RemixPanelState::from_probe(path_1.clone(), probe, None));
+
+        // 1. Prev/Next around index 1 -> prev=0, next=2.
+        let v0 = app.clip_library_view(base_time);
+        assert_eq!(v0.visible_index_by_path.get(&path_1), Some(&1));
+        assert_eq!(v0.visible_clips[0].path, path_0);
+        assert_eq!(v0.visible_clips[2].path, path_2);
+
+        // Render Clip Player + embedded Audio Studio for 2 frames: marker cache builds once and hits.
+        let ctx = egui::Context::default();
+        apply_obsidian_theme_preset(&ctx, UiThemePreset::Obsidian);
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 860.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_pinned_clip_player(ui, &v0, 760.0, true);
+                });
+            });
+        }
+        assert_eq!(
+            app.active_preview
+                .as_ref()
+                .expect("preview")
+                .timeline_markers_cache
+                .rebuilds,
+            1
+        );
+
+        // 2. Edit bookmarks while BOTH Clip Player & Audio Studio are open -> rebuilds cleanly.
+        app.active_preview
+            .as_mut()
+            .expect("preview")
+            .mutate_bookmarks(|bms| {
+                bms.push(mk_bm(4.0, "R1 HEADSHOT [HS]"));
+                bms[0].label = "R3 DEATH".into();
+            });
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 860.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_pinned_clip_player(ui, &v0, 760.0, true);
+            });
+        });
+        {
+            let p = app.active_preview.as_ref().expect("preview");
+            assert_eq!(p.timeline_markers_cache.rebuilds, 2);
+            assert_eq!(p.timeline_markers_cache.markers.len(), 2);
+            assert_eq!(
+                p.timeline_markers_cache.markers[0].kind,
+                TimelineMarkerKind::HeadshotKill
+            );
+            assert_eq!(
+                p.timeline_markers_cache.markers[1].kind,
+                TimelineMarkerKind::Death
+            );
+        }
+
+        // 3. Removing preceding clip shifts active clip from index 1 -> 0 (prev=None, next=clip_2).
+        app.mutate_clips(|clips| {
+            clips.remove(0);
+        });
+        let v_shifted = app.clip_library_view(base_time);
+        assert_eq!(v_shifted.visible_index_by_path.get(&path_1), Some(&0));
+        assert_eq!(
+            v_shifted.visible_clips.get(1).map(|c| &c.path),
+            Some(&path_2)
+        );
+
+        // 4. Unfavouriting active clip while in Favourites filter removes it from visible_clips:
+        //    cur_vis_idx becomes None, Prev/Next safely disable, and player renders with zero panic.
+        app.library_filter = LibraryFilter::Favourites;
+        app.mutate_library_meta(|m| {
+            m.toggle_favourite("wisp_20261230_200100_1.mp4");
+        });
+        let v_unfav = app.clip_library_view(base_time);
+        assert_eq!(v_unfav.visible_index_by_path.get(&path_1), None);
+        assert_eq!(v_unfav.visible_clips.len(), 1);
+        assert_eq!(v_unfav.visible_clips[0].path, path_2);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 860.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_pinned_clip_player(ui, &v_unfav, 760.0, true);
+            });
+        });
+
+        // 5. Removing the active clip from clips list leaves remaining visible_index_by_path contiguous.
+        app.library_filter = LibraryFilter::All;
+        app.mutate_clips(|clips| clips.retain(|c| c.path != path_1));
+        let v_deleted = app.clip_library_view(base_time);
+        assert_eq!(v_deleted.visible_index_by_path.get(&path_1), None);
+        assert_eq!(v_deleted.visible_index_by_path.get(&path_2), Some(&0));
+        assert_eq!(v_deleted.visible_clips.len(), 1);
+    }
+
+    #[test]
+    fn clips_dir_migration_worker_runs_off_ui_thread_deduplicates_and_queues_folder_switch() {
+        let base =
+            std::env::temp_dir().join(format!("wisp_ui_bg_migrate_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("folder_a");
+        let dir_b = base.join("folder_b");
+        fs::create_dir_all(&dir_a).expect("create dir_a");
+        fs::create_dir_all(&dir_b).expect("create dir_b");
+
+        // Seed legacy clips in both folders.
+        fs::write(dir_a.join("clip_a.mp4"), b"mp4-a").expect("clip a");
+        fs::write(
+            dir_a.join("clip_a.bookmarks.toml"),
+            "[[bookmark]]\noffset_secs = 3.0\nlabel = \"KILL\"\ncreated_label = \"2026-12-30\"\n",
+        )
+        .expect("bm a");
+        fs::write(
+            dir_a.join(replay_core::LEGACY_WISP_LIBRARY_META_FILENAME),
+            "favourites = [\"clip_a.mp4\"]\nfolders = []\n",
+        )
+        .expect("legacy lib a");
+
+        fs::write(dir_b.join("clip_b.mp4"), b"mp4-b").expect("clip b");
+        fs::write(
+            dir_b.join("clip_b.bookmarks.toml"),
+            "[[bookmark]]\noffset_secs = 7.0\nlabel = \"ACE\"\ncreated_label = \"2026-12-30\"\n",
+        )
+        .expect("bm b");
+
+        // Legacy fallback reads work immediately before background migration completes.
+        let clips_before = scan_clips_dir(&dir_a);
+        assert_eq!(clips_before.len(), 1);
+        assert_eq!(clips_before[0].bookmarks.len(), 1);
+        let meta_before = LibraryMetadata::try_load(&dir_a).expect("fallback meta load");
+        assert!(meta_before.is_favourite("clip_a.mp4"));
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(4);
+        let wake: UiWakeFn = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+
+        let mut worker = ClipsDirMigrationWorker::new();
+        assert!(
+            worker.request_with_runner(dir_a.clone(), Arc::clone(&wake), move |dir| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                organize_clips_directory_if_needed(&dir)
+            })
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker started");
+
+        // Duplicate request for the same in-flight dir must be deduplicated; switching to dir_b
+        // queues dir_b without spawning a second concurrent migration.
+        assert!(!worker.request(dir_a.clone(), Arc::clone(&wake)));
+        assert!(!worker.request(dir_b.clone(), Arc::clone(&wake)));
+        assert!(worker.poll(Arc::clone(&wake)).is_none());
+
+        // Release dir_a migration and wait deterministically on the UI wake signal.
+        release_tx.send(()).expect("release dir_a");
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake for dir_a");
+        let outcome_a = worker
+            .poll(Arc::clone(&wake))
+            .expect("dir_a outcome available");
+        assert_eq!(outcome_a.clips_dir, dir_a);
+        let rep_a = outcome_a.report.expect("dir_a report ok");
+        assert_eq!(rep_a.moved_bookmarks, 1);
+        assert!(rep_a.migrated_library_meta);
+        assert!(rep_a.total_changes() > 0);
+        assert!(replay_core::wisp_layout_marker_path(&dir_a).is_file());
+
+        // Polling dir_a automatically launched queued dir_b; wait on wake for dir_b completion.
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake for dir_b");
+        let outcome_b = worker
+            .poll(Arc::clone(&wake))
+            .expect("dir_b outcome available");
+        assert_eq!(outcome_b.clips_dir, dir_b);
+        let rep_b = outcome_b.report.expect("dir_b report ok");
+        assert_eq!(rep_b.moved_bookmarks, 1);
+        assert!(replay_core::wisp_layout_marker_path(&dir_b).is_file());
+
+        // Already-completed directories are not re-triggered during the same UI session.
+        assert!(!worker.request(dir_a.clone(), Arc::clone(&wake)));
+        assert!(!worker.request(dir_b.clone(), Arc::clone(&wake)));
+
+        // Post-migration clips and metadata remain readable from canonical `.wisp/` paths.
+        let clips_after = scan_clips_dir(&dir_a);
+        assert_eq!(clips_after.len(), 1);
+        assert_eq!(clips_after[0].bookmarks.len(), 1);
+        assert!(
+            LibraryMetadata::try_load(&dir_a)
+                .expect("canonical meta load")
+                .is_favourite("clip_a.mp4")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clips_dir_migration_worker_drops_cleanly_suppressing_late_wake_and_pending_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "wisp_ui_bg_migrate_drop_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("folder_a");
+        let dir_b = base.join("folder_b");
+        fs::create_dir_all(&dir_a).expect("create dir_a");
+        fs::create_dir_all(&dir_b).expect("create dir_b");
+        fs::write(dir_b.join("clip_b.mp4"), b"mp4-b").expect("clip b");
+        fs::write(
+            dir_b.join("clip_b.bookmarks.toml"),
+            "[[bookmark]]\noffset_secs = 2.0\nlabel = \"PENDING\"\n",
+        )
+        .expect("bm b");
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let (finished_tx, finished_rx) = mpsc::sync_channel::<()>(1);
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(4);
+        let wake: UiWakeFn = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+
+        let mut worker = ClipsDirMigrationWorker::new();
+        assert!(
+            worker.request_with_runner(dir_a.clone(), Arc::clone(&wake), move |dir| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let res = organize_clips_directory_if_needed(&dir);
+                let _ = finished_tx.send(());
+                res
+            })
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker started");
+
+        // Queue a pending folder switch, then drop the worker mid-flight (simulating UI close).
+        assert!(!worker.request(dir_b.clone(), Arc::clone(&wake)));
+        drop(worker);
+
+        // Release the in-flight worker and confirm it exits cleanly without waking the closed UI
+        // or starting the dropped pending folder migration.
+        release_tx.send(()).expect("release worker");
+        finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("in-flight thread finished cleanly");
+        assert!(
+            wake_rx.try_recv().is_err(),
+            "dropping ClipsDirMigrationWorker must suppress late UI wakeups"
+        );
+        assert!(
+            dir_b.join("clip_b.bookmarks.toml").is_file(),
+            "queued pending_dir must not launch after worker teardown"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

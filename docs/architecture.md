@@ -49,7 +49,7 @@ Windows Graphics Capture (D3D11 texture, zero CPU readback)
 Wisp decouples optional overlays, analytics tools, and third-party integrations behind a strict out-of-process local protocol:
 
 - **Discovery:** The daemon writes `%APPDATA%\Wisp\daemon.ipc` (user-profile-only ACLs) containing `port`, `companion_port`, `token`, `pid`, `protocol_version`, `app_version`, and `install_flavor`.
-- **Wire Format:** Length-prefixed (`u32` little-endian, max 2 MiB) UTF-8 JSON frames over `127.0.0.1:<companion_port>`, authenticated by the 128-bit hex `token` using constant-time comparison.
+- **Wire Format:** Length-prefixed (`u32` little-endian, max 2 MiB) UTF-8 JSON frames over `127.0.0.1:<companion_port>` (`TCP_NODELAY`), authenticated on every request by the 128-bit hex `token` using constant-time comparison. Connections support persistent sequential RPCs (`CompanionSession`) alongside legacy one-request-per-connection clients, and event fanout uses per-subscriber bounded queues and dedicated writer threads so a stalled companion never blocks capture or healthy subscribers.
 - **Capabilities:**
   - Request/response (`Hello`, `Ping`, `ReportReady`, `ListClips`, `GetClipMeta`, `OpenClipAt`, `TriggerManualClip`, `PublishPlayhead`, `LaunchCompanion`).
   - Push event stream (`SubscribeEvents` → `ClipSaved`, `GameSessionStarted`, `GameSessionEnded`, `PlayheadChanged`, `CompanionAction`, `PrepareUpdate`, `ShutdownRequested`).

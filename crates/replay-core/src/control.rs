@@ -655,6 +655,15 @@ pub struct EngineStatus {
     pub cope_overlay_hotkey_registered: bool,
     pub mic_mute_hotkey_registered: bool,
     pub audio_profile_hotkey_registered: bool,
+    /// True when the most recent overlay open/toggle occurred while a legacy Exclusive Fullscreen
+    /// D3D game (`QUNS_RUNNING_D3D_FULL_SCREEN`) was foreground. Cleared automatically the next
+    /// time the overlay opens without Exclusive Fullscreen active.
+    #[serde(default)]
+    pub overlay_opened_over_exclusive_fullscreen: bool,
+    /// Monotonic count of overlay open/toggle events triggered while a legacy Exclusive Fullscreen
+    /// D3D game was foreground during this daemon session.
+    #[serde(default)]
+    pub overlay_exclusive_fs_events: u64,
     pub last_saved_clip: Option<SavedClipInfo>,
     /// Monotonic count of clips saved during this daemon lifetime (replay + continuous recording).
     #[serde(default)]
@@ -737,6 +746,8 @@ impl Default for EngineStatus {
             cope_overlay_hotkey_registered: false,
             mic_mute_hotkey_registered: false,
             audio_profile_hotkey_registered: false,
+            overlay_opened_over_exclusive_fullscreen: false,
+            overlay_exclusive_fs_events: 0,
             last_saved_clip: None,
             clips_saved_session: 0,
             last_screenshot: None,
@@ -1049,6 +1060,36 @@ impl EngineHandle {
     pub fn set_overlay_visible(&self, visible: bool) {
         self.overlay_visible.store(visible, Ordering::SeqCst);
         self.trigger_wake();
+    }
+
+    /// Record that the overlay was opened while a legacy Exclusive Fullscreen D3D game was
+    /// foreground so the app can show a dismissible hint advising Windowed Fullscreen.
+    pub fn record_overlay_opened_over_exclusive_fullscreen(&self) {
+        {
+            let mut st = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.overlay_opened_over_exclusive_fullscreen = true;
+            st.overlay_exclusive_fs_events = st.overlay_exclusive_fs_events.saturating_add(1);
+        }
+        self.trigger_wake();
+    }
+
+    /// Clear the Exclusive Fullscreen overlay notice once the overlay opens normally.
+    pub fn clear_overlay_exclusive_fullscreen_notice(&self) {
+        let changed = {
+            let mut st = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev = st.overlay_opened_over_exclusive_fullscreen;
+            st.overlay_opened_over_exclusive_fullscreen = false;
+            prev
+        };
+        if changed {
+            self.trigger_wake();
+        }
     }
 
     /// Ask the UI host and engine to quit cleanly.
@@ -1726,6 +1767,36 @@ mod tests {
         st.mic_mute_hotkey_registered = false;
         let conflicts = st.conflicting_hotkeys(&cfg);
         assert_eq!(conflicts, vec![("Mute microphone", "Ctrl+Shift+M".into())]);
+    }
+
+    #[test]
+    fn overlay_exclusive_fullscreen_notice_state_tracks_count_clears_and_deserializes() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(ENGINE_COMMAND_QUEUE_CAP);
+        let handle = EngineHandle::new(
+            tx,
+            Arc::new(Mutex::new(EngineStatus::default())),
+            Arc::new(Mutex::new(AppConfig::default())),
+        );
+
+        let initial = handle.status();
+        assert!(!initial.overlay_opened_over_exclusive_fullscreen);
+        assert_eq!(initial.overlay_exclusive_fs_events, 0);
+
+        handle.record_overlay_opened_over_exclusive_fullscreen();
+        handle.record_overlay_opened_over_exclusive_fullscreen();
+        let triggered = handle.status();
+        assert!(triggered.overlay_opened_over_exclusive_fullscreen);
+        assert_eq!(triggered.overlay_exclusive_fs_events, 2);
+
+        handle.clear_overlay_exclusive_fullscreen_notice();
+        let cleared = handle.status();
+        assert!(!cleared.overlay_opened_over_exclusive_fullscreen);
+        assert_eq!(cleared.overlay_exclusive_fs_events, 2);
+
+        // Older daemon/UI snapshots without these fields deserialize cleanly to defaults.
+        let legacy: EngineStatus = serde_json::from_str("{}").expect("deserialize legacy status");
+        assert!(!legacy.overlay_opened_over_exclusive_fullscreen);
+        assert_eq!(legacy.overlay_exclusive_fs_events, 0);
     }
 
     #[test]

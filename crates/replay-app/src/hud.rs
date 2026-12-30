@@ -25,16 +25,17 @@ use windows::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, Ellipse, FillRect, FrameRect,
     HFONT, InvalidateRect, PS_SOLID, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    ValidateRect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IsWindowVisible, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, MSG, PostQuitMessage, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCACTIVATE,
-    WM_PAINT, WM_SETCURSOR, WM_TIMER,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IsWindowVisible,
+    KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, SW_HIDE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCACTIVATE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 use crate::continuous_rec::format_rec_duration;
@@ -43,12 +44,13 @@ use crate::engine::{
     dispatch_bookmark, dispatch_manual_save, dispatch_screenshot, dispatch_short_save,
     dispatch_toggle_recording,
 };
-use crate::tray::active_monitor_rects;
+use crate::tray::active_monitor_info;
 use crate::win32_util::{
     BeginPaintGuard, DibCache, WindowThreadGuard, create_dcomp_popup_window, create_gdi_font,
-    dpi_key, dpi_scale, draw_filled_button as draw_button, extract_mouse_xy,
-    is_exclusive_d3d_fullscreen, move_topmost_window_noactivate, pt_in_rect,
-    request_mouse_leave_tracking, rgb, to_wide_slice,
+    dpi_key, dpi_scale, draw_filled_button as draw_button, enforce_noactivate_windowpos,
+    extract_mouse_xy, is_exclusive_d3d_fullscreen, is_window_above, monitor_dpi_scale,
+    move_topmost_window_noactivate, pt_in_rect, request_mouse_leave_tracking, rgb,
+    sync_capture_exclusion_cached, to_wide_slice, window_monitor,
 };
 
 const HUD_CLASS_NAME: &str = "WispMinimalHud";
@@ -63,12 +65,13 @@ const WM_APP_QUIT: u32 = WM_APP + 35;
 
 const TIMER_REFRESH_ID: usize = 1;
 const TIMER_REFRESH_MS: u32 = 150;
-// Sub-opaque alpha keeps DWM compositing the HUD strictly as a non-occluding layered surface so
-// toggling `Alt+X` never forces DXGI Exclusive Fullscreen apps to drop/alt-tab to the desktop.
+// Sub-opaque alpha keeps DWM compositing the HUD as a premultiplied DirectComposition layer over
+// Windowed Fullscreen / Borderless and Fullscreen Optimizations (FSO) surfaces.
 const HUD_ALPHA: u8 = 250;
 
 const HUD_LOGICAL_W: f32 = 1024.0;
 const HUD_LOGICAL_H: f32 = 84.0;
+const HUD_NOTICE_LOGICAL_H: f32 = 30.0;
 
 /// Callback invoked when the user clicks `SETTINGS` or `CLIPS` on the Minimal HUD to open or
 /// focus the full standalone Settings & Clips desktop app window on the requested tab.
@@ -98,6 +101,7 @@ enum HudHit {
     ClipsBtn,
     SettingsBtn,
     CloseBtn,
+    DismissNoticeBtn,
 }
 
 struct HudFonts {
@@ -107,6 +111,7 @@ struct HudFonts {
     mono_btn: HFONT,
     mono_sm: HFONT,
     close: HFONT,
+    notice: HFONT,
 }
 
 impl HudFonts {
@@ -119,6 +124,7 @@ impl HudFonts {
             mono_btn: create_gdi_font(sc(11.0), 700, "Consolas"),
             mono_sm: create_gdi_font(sc(11.0), 400, "Consolas"),
             close: create_gdi_font(sc(17.0), 700, "Segoe UI"),
+            notice: create_gdi_font(sc(12.0), 600, "Segoe UI"),
         }
     }
 
@@ -141,6 +147,7 @@ impl Drop for HudFonts {
                 self.mono_btn,
                 self.mono_sm,
                 self.close,
+                self.notice,
             ] {
                 let _ = DeleteObject(f.into());
             }
@@ -153,6 +160,7 @@ impl Drop for HudFonts {
 struct HudRenderKey {
     dpi: u32,
     hover: HudHit,
+    show_exclusive_fs_notice: bool,
     replay_buffering: bool,
     state_tag: u8,
     state_detail: Option<String>,
@@ -189,6 +197,7 @@ impl HudRenderKey {
         cfg: &AppConfig,
         upd: &UpdaterStatusSnapshot,
         hover: HudHit,
+        show_exclusive_fs_notice: bool,
         dpi: u32,
     ) -> Self {
         let (state_tag, state_detail) = match &status.state {
@@ -230,6 +239,7 @@ impl HudRenderKey {
         Self {
             dpi,
             hover,
+            show_exclusive_fs_notice,
             replay_buffering: status.replay_buffering,
             state_tag,
             state_detail,
@@ -271,7 +281,10 @@ struct HudLocalState {
     hover: HudHit,
     tracking_mouse: bool,
     dragging: bool,
-    zorder_ticks: u8,
+    applied_capture_excluded: bool,
+    show_exclusive_fs_notice: bool,
+    exclusive_fs_notice_dismissed: bool,
+    render_scale: f32,
     drag_start_cursor: POINT,
     drag_start_win: POINT,
     r_live: RECT,
@@ -289,6 +302,7 @@ struct HudLocalState {
     r_clips: RECT,
     r_settings: RECT,
     r_close: RECT,
+    r_dismiss_notice: RECT,
 }
 
 impl HudLocalState {
@@ -333,10 +347,12 @@ impl HudGuard {
 
         let hwnd_slot = Arc::new(Mutex::new(None));
         let hwnd_bg = Arc::clone(&hwnd_slot);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let join = thread::Builder::new()
             .name("win32-hud".into())
-            .spawn(move || run_hud_loop(hwnd_bg, start_visible))
+            .spawn(move || run_hud_loop(hwnd_bg, start_visible, ready_tx))
             .expect("failed to spawn Win32 HUD thread");
+        let _ = ready_rx.recv();
 
         Self {
             guard: WindowThreadGuard::new(hwnd_slot, join, WM_APP_QUIT),
@@ -369,70 +385,163 @@ fn apply_affinity(hwnd: HWND) {
     let excluded = HUD_SHARED
         .get()
         .is_some_and(|s| s.exclude_from_capture.load(Ordering::SeqCst));
-    // SAFETY: Sets compositor display affinity strictly on our own HUD HWND.
-    unsafe {
-        let _ = SetWindowDisplayAffinity(
-            hwnd,
-            if excluded {
-                WDA_EXCLUDEFROMCAPTURE
-            } else {
-                WDA_NONE
-            },
-        );
+    HUD_LOCAL.with(|cell| {
+        let mut st = cell.borrow_mut();
+        sync_capture_exclusion_cached(hwnd, &mut st.applied_capture_excluded, excluded);
+    });
+}
+
+/// Compute top-center HUD physical placement `(x, y, phys_w, phys_h, effective_scale)` for a
+/// monitor rect and DPI scale, shrinking gracefully on narrow/portrait displays so the HUD never
+/// overflows onto an adjacent monitor.
+fn compute_hud_rect(
+    mon: RECT,
+    raw_scale: f32,
+    show_exclusive_fs_notice: bool,
+) -> (i32, i32, i32, i32, f32) {
+    let dpi = raw_scale.clamp(0.5, 4.0);
+    let mon_w = (mon.right - mon.left).max(320);
+    let margin = (12.0 * dpi).round() as i32;
+    let max_fit_w = (mon_w - margin * 2).max(320);
+    let effective_scale = dpi.min(max_fit_w as f32 / HUD_LOGICAL_W).max(0.5);
+    let logical_h = HUD_LOGICAL_H
+        + if show_exclusive_fs_notice {
+            HUD_NOTICE_LOGICAL_H
+        } else {
+            0.0
+        };
+    let phys_w = (HUD_LOGICAL_W * effective_scale).round().max(1.0) as i32;
+    let phys_h = (logical_h * effective_scale).round().max(1.0) as i32;
+    let eff_margin = (12.0 * effective_scale).round() as i32;
+    let cx = mon.left + ((mon_w - phys_w) / 2);
+    let top = mon.top + (24.0 * effective_scale).round() as i32;
+    let max_x = (mon.right - phys_w - eff_margin).max(mon.left + eff_margin);
+    let max_y = (mon.bottom - phys_h - eff_margin).max(mon.top + eff_margin);
+    (
+        cx.clamp(mon.left + eff_margin, max_x),
+        top.clamp(mon.top + eff_margin, max_y),
+        phys_w,
+        phys_h,
+        effective_scale,
+    )
+}
+
+/// Returns `true` iff the HUD slipped below a non-exclusive foreground window on the same monitor
+/// (e.g., after clicking back into a Borderless/FSO game) and should be lifted back on top.
+fn should_reassert_topmost(hwnd: HWND) -> bool {
+    // SAFETY: Read-only Win32 foreground, monitor, and Z-order queries.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() || fg == hwnd {
+        return false;
     }
+    if window_monitor(fg) != window_monitor(hwnd) {
+        return false;
+    }
+    if is_window_above(hwnd, fg) {
+        return false;
+    }
+    !is_exclusive_d3d_fullscreen()
 }
 
 /// Place the Minimal HUD dead-center at the top-middle of the active display and show it
-/// strictly without stealing focus or disrupting fullscreen surfaces (`WS_EX_NOREDIRECTIONBITMAP`
-/// + `WS_EX_NOACTIVATE` + `SWP_NOACTIVATE`).
+/// strictly without stealing focus or disrupting Windowed Fullscreen / Borderless surfaces
+/// (`WS_EX_NOREDIRECTIONBITMAP` + `WS_EX_NOACTIVATE` + `SWP_NOACTIVATE` + pre-committed
+/// DirectComposition frame before show).
+///
+/// Always honors explicit `Alt+X` / show requests—even if a legacy Exclusive Fullscreen D3D game
+/// is foreground (where Windows drops exclusive scanout)—and records a dismissible in-app notice
+/// advising Windowed Fullscreen so players know why Windows minimized the game.
 fn show_hud_top_center(hwnd: HWND) {
     apply_affinity(hwnd);
-    let scale = dpi_scale(hwnd);
-    let phys_w = (HUD_LOGICAL_W * scale).round() as i32;
-    let phys_h = (HUD_LOGICAL_H * scale).round() as i32;
-
-    let (x, y) = if let Some((mon, _, _)) = active_monitor_rects(Some(hwnd)) {
-        let cx = mon.left + ((mon.right - mon.left - phys_w) / 2);
-        let top = mon.top + (24.0 * scale).round() as i32;
-        let margin = (12.0 * scale).round() as i32;
-        let max_x = (mon.right - phys_w - margin).max(mon.left + margin);
-        let max_y = (mon.bottom - phys_h - margin).max(mon.top + margin);
-        (
-            cx.clamp(mon.left + margin, max_x),
-            top.clamp(mon.top + margin, max_y),
-        )
-    } else {
-        (100, 24)
-    };
-
     let exclusive_fs = is_exclusive_d3d_fullscreen();
+    let show_notice = HUD_LOCAL.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let show = exclusive_fs && !st.exclusive_fs_notice_dismissed;
+        st.show_exclusive_fs_notice = show;
+        if !show {
+            st.r_dismiss_notice = RECT::default();
+        }
+        show
+    });
+    let (x, y, phys_w, phys_h, effective_scale) =
+        if let Some(info) = active_monitor_info(Some(hwnd)) {
+            let raw_scale = monitor_dpi_scale(info.hmon, Some(hwnd));
+            compute_hud_rect(info.rc_monitor, raw_scale, show_notice)
+        } else {
+            let raw_scale = dpi_scale(hwnd).clamp(0.5, 4.0);
+            let logical_h = HUD_LOGICAL_H
+                + if show_notice {
+                    HUD_NOTICE_LOGICAL_H
+                } else {
+                    0.0
+                };
+            (
+                100,
+                24,
+                (HUD_LOGICAL_W * raw_scale).round() as i32,
+                (logical_h * raw_scale).round() as i32,
+                raw_scale,
+            )
+        };
+
     if let Some(shared) = HUD_SHARED.get() {
+        if show_notice {
+            shared
+                .handle
+                .record_overlay_opened_over_exclusive_fullscreen();
+        } else if !exclusive_fs {
+            shared.handle.clear_overlay_exclusive_fullscreen_notice();
+        }
         shared.handle.set_overlay_visible(true);
     }
     HUD_LOCAL.with(|cell| {
         let mut st = cell.borrow_mut();
-        st.zorder_ticks = 0;
+        st.render_scale = effective_scale;
         st.last_render_key = None;
     });
 
-    // SAFETY: Repositions and atomically shows our own DirectComposition non-activating topmost
-    // HUD HWND via a single `SetWindowPos(..., SWP_SHOWWINDOW | SWP_NOACTIVATE)` call.
+    // SAFETY: Sizes our hidden HUD first, commits the initial DirectComposition MPO visual before
+    // `SWP_SHOWWINDOW`, and reveals atomically without activation or focus transfer.
     unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            phys_w,
-            phys_h,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-        );
+        let was_visible = IsWindowVisible(hwnd).as_bool();
+        if !was_visible {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                phys_w,
+                phys_h,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+            render_hud_frame(hwnd, phys_w, phys_h, effective_scale);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+            let _ = ValidateRect(Some(hwnd), None);
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                phys_w,
+                phys_h,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
         let _ = SetTimer(Some(hwnd), TIMER_REFRESH_ID, TIMER_REFRESH_MS, None);
-        let _ = InvalidateRect(Some(hwnd), None, false);
     }
     if exclusive_fs {
         info!(
-            "minimal native HUD shown while an Exclusive Fullscreen D3D app is active; switch the game to Windowed Fullscreen for zero-hook overlay compositing"
+            "minimal native HUD opened while an Exclusive Fullscreen D3D app was foreground; switch the game to Windowed Fullscreen to overlay without Alt-Tabbing"
         );
     } else {
         info!("minimal native HUD visible at top-center of active display");
@@ -458,7 +567,11 @@ fn hide_hud(hwnd: HWND) {
     info!("minimal native HUD hidden");
 }
 
-fn run_hud_loop(hwnd_slot: Arc<Mutex<Option<isize>>>, start_visible: bool) {
+fn run_hud_loop(
+    hwnd_slot: Arc<Mutex<Option<isize>>>,
+    start_visible: bool,
+    ready_tx: std::sync::mpsc::SyncSender<()>,
+) {
     // SAFETY: Standard Win32 popup window class registration and blocking message pump.
     unsafe {
         let Ok(hwnd) = create_dcomp_popup_window(
@@ -469,12 +582,14 @@ fn run_hud_loop(hwnd_slot: Arc<Mutex<Option<isize>>>, start_visible: bool) {
             HUD_LOGICAL_H as i32,
         ) else {
             warn!("failed to create native Win32 Minimal HUD window");
+            let _ = ready_tx.send(());
             return;
         };
 
         *hwnd_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hwnd.0 as isize);
+        let _ = ready_tx.send(());
 
         if start_visible {
             show_hud_top_center(hwnd);
@@ -495,7 +610,9 @@ fn run_hud_loop(hwnd_slot: Arc<Mutex<Option<isize>>>, start_visible: bool) {
 }
 
 fn hit_test(st: &HudLocalState, x: i32, y: i32) -> HudHit {
-    if pt_in_rect(st.r_close, x, y) {
+    if st.show_exclusive_fs_notice && pt_in_rect(st.r_dismiss_notice, x, y) {
+        HudHit::DismissNoticeBtn
+    } else if pt_in_rect(st.r_close, x, y) {
         HudHit::CloseBtn
     } else if pt_in_rect(st.r_settings, x, y) {
         HudHit::SettingsBtn
@@ -558,7 +675,78 @@ unsafe extern "system" fn hud_wnd_proc(
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCACTIVATE => LRESULT(1),
+        WM_ACTIVATE => LRESULT(0),
+        WM_WINDOWPOSCHANGING => {
+            // SAFETY: Enforces `SWP_NOACTIVATE` on every Win32 window-pos transition so the HUD
+            // can never steal foreground focus or trigger game focus-loss minimization.
+            unsafe { enforce_noactivate_windowpos(lparam) };
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
+        WM_CAPTURECHANGED => {
+            HUD_LOCAL.with(|cell| {
+                cell.borrow_mut().dragging = false;
+            });
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                if new_dpi > 0 {
+                    let raw_scale = (new_dpi as f32 / 96.0).clamp(0.5, 4.0);
+                    let show_notice = HUD_LOCAL.with(|cell| cell.borrow().show_exclusive_fs_notice);
+                    let (phys_w, phys_h, effective_scale) = window_monitor(hwnd)
+                        .and_then(|hmon| {
+                            let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+                                cbSize: std::mem::size_of::<
+                                    windows::Win32::Graphics::Gdi::MONITORINFO,
+                                >() as u32,
+                                ..Default::default()
+                            };
+                            // SAFETY: Read-only monitor rect lookup for our own HUD HWND.
+                            unsafe { windows::Win32::Graphics::Gdi::GetMonitorInfoW(hmon, &mut mi) }
+                                .as_bool()
+                                .then(|| {
+                                    let (_, _, w, h, eff) =
+                                        compute_hud_rect(mi.rcMonitor, raw_scale, show_notice);
+                                    (w, h, eff)
+                                })
+                        })
+                        .unwrap_or_else(|| {
+                            let logical_h = HUD_LOGICAL_H
+                                + if show_notice {
+                                    HUD_NOTICE_LOGICAL_H
+                                } else {
+                                    0.0
+                                };
+                            (
+                                (HUD_LOGICAL_W * raw_scale).round() as i32,
+                                (logical_h * raw_scale).round() as i32,
+                                raw_scale,
+                            )
+                        });
+                    HUD_LOCAL.with(|cell| {
+                        let mut st = cell.borrow_mut();
+                        st.render_scale = effective_scale;
+                        st.last_render_key = None;
+                    });
+                    // SAFETY: Resizes our own HUD HWND cleanly for the new monitor DPI without activation.
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            phys_w,
+                            phys_h,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                        );
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_SHOW => {
             show_hud_top_center(hwnd);
             LRESULT(0)
@@ -581,14 +769,19 @@ unsafe extern "system" fn hud_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_REFRESH_ID {
-                let (reassert_topmost, hover) = HUD_LOCAL.with(|cell| {
-                    let mut st = cell.borrow_mut();
-                    st.zorder_ticks = st.zorder_ticks.wrapping_add(1);
-                    (!st.dragging && st.zorder_ticks % 4 == 0, st.hover)
+                let (dragging, hover, show_notice, render_scale) = HUD_LOCAL.with(|cell| {
+                    let st = cell.borrow();
+                    (
+                        st.dragging,
+                        st.hover,
+                        st.show_exclusive_fs_notice,
+                        st.render_scale,
+                    )
                 });
-                if reassert_topmost {
-                    // SAFETY: Periodically keeps the HUD above Windowed Fullscreen AND Windows 11
-                    // FSO Fullscreen windows without ever activating or stealing input focus.
+                if !dragging && should_reassert_topmost(hwnd) {
+                    // SAFETY: Only lifts the HUD back to `HWND_TOPMOST` when it actually slipped
+                    // behind a non-exclusive foreground window (avoiding gratuitous 600ms DWM
+                    // Z-order churn while already sitting on top of the game).
                     unsafe {
                         let _ = SetWindowPos(
                             hwnd,
@@ -601,6 +794,11 @@ unsafe extern "system" fn hud_wnd_proc(
                         );
                     }
                 }
+                let effective_scale = if render_scale > 0.0 {
+                    render_scale
+                } else {
+                    dpi_scale(hwnd)
+                };
                 let should_repaint = HUD_SHARED.get().is_none_or(|shared| {
                     let status = shared.handle.status();
                     let cfg = shared.handle.config();
@@ -610,7 +808,8 @@ unsafe extern "system" fn hud_wnd_proc(
                         &cfg,
                         &upd,
                         hover,
-                        dpi_key(dpi_scale(hwnd)),
+                        show_notice,
+                        dpi_key(effective_scale),
                     );
                     HUD_LOCAL.with(|cell| {
                         hud_timer_should_repaint(cell.borrow().last_render_key.as_ref(), &next_key)
@@ -741,6 +940,38 @@ unsafe extern "system" fn hud_wnd_proc(
                         hide_hud(hwnd);
                         (shared.on_open_app_window)("quality");
                     }
+                    HudHit::DismissNoticeBtn => {
+                        shared.handle.clear_overlay_exclusive_fullscreen_notice();
+                        let next_size = HUD_LOCAL.with(|cell| {
+                            let mut st = cell.borrow_mut();
+                            st.show_exclusive_fs_notice = false;
+                            st.exclusive_fs_notice_dismissed = true;
+                            st.r_dismiss_notice = RECT::default();
+                            st.hover = HudHit::DragBar;
+                            st.last_render_key = None;
+                            let scale = if st.render_scale > 0.0 {
+                                st.render_scale
+                            } else {
+                                dpi_scale(hwnd).clamp(0.5, 4.0)
+                            };
+                            (
+                                (HUD_LOGICAL_W * scale).round().max(1.0) as i32,
+                                (HUD_LOGICAL_H * scale).round().max(1.0) as i32,
+                            )
+                        });
+                        // SAFETY: Collapses the notice strip without moving or activating the HUD.
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                0,
+                                0,
+                                next_size.0,
+                                next_size.1,
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                            );
+                        }
+                    }
                     HudHit::DragBar => {}
                 }
                 unsafe {
@@ -796,6 +1027,19 @@ fn format_compact_dur(secs: u16) -> String {
 }
 
 fn paint_hud(hwnd: HWND) {
+    let paint = BeginPaintGuard::begin(hwnd);
+    let scale = HUD_LOCAL.with(|cell| {
+        let cached = cell.borrow().render_scale;
+        if cached > 0.0 {
+            cached
+        } else {
+            dpi_scale(hwnd)
+        }
+    });
+    render_hud_frame(hwnd, paint.width(), paint.height(), scale);
+}
+
+fn render_hud_frame(hwnd: HWND, w: i32, h: i32, scale: f32) {
     let Some(shared) = HUD_SHARED.get() else {
         return;
     };
@@ -811,13 +1055,7 @@ fn paint_hud(hwnd: HWND) {
     let save_enabled = matches!(status.state, EngineState::Running) && status.replay_buffering;
     let mark_enabled = matches!(status.state, EngineState::Running);
 
-    let scale = dpi_scale(hwnd);
     let sc = |v: f32| -> i32 { (v * scale).round() as i32 };
-
-    let paint = BeginPaintGuard::begin(hwnd);
-    let cr = paint.client_rect();
-    let w = paint.width();
-    let h = paint.height();
 
     // SAFETY: Renders offscreen 32-bit BGRA DIB (reused while visible) and presents via
     // DirectComposition Flip-Model MPO; cached fonts are deselected before returning and freed on hide.
@@ -826,6 +1064,14 @@ fn paint_hud(hwnd: HWND) {
         let Some(dib) = st.dib.ensure(w, h) else {
             return;
         };
+        let w = dib.width();
+        let h = dib.height();
+        let cr = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
         let mem_dc = dib.dc();
         let fonts = HudFonts::ensure(&mut st.fonts, scale);
         let f_brand = fonts.brand;
@@ -833,6 +1079,7 @@ fn paint_hud(hwnd: HWND) {
         let f_mono_btn = fonts.mono_btn;
         let f_mono_sm = fonts.mono_sm;
         let f_close = fonts.close;
+        let f_notice = fonts.notice;
 
         unsafe {
             // Obsidian background
@@ -1526,6 +1773,77 @@ fn paint_hud(hwnd: HWND) {
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
 
+            // ── Optional Row 3: Exclusive Fullscreen notice strip (directly on the HUD) ──────
+            let strip_top = sc(HUD_LOGICAL_H);
+            if st.show_exclusive_fs_notice && h > strip_top + sc(12.0) {
+                let strip_rect = RECT {
+                    left: 2,
+                    top: strip_top,
+                    right: w - 2,
+                    bottom: h - 2,
+                };
+                let strip_bg = CreateSolidBrush(rgb(32, 23, 12));
+                FillRect(mem_dc, &strip_rect, strip_bg);
+                let _ = DeleteObject(strip_bg.into());
+
+                let sep_rect = RECT {
+                    left: 2,
+                    top: strip_top,
+                    right: w - 2,
+                    bottom: strip_top + 1,
+                };
+                let sep_br = CreateSolidBrush(rgb(146, 94, 22));
+                FillRect(mem_dc, &sep_rect, sep_br);
+                let _ = DeleteObject(sep_br.into());
+
+                let btn_w = sc(66.0);
+                let btn_h = sc(20.0);
+                let btn_top = strip_top + ((h - 2 - strip_top - btn_h) / 2).max(2);
+                st.r_dismiss_notice = RECT {
+                    left: w - pad_x - btn_w,
+                    top: btn_top,
+                    right: w - pad_x,
+                    bottom: btn_top + btn_h,
+                };
+                draw_button(
+                    mem_dc,
+                    st.r_dismiss_notice,
+                    if st.hover == HudHit::DismissNoticeBtn {
+                        rgb(68, 46, 18)
+                    } else {
+                        rgb(46, 32, 14)
+                    },
+                    if st.hover == HudHit::DismissNoticeBtn {
+                        rgb(251, 191, 36)
+                    } else {
+                        rgb(168, 112, 28)
+                    },
+                    rgb(254, 243, 199),
+                    f_mono_btn,
+                    "Dismiss",
+                );
+
+                SelectObject(mem_dc, f_notice.into());
+                SetTextColor(mem_dc, rgb(251, 191, 36));
+                let mut n_txt = to_wide_slice(
+                    "Game was in Exclusive Fullscreen — switch to Windowed Fullscreen to use the overlay without Alt-Tabbing.",
+                );
+                let mut n_rect = RECT {
+                    left: pad_x,
+                    top: strip_top + 1,
+                    right: st.r_dismiss_notice.left - sc(10.0),
+                    bottom: h - 2,
+                };
+                DrawTextW(
+                    mem_dc,
+                    &mut n_txt,
+                    &mut n_rect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            } else {
+                st.r_dismiss_notice = RECT::default();
+            }
+
             SelectObject(mem_dc, old_f);
 
             // Outer architectural border (crimson when recording/error, amber when waiting for window,
@@ -1556,6 +1874,7 @@ fn paint_hud(hwnd: HWND) {
             &cfg,
             &upd_snap,
             st.hover,
+            st.show_exclusive_fs_notice,
             dpi_key(scale),
         ));
         let dib_slice = dib.flush_and_pixels();
@@ -1568,6 +1887,12 @@ fn paint_hud(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongW, SWP_SHOWWINDOW, WINDOWPOS, WS_EX_NOACTIVATE,
+        WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    use windows_core::BOOL;
 
     #[test]
     fn hud_render_key_skips_identical_timer_ticks_and_invalidates_on_changes() {
@@ -1589,7 +1914,7 @@ mod tests {
         let cfg = AppConfig::default();
         let upd = UpdaterStatusSnapshot::default();
 
-        let k0 = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, 96);
+        let k0 = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, false, 96);
         assert!(hud_timer_should_repaint(None, &k0));
         assert!(!hud_timer_should_repaint(Some(&k0), &k0));
 
@@ -1597,24 +1922,26 @@ mod tests {
         status.cpu_pct = 2.44;
         status.ram_mb = 84.4;
         status.system_audio_db = -60.0; // still <= -55 dB
-        let k_same = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, 96);
+        let k_same = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, false, 96);
         assert!(!hud_timer_should_repaint(Some(&k0), &k_same));
 
         // Crossing audio activity threshold (-55 dB) must trigger repaint.
         status.system_audio_db = -40.0;
-        let k_audio = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, 96);
+        let k_audio = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, false, 96);
         assert!(hud_timer_should_repaint(Some(&k0), &k_audio));
 
         // Displayed CPU tenth change must trigger repaint.
         status.cpu_pct = 2.6;
-        let k_cpu = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, 96);
+        let k_cpu = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::DragBar, false, 96);
         assert!(hud_timer_should_repaint(Some(&k_audio), &k_cpu));
 
-        // Hover or DPI change must trigger repaint.
-        let k_hover = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::ShortBtn, 96);
+        // Hover, notice visibility, or DPI change must trigger repaint.
+        let k_hover = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::ShortBtn, false, 96);
         assert!(hud_timer_should_repaint(Some(&k_cpu), &k_hover));
-        let k_dpi = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::ShortBtn, 144);
-        assert!(hud_timer_should_repaint(Some(&k_hover), &k_dpi));
+        let k_notice = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::ShortBtn, true, 96);
+        assert!(hud_timer_should_repaint(Some(&k_hover), &k_notice));
+        let k_dpi = HudRenderKey::from_state(&status, &cfg, &upd, HudHit::ShortBtn, true, 144);
+        assert!(hud_timer_should_repaint(Some(&k_notice), &k_dpi));
     }
 
     #[test]
@@ -1636,5 +1963,163 @@ mod tests {
         assert!(!st.dib.is_allocated());
         assert!(st.fonts.is_none());
         assert!(st.last_render_key.is_none());
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn compute_hud_rect_centers_at_top_and_clamps_on_narrow_or_negative_monitors() {
+        // Standard 1080p @ 100%
+        let (x, y, w, h, eff) = compute_hud_rect(rect(0, 0, 1920, 1080), 1.0, false);
+        assert_eq!((w, h), (1024, 84));
+        assert_eq!((x, y), ((1920 - 1024) / 2, 24));
+        assert!((eff - 1.0).abs() < 0.001);
+
+        // Standard 1080p @ 100% with Exclusive Fullscreen notice strip expanded
+        let (_, _, w_n, h_n, _) = compute_hud_rect(rect(0, 0, 1920, 1080), 1.0, true);
+        assert_eq!((w_n, h_n), (1024, 114));
+
+        // 1440p @ 150% DPI
+        let (x, y, w, h, eff) = compute_hud_rect(rect(0, 0, 2560, 1440), 1.5, false);
+        assert_eq!((w, h), (1536, 126));
+        assert_eq!(x, (2560 - 1536) / 2);
+        assert_eq!(y, 36);
+        assert!((eff - 1.5).abs() < 0.001);
+
+        // Narrow portrait secondary monitor at negative X coordinates @ 125% DPI:
+        // must shrink to stay strictly within [-1080, 0] so it never spills onto primary monitor.
+        let mon = rect(-1080, -464, 0, 1456);
+        let (x, y, w, h, eff) = compute_hud_rect(mon, 1.25, true);
+        assert!(eff < 1.25);
+        assert!(x >= mon.left);
+        assert!(x + w <= mon.right);
+        assert!(y >= mon.top);
+        assert!(y + h <= mon.bottom);
+    }
+
+    #[test]
+    fn overlay_popup_enforces_non_activating_topmost_and_dwm_transition_guards() {
+        unsafe extern "system" fn probe_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+                WM_NCACTIVATE => LRESULT(1),
+                WM_ACTIVATE => LRESULT(0),
+                WM_WINDOWPOSCHANGING => {
+                    unsafe { enforce_noactivate_windowpos(lparam) };
+                    LRESULT(0)
+                }
+                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            }
+        }
+
+        // SAFETY: Creates two off-screen test popups strictly to verify non-activating styles,
+        // `WM_WINDOWPOSCHANGING` enforcement, DWM transition disablement, and Z-order detection.
+        unsafe {
+            let hud = create_dcomp_popup_window(
+                "WispHudGuardProbeA",
+                "Probe HUD",
+                Some(probe_wnd_proc),
+                128,
+                32,
+            )
+            .expect("create probe overlay window");
+            let other = create_dcomp_popup_window(
+                "WispHudGuardProbeB",
+                "Probe Other",
+                Some(probe_wnd_proc),
+                128,
+                32,
+            )
+            .expect("create second probe window");
+
+            let ex = GetWindowLongW(hud, GWL_EXSTYLE) as u32;
+            assert_ne!(ex & WS_EX_TOPMOST.0, 0);
+            assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0);
+            assert_ne!(ex & WS_EX_NOACTIVATE.0, 0);
+            assert_ne!(ex & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+
+            let mut transitions_disabled = BOOL(0);
+            if DwmGetWindowAttribute(
+                hud,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw mut transitions_disabled).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+            .is_ok()
+            {
+                assert!(transitions_disabled.as_bool());
+            }
+
+            let mut wp = WINDOWPOS::default();
+            enforce_noactivate_windowpos(LPARAM((&raw mut wp) as isize));
+            assert_ne!(wp.flags.0 & SWP_NOACTIVATE.0, 0);
+
+            // Show off-screen with pre-committed DirectComposition frame; neither popup may steal
+            // foreground focus (avoid asserting equality with `fg_before`, which flakes if the
+            // user clicks another desktop window while `cargo test` runs).
+            let mut presenter = DCompPresenter::default();
+            let frame = vec![0x22_u8; 128 * 32 * 4];
+            let _ = SetWindowPos(
+                hud,
+                None,
+                -32_000,
+                -32_000,
+                128,
+                32,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+            assert!(presenter.present_bgra(hud, &frame, 128, 32, HUD_ALPHA));
+            let _ = SetWindowPos(
+                hud,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+            assert_ne!(GetForegroundWindow(), hud);
+
+            // Verify Z-order check accurately distinguishes above vs below.
+            let _ = SetWindowPos(
+                other,
+                Some(HWND_TOPMOST),
+                -32_000,
+                -32_000,
+                128,
+                32,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+            assert!(!is_window_above(hud, other));
+            let _ = SetWindowPos(
+                hud,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            assert!(is_window_above(hud, other));
+            let fg_after = GetForegroundWindow();
+            assert_ne!(fg_after, hud);
+            assert_ne!(fg_after, other);
+
+            presenter.release();
+            let _ = DestroyWindow(other);
+            let _ = DestroyWindow(hud);
+        }
     }
 }

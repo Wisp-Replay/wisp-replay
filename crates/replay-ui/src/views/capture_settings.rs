@@ -2239,7 +2239,9 @@ impl KeybindSlot {
 
     const fn tooltip(self) -> &'static str {
         match self {
-            Self::Overlay => "Show or hide the floating Wisp HUD.",
+            Self::Overlay => {
+                "Show or hide the floating Wisp HUD. Games must use Windowed Fullscreen or Borderless to display it without Alt-Tabbing."
+            }
             Self::CompanionOverlay => "Show or hide the companion analytics overlay.",
             Self::ShortClip => "Save a short clip from the replay buffer.",
             Self::LongClip => "Save a long clip from the replay buffer.",

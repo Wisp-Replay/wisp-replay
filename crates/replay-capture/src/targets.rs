@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use replay_core::CaptureTarget;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -8,8 +10,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    WS_EX_TOOLWINDOW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows_core::BOOL;
 
@@ -76,9 +78,7 @@ pub fn resolve_target(target: &CaptureTarget) -> Result<ResolvedTarget, CaptureE
             })
         }
         CaptureTarget::WindowTitleContains(_) | CaptureTarget::WindowApp { .. } => {
-            let need_exe = matches!(target, CaptureTarget::WindowApp { .. });
-            let candidates = enumerate_capturable_windows(need_exe);
-            let best = select_best_window_candidate(&candidates, target).ok_or_else(|| {
+            let best = resolve_window_candidate(target).ok_or_else(|| {
                 CaptureError::TargetNotFound(format!("window:{}", target.display_label()))
             })?;
             // SAFETY: `best.hwnd` was returned by `EnumWindows`; `MONITOR_DEFAULTTOPRIMARY` guarantees a valid fallback.
@@ -86,9 +86,102 @@ pub fn resolve_target(target: &CaptureTarget) -> Result<ResolvedTarget, CaptureE
             Ok(ResolvedTarget::Window {
                 hwnd: best.hwnd,
                 monitor,
-                title: best.title.clone(),
+                title: best.title,
             })
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedWindowCandidate {
+    pub hwnd: HWND,
+    pub pid: u32,
+    pub title: String,
+    pub exe_name: Option<String>,
+}
+
+pub(crate) fn resolve_window_candidate(target: &CaptureTarget) -> Option<ResolvedWindowCandidate> {
+    let need_exe = matches!(
+        target,
+        CaptureTarget::WindowApp { exe_name, .. } if !exe_name.trim().is_empty()
+    );
+    let candidates = enumerate_capturable_windows(need_exe);
+    let best = select_best_window_candidate(&candidates, target)?;
+    Some(ResolvedWindowCandidate {
+        hwnd: best.hwnd,
+        pid: best.pid,
+        title: best.title.clone(),
+        exe_name: best.exe_name.clone(),
+    })
+}
+
+pub(crate) fn is_excluded_window_title(title: &str) -> bool {
+    title.is_empty()
+        || title == "Program Manager"
+        || title == "Windows Input Experience"
+        || title == "Wisp"
+        || title == "Wisp HUD"
+        || title == "Wisp Notification"
+        || title == "Instant Replay"
+}
+
+pub(crate) fn is_window_capturable(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    // SAFETY: Read-only Win32 window validity, visibility, bounds, and DWM cloaked checks.
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() }
+        || !unsafe { IsWindowVisible(hwnd).as_bool() }
+        || unsafe { IsIconic(hwnd).as_bool() }
+    {
+        return false;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return false;
+    }
+    if (rect.right - rect.left) < 32 || (rect.bottom - rect.top) < 32 {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    let dwm_res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    !(dwm_res.is_ok() && cloaked != 0)
+}
+
+pub(crate) fn read_window_title(hwnd: HWND) -> Option<String> {
+    // SAFETY: Read-only `GetWindowTextW` retrieves the OS-cached title without cross-process send.
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return None;
+    }
+    let needed = (len as usize) + 1;
+    let title = if needed <= 256 {
+        let mut stack_buf = [0_u16; 256];
+        let written = unsafe { GetWindowTextW(hwnd, &mut stack_buf[..needed]) };
+        if written <= 0 {
+            return None;
+        }
+        String::from_utf16_lossy(&stack_buf[..written as usize])
+    } else {
+        let mut heap_buf = vec![0_u16; needed];
+        let written = unsafe { GetWindowTextW(hwnd, &mut heap_buf) };
+        if written <= 0 {
+            return None;
+        }
+        String::from_utf16_lossy(&heap_buf[..written as usize])
+    };
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -118,6 +211,7 @@ fn enumerate_monitors() -> Vec<HMONITOR> {
 #[derive(Clone, Debug)]
 struct WindowCandidate {
     hwnd: HWND,
+    pid: u32,
     title: String,
     exe_name: Option<String>,
     area: i64,
@@ -127,8 +221,21 @@ struct WindowCandidate {
 struct WindowEnumCtx {
     self_pid: u32,
     foreground: HWND,
-    query_exe: bool,
+    title_buf: Vec<u16>,
     candidates: Vec<WindowCandidate>,
+}
+
+fn populate_exe_names_with<F>(candidates: &mut [WindowCandidate], mut query_exe: F)
+where
+    F: FnMut(u32) -> Option<String>,
+{
+    let mut by_pid: HashMap<u32, Option<String>> = HashMap::new();
+    for cand in candidates {
+        let exe = by_pid
+            .entry(cand.pid)
+            .or_insert_with(|| query_exe(cand.pid));
+        cand.exe_name = exe.clone();
+    }
 }
 
 fn enumerate_capturable_windows(query_exe: bool) -> Vec<WindowCandidate> {
@@ -144,47 +251,12 @@ fn enumerate_capturable_windows(query_exe: bool) -> Vec<WindowCandidate> {
         if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
             return BOOL(1);
         }
-        let mut cloaked: u32 = 0;
-        let dwm_res = unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                (&raw mut cloaked).cast(),
-                std::mem::size_of::<u32>() as u32,
-            )
-        };
-        if dwm_res.is_ok() && cloaked != 0 {
-            return BOOL(1);
-        }
 
         let mut pid = 0_u32;
         unsafe {
             let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
         if pid == 0 || pid == ctx.self_pid {
-            return BOOL(1);
-        }
-
-        let len = unsafe { GetWindowTextLengthW(hwnd) };
-        if len <= 0 {
-            return BOOL(1);
-        }
-        let mut buf = vec![0_u16; (len as usize) + 1];
-        let written = unsafe { GetWindowTextW(hwnd, &mut buf) };
-        if written <= 0 {
-            return BOOL(1);
-        }
-        let title = String::from_utf16_lossy(&buf[..written as usize])
-            .trim()
-            .to_string();
-        if title.is_empty()
-            || title == "Program Manager"
-            || title == "Windows Input Experience"
-            || title == "Wisp"
-            || title == "Wisp HUD"
-            || title == "Wisp Notification"
-            || title == "Instant Replay"
-        {
             return BOOL(1);
         }
 
@@ -198,15 +270,45 @@ fn enumerate_capturable_windows(query_exe: bool) -> Vec<WindowCandidate> {
             return BOOL(1);
         }
 
-        let exe_name = if ctx.query_exe {
-            query_process_basename(pid)
-        } else {
-            None
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let needed = (len as usize) + 1;
+        if ctx.title_buf.len() < needed {
+            ctx.title_buf.resize(needed, 0);
+        }
+        let written = unsafe { GetWindowTextW(hwnd, &mut ctx.title_buf[..needed]) };
+        if written <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&ctx.title_buf[..written as usize])
+            .trim()
+            .to_string();
+        if is_excluded_window_title(&title) {
+            return BOOL(1);
+        }
+
+        // Run the cross-process DWM attribute query only after cheap visibility, bounds, and title
+        // filters leave viable candidates.
+        let mut cloaked: u32 = 0;
+        let dwm_res = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
         };
+        if dwm_res.is_ok() && cloaked != 0 {
+            return BOOL(1);
+        }
+
         ctx.candidates.push(WindowCandidate {
             hwnd,
+            pid,
             title,
-            exe_name,
+            exe_name: None,
             area: w.saturating_mul(h),
             is_foreground: hwnd == ctx.foreground,
         });
@@ -216,13 +318,19 @@ fn enumerate_capturable_windows(query_exe: bool) -> Vec<WindowCandidate> {
     let mut ctx = WindowEnumCtx {
         self_pid: unsafe { GetCurrentProcessId() },
         foreground: unsafe { GetForegroundWindow() },
-        query_exe,
+        title_buf: Vec::with_capacity(256),
         candidates: Vec::new(),
     };
     let ptr = (&raw mut ctx) as isize;
     // SAFETY: `EnumWindows` invokes `collect_window` synchronously on the current thread before returning.
     unsafe {
         let _ = EnumWindows(Some(collect_window), LPARAM(ptr));
+    }
+
+    // Defer process-image lookups until visibility/title/DWM filtering leaves viable candidates,
+    // caching per PID so multi-window apps query each process at most once per scan.
+    if query_exe && !ctx.candidates.is_empty() {
+        populate_exe_names_with(&mut ctx.candidates, query_process_basename);
     }
     ctx.candidates
 }
@@ -314,11 +422,51 @@ mod tests {
     ) -> WindowCandidate {
         WindowCandidate {
             hwnd: HWND(id as *mut core::ffi::c_void),
+            pid: id as u32,
             title: title.to_string(),
             exe_name: exe.map(str::to_string),
             area: w * h,
             is_foreground: fg,
         }
+    }
+
+    #[test]
+    fn populate_exe_names_caches_per_pid_across_many_windows() {
+        let mut candidates = Vec::new();
+        for i in 0..300_isize {
+            let pid = match i % 3 {
+                0 => 1001_u32,
+                1 => 2002_u32,
+                _ => 3003_u32,
+            };
+            candidates.push(WindowCandidate {
+                hwnd: HWND((i + 1) as *mut core::ffi::c_void),
+                pid,
+                title: format!("Win #{i}"),
+                exe_name: None,
+                area: 200 * 150,
+                is_foreground: false,
+            });
+        }
+
+        let mut query_calls: HashMap<u32, usize> = HashMap::new();
+        populate_exe_names_with(&mut candidates, |pid| {
+            *query_calls.entry(pid).or_insert(0) += 1;
+            match pid {
+                1001 => Some("game.exe".into()),
+                2002 => Some("chrome.exe".into()),
+                // Simulate access-denied / PPL process returning `None` (must still cache miss).
+                _ => None,
+            }
+        });
+
+        assert_eq!(query_calls.len(), 3);
+        assert_eq!(query_calls[&1001], 1);
+        assert_eq!(query_calls[&2002], 1);
+        assert_eq!(query_calls[&3003], 1);
+        assert_eq!(candidates[0].exe_name.as_deref(), Some("game.exe"));
+        assert_eq!(candidates[1].exe_name.as_deref(), Some("chrome.exe"));
+        assert_eq!(candidates[2].exe_name, None);
     }
 
     #[test]

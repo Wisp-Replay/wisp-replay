@@ -411,6 +411,9 @@ fn main() -> ExitCode {
     // Opt out of Windows 11 background timer-resolution throttling so tray capture and playback
     // keep sub-millisecond timing accuracy when a fullscreen game is active.
     win32_util::disable_background_timer_throttling();
+    // Ensure Per-Monitor DPI v2 awareness even when launched without the embedded manifest
+    // (e.g., dev/test binaries), keeping DirectComposition overlays MPO-eligible over games.
+    win32_util::enable_per_monitor_dpi_awareness();
 
     // Ultra-fast isolated child worker modes (pure binary/JSON stdio; zero console/logging noise).
     {
@@ -1555,16 +1558,17 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&ipc_poll_interval_ms),
     )?;
 
-    let ipc_toast = client.clone();
-    let ipc_sync = client.clone();
-    let ipc_overlay = client.clone();
-    let ipc_companion = client.clone();
-    let ipc_upd_check = client.clone();
-    let ipc_upd_dl = client.clone();
-    let ipc_upd_cancel = client.clone();
-    let ipc_tel_trim = client.clone();
-    let ipc_tel_discord = client.clone();
-    let ipc_excl = client;
+    let ipc_fire = bridge.sender();
+    let ipc_toast = ipc_fire.clone();
+    let ipc_sync = ipc_fire.clone();
+    let ipc_overlay = ipc_fire.clone();
+    let ipc_companion = ipc_fire.clone();
+    let ipc_upd_check = ipc_fire.clone();
+    let ipc_upd_dl = client;
+    let ipc_upd_cancel = ipc_fire.clone();
+    let ipc_tel_trim = ipc_fire.clone();
+    let ipc_tel_discord = ipc_fire.clone();
+    let ipc_excl = ipc_fire;
     let handle_for_diag = handle.clone();
     let handle_for_sum = handle.clone();
     let account_mgr = account_addon::AccountAddonManager::new();
@@ -1615,7 +1619,7 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
                 trim_mp4_lossless(src, dst, start_s, end_s)
                     .map(|s| {
                         copy_audio_manifest_sidecar(src, dst);
-                        let _ = ipc_tel_trim.call(IpcRequest::RecordTelemetryAction {
+                        ipc_tel_trim.send(IpcRequest::RecordTelemetryAction {
                             kind: "clip_trimmed".into(),
                         });
                         (s.actual_start_secs, s.duration_secs, s.bytes_written)
@@ -1660,7 +1664,7 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
                     &progress_pct,
                     &cancel_flag,
                 )?;
-                let _ = ipc_tel_discord.call(IpcRequest::RecordTelemetryAction {
+                ipc_tel_discord.send(IpcRequest::RecordTelemetryAction {
                     kind: "discord_copy".into(),
                 });
                 let fast_path = !matches!(
@@ -1677,17 +1681,17 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
                 })
             }),
             on_set_capture_excluded: Arc::new(move |excluded| {
-                let _ = ipc_excl.call(IpcRequest::SetCaptureExcluded { excluded });
+                ipc_excl.send(IpcRequest::SetCaptureExcluded { excluded });
             }),
             on_show_overlay: Arc::new(move || {
-                let _ = ipc_overlay.call(IpcRequest::ShowMinimalHud);
+                ipc_overlay.send(IpcRequest::ShowMinimalHud);
             }),
             on_show_toast: Arc::new(move |toast| {
-                let _ = ipc_toast.call(IpcRequest::ShowToast { toast });
+                ipc_toast.send(IpcRequest::ShowToast { toast });
             }),
             on_sync_toast_settings: Arc::new(
                 move |enabled, position, custom_x, custom_y, exclude_from_capture| {
-                    let _ = ipc_sync.call(IpcRequest::SyncToastSettings {
+                    ipc_sync.send(IpcRequest::SyncToastSettings {
                         enabled,
                         position,
                         custom_x,
@@ -1715,7 +1719,7 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
             }),
             on_read_log_tail: Arc::new(|| diagnostics::read_recent_log_tail(120)),
             on_launch_companion: Arc::new(move |extension_id, action, clip_path, time_ms| {
-                let _ = ipc_companion.call(IpcRequest::LaunchCompanion {
+                ipc_companion.send(IpcRequest::LaunchCompanion {
                     extension_id,
                     action: action.as_str().to_string(),
                     clip_path,
@@ -1723,7 +1727,7 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
                 });
             }),
             on_check_updates: Arc::new(move |track| {
-                let _ = ipc_upd_check.call(IpcRequest::CheckForUpdates { track });
+                ipc_upd_check.send(IpcRequest::CheckForUpdates { track });
             }),
             on_start_update_download: Arc::new(move || {
                 match ipc_upd_dl.call(IpcRequest::StartUpdateDownload) {
@@ -1733,7 +1737,7 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }),
             on_cancel_update_download: Arc::new(move || {
-                let _ = ipc_upd_cancel.call(IpcRequest::CancelUpdateDownload);
+                ipc_upd_cancel.send(IpcRequest::CancelUpdateDownload);
             }),
             on_scan_vst3_plugins: Arc::new(|extra_dirs| {
                 let exe = std::env::current_exe()

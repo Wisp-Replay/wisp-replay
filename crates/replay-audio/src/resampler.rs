@@ -4,7 +4,7 @@
 //! endpoints and guarantees drift-free QPC alignment across sparse silence intervals and
 //! silent `audiodg.exe` process-loopback reconfiguration gaps.
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 
 use replay_core::{AudioTrackCategory, HNS_PER_SECOND, StemFrame, StemFrameFlags};
 
@@ -139,23 +139,12 @@ pub struct AlignerStats {
     pub frames_dropped_overflow: u64,
 }
 
-#[derive(Clone, Debug)]
-struct TickBucket {
-    samples: [[f32; 2]; STEM_FRAME_SAMPLES],
+#[derive(Clone, Debug, Default)]
+struct TickSlot {
+    samples: Option<Vec<[f32; 2]>>,
     flags: StemFrameFlags,
     written_frames: u16,
     has_non_silent_audio: bool,
-}
-
-impl Default for TickBucket {
-    fn default() -> Self {
-        Self {
-            samples: [[0.0; 2]; STEM_FRAME_SAMPLES],
-            flags: StemFrameFlags::NONE,
-            written_frames: 0,
-            has_non_silent_audio: false,
-        }
-    }
 }
 
 /// Places variable-size, sparse or continuous QPC-timestamped 48 kHz stereo packets onto a
@@ -168,7 +157,8 @@ pub struct QpcStemAligner {
     write_cursor_frames: i64,
     has_received_packet: bool,
     max_staged_ticks: usize,
-    staged: BTreeMap<i64, TickBucket>,
+    /// Bounded O(1) ring buffer indexed by `(tick - next_emit_tick) as usize`.
+    staged: VecDeque<TickSlot>,
     stats: AlignerStats,
 }
 
@@ -183,7 +173,7 @@ impl QpcStemAligner {
             write_cursor_frames: 0,
             has_received_packet: false,
             max_staged_ticks: DEFAULT_MAX_STAGED_TICKS,
-            staged: BTreeMap::new(),
+            staged: VecDeque::new(),
             stats: AlignerStats::default(),
         }
     }
@@ -260,31 +250,58 @@ impl QpcStemAligner {
         let min_frame = self.next_emit_tick * (STEM_FRAME_SAMPLES as i64);
         let max_frame =
             (self.next_emit_tick + (self.max_staged_ticks as i64)) * (STEM_FRAME_SAMPLES as i64);
+        let end_frame = start_frame + (count as i64);
 
-        for i in 0..count {
-            let abs_frame = start_frame + (i as i64);
-            if abs_frame < min_frame {
-                self.stats.frames_dropped_late += 1;
-                continue;
-            }
-            if abs_frame >= max_frame {
-                self.stats.frames_dropped_overflow += 1;
-                continue;
-            }
-            let tick = abs_frame.div_euclid(STEM_FRAME_SAMPLES as i64);
-            let offset = abs_frame.rem_euclid(STEM_FRAME_SAMPLES as i64) as usize;
-            let bucket = self.staged.entry(tick).or_default();
-            bucket.flags.insert(extra_flags);
-            if !is_silent && i < frames.len() {
-                let s = frames[i];
-                bucket.samples[offset] = s;
-                if s[0] != 0.0 || s[1] != 0.0 {
-                    bucket.has_non_silent_audio = true;
+        if start_frame < min_frame {
+            self.stats.frames_dropped_late += (end_frame.min(min_frame) - start_frame) as u64;
+        }
+        if end_frame > max_frame {
+            self.stats.frames_dropped_overflow += (end_frame - start_frame.max(max_frame)) as u64;
+        }
+
+        let valid_start = start_frame.max(min_frame);
+        let valid_end = end_frame.min(max_frame);
+        if valid_start >= valid_end {
+            return;
+        }
+
+        let rel_start = (valid_start - min_frame) as usize;
+        let mut src_idx = (valid_start - start_frame) as usize;
+        let mut rem = (valid_end - valid_start) as usize;
+        let last_tick_idx = (rel_start + rem - 1) / STEM_FRAME_SAMPLES;
+        if self.staged.len() <= last_tick_idx {
+            self.staged
+                .resize_with(last_tick_idx + 1, TickSlot::default);
+        }
+
+        let mut tick_idx = rel_start / STEM_FRAME_SAMPLES;
+        let mut offset = rel_start % STEM_FRAME_SAMPLES;
+        while rem > 0 {
+            let n = rem.min(STEM_FRAME_SAMPLES - offset);
+            let slot = &mut self.staged[tick_idx];
+            slot.flags.insert(extra_flags);
+            if !is_silent {
+                let chunk = &frames[src_idx..src_idx + n];
+                if slot.samples.is_none() && offset == 0 && n == STEM_FRAME_SAMPLES {
+                    slot.samples = Some(chunk.to_vec());
+                } else {
+                    let buf = slot
+                        .samples
+                        .get_or_insert_with(|| vec![[0.0, 0.0]; STEM_FRAME_SAMPLES]);
+                    buf[offset..offset + n].copy_from_slice(chunk);
                 }
-            } else {
-                bucket.samples[offset] = [0.0, 0.0];
+                if !slot.has_non_silent_audio && chunk.iter().any(|&[l, r]| l != 0.0 || r != 0.0) {
+                    slot.has_non_silent_audio = true;
+                }
+            } else if let Some(buf) = slot.samples.as_mut() {
+                buf[offset..offset + n].fill([0.0, 0.0]);
             }
-            bucket.written_frames = bucket.written_frames.saturating_add(1);
+            slot.written_frames = slot.written_frames.saturating_add(n as u16);
+
+            src_idx += n;
+            rem -= n;
+            tick_idx += 1;
+            offset = 0;
         }
     }
 
@@ -298,7 +315,12 @@ impl QpcStemAligner {
         if target_tick <= self.next_emit_tick {
             return;
         }
-        self.staged.retain(|&tick, _| tick >= target_tick);
+        let advance = target_tick - self.next_emit_tick;
+        if advance >= self.staged.len() as i64 {
+            self.staged.clear();
+        } else {
+            self.staged.drain(..advance as usize);
+        }
         self.next_emit_tick = target_tick;
     }
 
@@ -316,21 +338,25 @@ impl QpcStemAligner {
             return;
         }
 
+        let emit_count = (target_tick - self.next_emit_tick) as usize;
+        out.reserve(emit_count);
         for tick in self.next_emit_tick..target_tick {
             let pts_qpc_hns = self.origin_qpc_hns + tick * STEM_FRAME_HNS;
-            let frame = if let Some(bucket) = self.staged.remove(&tick) {
-                let mut flags = bucket.flags;
-                if (bucket.written_frames as usize) < STEM_FRAME_SAMPLES {
+            let frame = if let Some(slot) = self.staged.pop_front() {
+                let mut flags = slot.flags;
+                if (slot.written_frames as usize) < STEM_FRAME_SAMPLES {
                     flags.insert(StemFrameFlags::GAP_FILLED);
                 }
-                if !bucket.has_non_silent_audio {
+                if !slot.has_non_silent_audio {
                     flags.insert(StemFrameFlags::SILENT);
                 }
                 StemFrame {
                     category: self.category,
                     pts_qpc_hns,
                     duration_hns: STEM_FRAME_HNS,
-                    pcm_48k_stereo_f32: bucket.samples.to_vec(),
+                    pcm_48k_stereo_f32: slot
+                        .samples
+                        .unwrap_or_else(|| vec![[0.0, 0.0]; STEM_FRAME_SAMPLES]),
                     flags,
                 }
             } else {
@@ -525,5 +551,173 @@ mod tests {
                 frame.pts_qpc_hns
             );
         }
+    }
+
+    #[test]
+    fn aligner_straddling_packets_and_partial_gap_ticks() {
+        let origin = 4_000_000_000_i64;
+        let mut aligner = QpcStemAligner::new(AudioTrackCategory::Game, origin);
+
+        // Push 700 frames starting at +200 frames into tick 0:
+        // - tick 0: frames 200..480 (280 frames -> partial, GAP_FILLED)
+        // - tick 1: frames 0..420 (420 frames -> partial, GAP_FILLED)
+        let pkt: Vec<[f32; 2]> = (0..700)
+            .map(|i| [(i as f32) * 0.001 + 0.01, -(i as f32) * 0.001])
+            .collect();
+        let pts_200 = origin + (i128::from(200_i64) * i128::from(HNS_PER_SECOND) / 48_000) as i64;
+        aligner.push_packet(pts_200, &pkt, pkt.len(), false, true, false);
+
+        // Fill the remaining 60 frames of tick 1 plus 480 frames of tick 2 (540 frames total).
+        let pkt2 = vec![[0.75, -0.25]; 540];
+        let pts_900 = origin + (i128::from(900_i64) * i128::from(HNS_PER_SECOND) / 48_000) as i64;
+        aligner.push_packet(pts_900, &pkt2, pkt2.len(), false, false, false);
+
+        let mut out = Vec::new();
+        aligner.drain_ready(origin + 4 * STEM_FRAME_HNS, &mut out);
+        assert_eq!(out.len(), 4);
+
+        // Tick 0: leading 200 zeros, then pkt[0..280], GAP_FILLED | DISCONTINUITY.
+        assert!(out[0].flags.contains(StemFrameFlags::GAP_FILLED));
+        assert!(out[0].flags.contains(StemFrameFlags::DISCONTINUITY));
+        assert!(!out[0].flags.contains(StemFrameFlags::SILENT));
+        assert!(
+            out[0].pcm_48k_stereo_f32[..200]
+                .iter()
+                .all(|&s| s == [0.0, 0.0])
+        );
+        assert_eq!(&out[0].pcm_48k_stereo_f32[200..480], &pkt[..280]);
+
+        // Tick 1: pkt[280..700] + pkt2[0..60] -> full 480 frames (no GAP_FILLED), DISCONTINUITY.
+        assert!(!out[1].flags.contains(StemFrameFlags::GAP_FILLED));
+        assert!(out[1].flags.contains(StemFrameFlags::DISCONTINUITY));
+        assert_eq!(&out[1].pcm_48k_stereo_f32[..420], &pkt[280..700]);
+        assert_eq!(&out[1].pcm_48k_stereo_f32[420..480], &pkt2[..60]);
+
+        // Tick 2: pkt2[60..540] -> full 480 frames, clean flags.
+        assert_eq!(out[2].flags, StemFrameFlags::NONE);
+        assert_eq!(&out[2].pcm_48k_stereo_f32[..], &pkt2[60..540]);
+
+        // Tick 3: untouched gap -> SILENT | GAP_FILLED.
+        assert_eq!(
+            out[3].flags,
+            StemFrameFlags::SILENT.union(StemFrameFlags::GAP_FILLED)
+        );
+        assert!(out[3].pcm_48k_stereo_f32.iter().all(|&s| s == [0.0, 0.0]));
+    }
+
+    #[test]
+    fn aligner_silent_fast_path_skips_alloc_and_zeroes_overlapping_audio() {
+        let origin = 6_000_000_000_i64;
+        let mut aligner = QpcStemAligner::new(AudioTrackCategory::VoiceChat, origin);
+
+        // Full silent tick 0 + partial silent tick 1 (120 frames): zero sample buffers allocated.
+        aligner.push_packet(origin, &[], 600, true, false, false);
+        assert_eq!(aligner.staged.len(), 2);
+        assert!(aligner.staged[0].samples.is_none());
+        assert!(aligner.staged[1].samples.is_none());
+        assert_eq!(aligner.staged[0].written_frames, 480);
+        assert_eq!(aligner.staged[1].written_frames, 120);
+
+        // Tick 2 receives active audio, then an overlapping silent packet zeroes [100..260].
+        let t2 = origin + 2 * STEM_FRAME_HNS;
+        aligner.push_packet(t2, &vec![[0.5, -0.5]; 480], 480, false, false, false);
+        assert!(aligner.staged[2].samples.is_some());
+        let t2_plus_100 = t2 + (i128::from(100_i64) * i128::from(HNS_PER_SECOND) / 48_000) as i64;
+        aligner.push_packet(t2_plus_100, &[], 160, true, false, false);
+
+        let mut out = Vec::new();
+        aligner.drain_ready(origin + 3 * STEM_FRAME_HNS, &mut out);
+        assert_eq!(out.len(), 3);
+
+        // Tick 0: full 480 silent frames -> SILENT only (not GAP_FILLED).
+        assert_eq!(out[0].flags, StemFrameFlags::SILENT);
+        assert!(out[0].pcm_48k_stereo_f32.iter().all(|&s| s == [0.0, 0.0]));
+
+        // Tick 1: 120 silent frames -> SILENT | GAP_FILLED.
+        assert_eq!(
+            out[1].flags,
+            StemFrameFlags::SILENT.union(StemFrameFlags::GAP_FILLED)
+        );
+
+        // Tick 2: active with [100..260] overwritten to silence.
+        assert!(!out[2].flags.contains(StemFrameFlags::SILENT));
+        assert!(
+            out[2].pcm_48k_stereo_f32[..100]
+                .iter()
+                .all(|&s| s == [0.5, -0.5])
+        );
+        assert!(
+            out[2].pcm_48k_stereo_f32[100..260]
+                .iter()
+                .all(|&s| s == [0.0, 0.0])
+        );
+        assert!(
+            out[2].pcm_48k_stereo_f32[260..480]
+                .iter()
+                .all(|&s| s == [0.5, -0.5])
+        );
+    }
+
+    #[test]
+    fn aligner_clamps_late_future_out_of_order_and_evicts_on_advance() {
+        let origin = 8_000_000_000_i64;
+        let mut aligner = QpcStemAligner::new(AudioTrackCategory::Music, origin);
+
+        // Advance cursor to tick 10.
+        aligner.advance_to_qpc(origin + 10 * STEM_FRAME_HNS);
+        assert_eq!(aligner.next_emit_tick, 10);
+
+        // Partially late packet: starts at tick 9 + 240 frames (240 late, 240 valid into tick 10).
+        let t_late = origin + 9 * STEM_FRAME_HNS + STEM_FRAME_HNS / 2;
+        aligner.push_packet(t_late, &vec![[0.2, 0.2]; 480], 480, false, false, false);
+        assert_eq!(aligner.stats().frames_dropped_late, 240);
+
+        // Out-of-order earlier/later ticks within window: write tick 12 first, then tick 11.
+        aligner.push_packet(
+            origin + 12 * STEM_FRAME_HNS,
+            &vec![[0.6, 0.6]; 480],
+            480,
+            false,
+            false,
+            false,
+        );
+        aligner.push_packet(
+            origin + 11 * STEM_FRAME_HNS,
+            &vec![[0.4, 0.4]; 480],
+            480,
+            false,
+            false,
+            false,
+        );
+
+        // Future overflow packet straddling `next_emit_tick + max_staged_ticks`:
+        // starts at tick `10 + 199` + 240 frames -> 240 valid, 240 dropped overflow.
+        let t_edge = origin
+            + (10 + DEFAULT_MAX_STAGED_TICKS as i64 - 1) * STEM_FRAME_HNS
+            + STEM_FRAME_HNS / 2;
+        aligner.push_packet(t_edge, &vec![[0.9, 0.9]; 480], 480, false, false, false);
+        assert_eq!(aligner.stats().frames_dropped_overflow, 240);
+        assert_eq!(aligner.staged.len(), DEFAULT_MAX_STAGED_TICKS);
+
+        // Completely future packet beyond window -> all 480 dropped overflow.
+        let t_far = origin + (10 + DEFAULT_MAX_STAGED_TICKS as i64 + 5) * STEM_FRAME_HNS;
+        aligner.push_packet(t_far, &vec![[0.8, 0.8]; 480], 480, false, false, false);
+        assert_eq!(aligner.stats().frames_dropped_overflow, 720);
+        assert_eq!(aligner.staged.len(), DEFAULT_MAX_STAGED_TICKS);
+
+        // Partial eviction via `advance_to_qpc` to tick 11 drops tick 10 while keeping tick 11 & 12.
+        aligner.advance_to_qpc(origin + 11 * STEM_FRAME_HNS);
+        let mut out = Vec::new();
+        aligner.drain_ready(origin + 13 * STEM_FRAME_HNS, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].pts_qpc_hns, origin + 11 * STEM_FRAME_HNS);
+        assert_eq!(out[0].pcm_48k_stereo_f32[0], [0.4, 0.4]);
+        assert_eq!(out[1].pts_qpc_hns, origin + 12 * STEM_FRAME_HNS);
+        assert_eq!(out[1].pcm_48k_stereo_f32[0], [0.6, 0.6]);
+
+        // Full eviction via `advance_to_qpc` past staged window clears ring in O(1).
+        aligner.advance_to_qpc(origin + 1_000 * STEM_FRAME_HNS);
+        assert!(aligner.staged.is_empty());
+        assert_eq!(aligner.next_emit_tick, 1_000);
     }
 }

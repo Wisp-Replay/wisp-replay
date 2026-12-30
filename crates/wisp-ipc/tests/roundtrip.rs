@@ -1,18 +1,19 @@
 use std::io::Cursor;
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wisp_ipc::{
     ClipAudioTrackMeta, ClipBookmarkMeta, ClipClockMeta, ClipSidecar, CompanionAction,
     CompanionClient, CompanionEnvelopeReq, CompanionEvent, CompanionRequest, CompanionResponse,
-    DaemonEndpointFile, ExtensionManifest, InstallFlavor, PROTOCOL_VERSION, SIDECARS_SUBDIR_NAME,
-    WISP_METADATA_DIR_NAME, clip_sidecar_path, constant_time_eq, detect_vfr_drop_flag,
-    discover_extensions, encode_json_frame, find_clip_sidecar_path, legacy_clip_sidecar_path,
-    read_json_frame, read_sidecar, write_json_frame, write_sidecar_atomic,
+    DaemonEndpointFile, ExtensionManifest, InstallFlavor, IpcError, PROTOCOL_VERSION,
+    SIDECARS_SUBDIR_NAME, WISP_METADATA_DIR_NAME, clip_sidecar_path, constant_time_eq,
+    detect_vfr_drop_flag, discover_extensions, encode_json_frame, find_clip_sidecar_path,
+    legacy_clip_sidecar_path, read_json_frame, read_sidecar, write_json_frame,
+    write_sidecar_atomic,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -476,6 +477,254 @@ fn companion_session_interoperates_with_legacy_single_request_server() {
             (expected_pid, PROTOCOL_VERSION)
         );
     }
+
+    server.join().expect("server thread finished");
+}
+
+#[test]
+fn companion_session_never_retries_non_idempotent_rpcs_after_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let token = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+    let mutating_calls = Arc::new(AtomicUsize::new(0));
+    let mutating_calls_bg = Arc::clone(&mutating_calls);
+
+    let server = thread::spawn(move || {
+        // 4 mutating RPCs; for each one:
+        //   1. Serve Ping on the reused stream.
+        //   2. Receive the mutating RPC, record execution, and drop the socket without replying
+        //      (simulating a daemon crash/reset right after executing the side effect).
+        //   3. Accept the client's next fresh connection for a recovery Ping.
+        for case_idx in 0..4_u32 {
+            let (mut s, _) = listener.accept().unwrap();
+            let ping_env: CompanionEnvelopeReq = read_json_frame(&mut s).unwrap();
+            assert_eq!(ping_env.request, CompanionRequest::Ping);
+            write_json_frame(
+                &mut s,
+                &CompanionResponse::Pong {
+                    pid: 100 + case_idx,
+                    protocol_version: PROTOCOL_VERSION,
+                },
+            )
+            .unwrap();
+
+            let mut_env: CompanionEnvelopeReq = read_json_frame(&mut s).unwrap();
+            match (case_idx, mut_env.request) {
+                (0, CompanionRequest::TriggerManualClip { .. })
+                | (1, CompanionRequest::OpenClipAt { .. })
+                | (2, CompanionRequest::LaunchCompanion { .. })
+                | (3, CompanionRequest::ReportReady { .. }) => {
+                    mutating_calls_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                other => panic!("unexpected mutating RPC for case {case_idx}: {other:?}"),
+            }
+            // Drop socket after executing side effect without sending response.
+            let _ = s.shutdown(Shutdown::Both);
+            drop(s);
+
+            // Next call must be the client's recovery Ping on a brand-new connection —
+            // never a duplicate of the mutating RPC!
+            let (mut s_next, _) = listener.accept().unwrap();
+            let next_env: CompanionEnvelopeReq = read_json_frame(&mut s_next).unwrap();
+            assert_eq!(
+                next_env.request,
+                CompanionRequest::Ping,
+                "mutating RPC case {case_idx} must not be retried"
+            );
+            write_json_frame(
+                &mut s_next,
+                &CompanionResponse::Pong {
+                    pid: 200 + case_idx,
+                    protocol_version: PROTOCOL_VERSION,
+                },
+            )
+            .unwrap();
+        }
+    });
+
+    let client = CompanionClient::new(port, token).with_timeout(Duration::from_secs(2));
+    let mut session = client.connect_session().expect("connect session");
+
+    // Case 0: TriggerManualClip
+    assert_eq!(
+        session.ping().expect("pre-trigger ping"),
+        (100, PROTOCOL_VERSION)
+    );
+    assert!(matches!(
+        session.trigger_manual_clip(Some(30), Some("ace".into())),
+        Err(IpcError::Io(_))
+    ));
+    assert_eq!(mutating_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        session.ping().expect("post-trigger recovery ping"),
+        (200, PROTOCOL_VERSION)
+    );
+
+    // Case 1: OpenClipAt (open fresh session so server loop aligns with accept)
+    let mut session = client.connect_session().expect("connect session 1");
+    assert_eq!(
+        session.ping().expect("pre-open ping"),
+        (101, PROTOCOL_VERSION)
+    );
+    assert!(matches!(
+        session.open_clip_at(PathBuf::from("C:\\Clips\\a.mp4"), 1500, true),
+        Err(IpcError::Io(_))
+    ));
+    assert_eq!(mutating_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        session.ping().expect("post-open recovery ping"),
+        (201, PROTOCOL_VERSION)
+    );
+
+    // Case 2: LaunchCompanion
+    let mut session = client.connect_session().expect("connect session 2");
+    assert_eq!(
+        session.ping().expect("pre-launch ping"),
+        (102, PROTOCOL_VERSION)
+    );
+    assert!(matches!(
+        session.launch_companion("ext-a", CompanionAction::OpenReview, None, None, None),
+        Err(IpcError::Io(_))
+    ));
+    assert_eq!(mutating_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        session.ping().expect("post-launch recovery ping"),
+        (202, PROTOCOL_VERSION)
+    );
+
+    // Case 3: ReportReady
+    let mut session = client.connect_session().expect("connect session 3");
+    assert_eq!(
+        session.ping().expect("pre-ready ping"),
+        (103, PROTOCOL_VERSION)
+    );
+    assert!(matches!(
+        session.report_ready("ext-a", "0.1.0"),
+        Err(IpcError::Io(_))
+    ));
+    assert_eq!(mutating_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        session.ping().expect("post-ready recovery ping"),
+        (203, PROTOCOL_VERSION)
+    );
+
+    server.join().expect("server thread finished");
+}
+
+#[test]
+fn companion_session_reconnects_before_write_when_cached_stream_is_already_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let token = "cccccccccccccccccccccccccccccccc".to_string();
+    let (closed_tx, closed_rx) = mpsc::channel::<()>();
+    let trigger_calls = Arc::new(AtomicUsize::new(0));
+    let trigger_calls_bg = Arc::clone(&trigger_calls);
+
+    let server = thread::spawn(move || {
+        // Connection 1: handle Ping, then immediately close the socket cleanly.
+        let (mut s1, _) = listener.accept().unwrap();
+        let env: CompanionEnvelopeReq = read_json_frame(&mut s1).unwrap();
+        assert_eq!(env.request, CompanionRequest::Ping);
+        write_json_frame(
+            &mut s1,
+            &CompanionResponse::Pong {
+                pid: 1,
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        let _ = s1.shutdown(Shutdown::Both);
+        drop(s1);
+        let _ = closed_tx.send(());
+
+        // Connection 2: client detects EOF before writing and sends TriggerManualClip once.
+        let (mut s2, _) = listener.accept().unwrap();
+        let env2: CompanionEnvelopeReq = read_json_frame(&mut s2).unwrap();
+        assert!(matches!(
+            env2.request,
+            CompanionRequest::TriggerManualClip { .. }
+        ));
+        trigger_calls_bg.fetch_add(1, Ordering::SeqCst);
+        write_json_frame(&mut s2, &CompanionResponse::ClipTriggered { queued: true }).unwrap();
+    });
+
+    let client = CompanionClient::new(port, token).with_timeout(Duration::from_secs(2));
+    let mut session = client.connect_session().expect("connect session");
+    assert_eq!(session.ping().expect("initial ping"), (1, PROTOCOL_VERSION));
+    closed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("server closed conn 1");
+
+    let queued = session
+        .trigger_manual_clip(Some(15), None)
+        .expect("pre-write probe reconnects cleanly");
+    assert!(queued);
+    assert_eq!(trigger_calls.load(Ordering::SeqCst), 1);
+
+    server.join().expect("server thread finished");
+}
+
+#[test]
+fn companion_session_retries_idempotent_rpcs_on_post_write_disconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let token = "dddddddddddddddddddddddddddddddd".to_string();
+
+    let server = thread::spawn(move || {
+        // For each of the 4 remaining idempotent RPCs (Ping is covered above), drop connection 1
+        // after reading the request and verify connection 2 receives the transparent retry.
+        for case_idx in 0..4_u32 {
+            let (mut s1, _) = listener.accept().unwrap();
+            let first: CompanionEnvelopeReq = read_json_frame(&mut s1).unwrap();
+            let _ = s1.shutdown(Shutdown::Both);
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let retried: CompanionEnvelopeReq = read_json_frame(&mut s2).unwrap();
+            assert_eq!(
+                first, retried,
+                "case {case_idx} must retry identical request"
+            );
+            let resp = match retried.request {
+                CompanionRequest::Hello { .. } => CompanionResponse::HelloAck {
+                    protocol_version: PROTOCOL_VERSION,
+                    app_version: "0.1.0".into(),
+                    install_flavor: InstallFlavor::Oss,
+                    pid: 42,
+                    capabilities: vec![],
+                },
+                CompanionRequest::ListClips { .. } => CompanionResponse::ClipList {
+                    clips: vec![],
+                    total: 0,
+                },
+                CompanionRequest::GetClipMeta { .. } => CompanionResponse::ClipMeta {
+                    clip_path: PathBuf::from("C:\\Clips\\x.mp4"),
+                    sidecar: Box::new(ClipSidecar::default()),
+                },
+                CompanionRequest::PublishPlayhead { .. } => CompanionResponse::Ok,
+                other => panic!("unexpected idempotent RPC: {other:?}"),
+            };
+            write_json_frame(&mut s2, &resp).unwrap();
+        }
+    });
+
+    let client = CompanionClient::new(port, token).with_timeout(Duration::from_secs(2));
+
+    let mut s = client.connect_session().unwrap();
+    assert_eq!(s.hello("ext", "0.1.0").unwrap().pid, 42);
+
+    let mut s = client.connect_session().unwrap();
+    assert_eq!(s.list_clips(Some(5), Some(0)).unwrap().1, 0);
+
+    let mut s = client.connect_session().unwrap();
+    assert_eq!(
+        s.get_clip_meta("x").unwrap().0,
+        PathBuf::from("C:\\Clips\\x.mp4")
+    );
+
+    let mut s = client.connect_session().unwrap();
+    s.publish_playhead("x", PathBuf::from("C:\\Clips\\x.mp4"), 100, true)
+        .unwrap();
 
     server.join().expect("server thread finished");
 }

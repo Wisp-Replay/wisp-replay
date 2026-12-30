@@ -51,14 +51,15 @@ use replay_core::{
     AccountAddonSnapshot, AccountAddonState, AppConfig, AudioDeviceInfo, AudioProfilePreset,
     AudioTrackCategory, AudioTrackMode, BufferStorageMode, CaptureSourceKind, CaptureSourcePreview,
     CaptureTarget, ClipAudioTrackInfo, ClipAudioWaveforms, ClipBookmark, ClipEventMeta,
-    ClipPlayerSession, ClipRemixProbe, ClipRemixRequest, ClipRemixSummary, Cs2GsiStatus,
-    CustomFolder, DEFAULT_TOAST_DURATION_MS, DISCORD_SHARE_PRESETS_MB, EngineCommand, EngineHandle,
-    EngineState, EngineStatus, FEEDBACK_ACTUAL_MAX_CHARS, FEEDBACK_ACTUAL_MIN_CHARS,
-    FEEDBACK_CONTACT_MAX_CHARS, FEEDBACK_EXPECTED_MAX_CHARS, FEEDBACK_REDACTION_MARKER,
-    FEEDBACK_WORKAROUND_MAX_CHARS, FeedbackCategory, FeedbackDraftContext, FeedbackDraftInput,
-    FeedbackKind, FeedbackPreviewSummary, FeedbackReportSubmitResponseV1, FeedbackTriggerSource,
-    LibraryMetadata, LiveMixMeterSnapshot, MAX_LOOKBACK_SECS, MAX_SHORT_CLIP_SECS, MAX_TARGET_FPS,
-    MAX_VST3_SLOTS, MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT, MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS,
+    ClipPlayerSession, ClipRemixProbe, ClipRemixRequest, ClipRemixSummary,
+    ClipsLayoutMigrationReport, Cs2GsiStatus, CustomFolder, DEFAULT_TOAST_DURATION_MS,
+    DISCORD_SHARE_PRESETS_MB, EngineCommand, EngineHandle, EngineState, EngineStatus,
+    FEEDBACK_ACTUAL_MAX_CHARS, FEEDBACK_ACTUAL_MIN_CHARS, FEEDBACK_CONTACT_MAX_CHARS,
+    FEEDBACK_EXPECTED_MAX_CHARS, FEEDBACK_REDACTION_MARKER, FEEDBACK_WORKAROUND_MAX_CHARS,
+    FeedbackCategory, FeedbackDraftContext, FeedbackDraftInput, FeedbackKind,
+    FeedbackPreviewSummary, FeedbackReportSubmitResponseV1, FeedbackTriggerSource, LibraryMetadata,
+    LiveMixMeterSnapshot, MAX_LOOKBACK_SECS, MAX_SHORT_CLIP_SECS, MAX_TARGET_FPS, MAX_VST3_SLOTS,
+    MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT, MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS,
     MIN_SHORT_CLIP_SECS, MicChannelMode, MicDspPreset, MicInputMode, MixerChannelId,
     NoiseSuppressionMode, NotificationPosition, OutputResolution, PreviewImage, QualityPreset,
     ReleaseSummaryEntry, RemixMasterSettings, RemixMixConfig, RemixMuteRegion, RemixNormalizeMode,
@@ -68,9 +69,10 @@ use replay_core::{
     UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
     compute_remix_normalize_gain, compute_storage_retention_snapshot, default_flat_eq_bands,
     detect_game_from_executable, detect_game_from_text, discord_hard_cap_bytes,
-    find_bookmarks_sidecar_path, format_mm_ss, migrate_clips_directory, parse_hotkey_spec,
-    parse_ptt_key_vk, remove_clip_sidecars, run_storage_retention, unique_derived_clip_path,
-    unique_derived_path_with_ext, validate_feedback_draft,
+    find_bookmarks_sidecar_path, format_mm_ss, migrate_clips_directory,
+    organize_clips_directory_if_needed, parse_hotkey_spec, parse_ptt_key_vk,
+    preview_storage_retention, remove_clip_sidecars, run_storage_retention,
+    unique_derived_clip_path, unique_derived_path_with_ext, validate_feedback_draft,
 };
 use serde::Deserialize;
 
@@ -925,6 +927,98 @@ pub(crate) fn should_force_extension_rescan(
     }
 }
 
+struct ClipsDirMigrationOutcome {
+    clips_dir: PathBuf,
+    report: std::io::Result<ClipsLayoutMigrationReport>,
+}
+
+/// Non-blocking single-flight background `.wisp/` migration coordinator so opening the app window
+/// or switching clips folders never stalls the UI thread on legacy clip libraries.
+///
+/// Deduplicates requests for the same directory while in-flight, queues at most one pending
+/// folder switch, and suppresses late wakeups after UI teardown via [`SingleFlightJob`].
+struct ClipsDirMigrationWorker {
+    job: SingleFlightJob<ClipsDirMigrationOutcome>,
+    in_flight_dir: Option<PathBuf>,
+    pending_dir: Option<PathBuf>,
+    completed_dirs: HashSet<PathBuf>,
+}
+
+impl ClipsDirMigrationWorker {
+    fn new() -> Self {
+        Self {
+            job: SingleFlightJob::new(),
+            in_flight_dir: None,
+            pending_dir: None,
+            completed_dirs: HashSet::new(),
+        }
+    }
+
+    fn request(&mut self, clips_dir: PathBuf, wake: UiWakeFn) -> bool {
+        self.request_with_runner(clips_dir, wake, |dir| {
+            organize_clips_directory_if_needed(&dir)
+        })
+    }
+
+    fn request_with_runner<F>(&mut self, clips_dir: PathBuf, wake: UiWakeFn, runner: F) -> bool
+    where
+        F: FnOnce(PathBuf) -> std::io::Result<ClipsLayoutMigrationReport> + Send + 'static,
+    {
+        if self.completed_dirs.contains(&clips_dir) {
+            return false;
+        }
+        if self.in_flight_dir.as_ref() == Some(&clips_dir) {
+            self.pending_dir = None;
+            return false;
+        }
+        if self.job.is_busy() {
+            self.pending_dir = Some(clips_dir);
+            return false;
+        }
+        let dir_for_worker = clips_dir.clone();
+        match self.job.trigger(
+            "wisp-clips-migrate",
+            move || {
+                let report = runner(dir_for_worker.clone());
+                ClipsDirMigrationOutcome {
+                    clips_dir: dir_for_worker,
+                    report,
+                }
+            },
+            move || {
+                (wake)();
+            },
+        ) {
+            Ok(true) => {
+                self.in_flight_dir = Some(clips_dir);
+                true
+            }
+            Ok(false) | Err(_) => false,
+        }
+    }
+
+    fn poll(&mut self, wake: UiWakeFn) -> Option<ClipsDirMigrationOutcome> {
+        let polled = self.job.poll()?;
+        self.in_flight_dir = None;
+        let outcome = match polled {
+            Ok(outcome) => {
+                if let Ok(report) = outcome.report
+                    && report.skipped_conflicts == 0
+                    && report.failed_ops == 0
+                {
+                    self.completed_dirs.insert(outcome.clips_dir.clone());
+                }
+                Some(outcome)
+            }
+            Err(()) => None,
+        };
+        if let Some(next_dir) = self.pending_dir.take() {
+            self.request(next_dir, wake);
+        }
+        outcome
+    }
+}
+
 struct ControlApp {
     handle: EngineHandle,
     callbacks: UiCallbacks,
@@ -955,6 +1049,7 @@ struct ControlApp {
     last_seen_screenshot: Option<PathBuf>,
     storage_retention_cache: Option<CachedStorageRetention>,
     home_telemetry_cache: Option<CachedHomeTelemetry>,
+    clips_migration: ClipsDirMigrationWorker,
     clip_textures: HashMap<PathBuf, Option<TextureHandle>>,
     clip_thumb_last_used: HashMap<PathBuf, u64>,
     thumb_use_clock: u64,
@@ -1097,7 +1192,6 @@ impl ControlApp {
         };
         let monitors = (callbacks.on_list_monitors)();
         let (playback_devices, mic_devices) = (callbacks.on_list_audio_devices)();
-        let _ = migrate_clips_directory(&draft.clips_dir);
         let clips = scan_clips_dir(&draft.clips_dir);
         let screenshots = scan_screenshots_dir(&draft.clips_dir);
         let (library_meta, library_meta_load_error) =
@@ -1109,6 +1203,8 @@ impl ControlApp {
         let last_seen_saved_clip = initial_status.last_saved_clip.map(|c| c.path);
         let last_seen_screenshot = initial_status.last_screenshot.map(|s| s.path);
         let last_clips_scan_dir = Some(draft.clips_dir.clone());
+        let mut clips_migration = ClipsDirMigrationWorker::new();
+        clips_migration.request(draft.clips_dir.clone(), Arc::clone(&ui_wake));
         let diag_log_tail = "Loading recent log tail...".to_string();
 
         // Single lightweight background worker for MP4 & PNG thumbnails (blocks when idle = 0% CPU).
@@ -1190,6 +1286,7 @@ impl ControlApp {
             last_seen_screenshot,
             storage_retention_cache: None,
             home_telemetry_cache: None,
+            clips_migration,
             clip_textures: HashMap::new(),
             clip_thumb_last_used: HashMap::new(),
             thumb_use_clock: 0,
@@ -2172,9 +2269,7 @@ impl ControlApp {
 
     fn refresh_clips(&mut self) {
         let dir = self.handle.config().clips_dir;
-        if self.last_clips_scan_dir.as_ref() != Some(&dir) {
-            let _ = migrate_clips_directory(&dir);
-        }
+        let dir_changed = self.last_clips_scan_dir.as_ref() != Some(&dir);
         self.replace_clips(scan_clips_dir(&dir));
         self.screenshots = scan_screenshots_dir(&dir);
         match LibraryMetadata::try_load(&dir) {
@@ -2199,7 +2294,10 @@ impl ControlApp {
         }
         self.storage_retention_cache = None;
         self.home_telemetry_cache = None;
-        self.last_clips_scan_dir = Some(dir);
+        self.last_clips_scan_dir = Some(dir.clone());
+        if dir_changed {
+            self.clips_migration.request(dir, Arc::clone(&self.ui_wake));
+        }
         // Prune deleted clip & screenshot textures from GPU cache.
         let keep: HashSet<&PathBuf> = self
             .clips
@@ -2210,6 +2308,18 @@ impl ControlApp {
         self.clip_textures.retain(|p, _| keep.contains(p));
         self.clip_thumb_last_used.retain(|p, _| keep.contains(p));
         // Thumbnails load lazily on visibility inside Library galleries (zero eager decode spikes).
+    }
+
+    fn poll_clips_migration(&mut self) {
+        let Some(outcome) = self.clips_migration.poll(Arc::clone(&self.ui_wake)) else {
+            return;
+        };
+        if let Ok(report) = outcome.report
+            && report.total_changes() > 0
+            && self.handle.config().clips_dir == outcome.clips_dir
+        {
+            self.refresh_clips();
+        }
     }
 
     fn open_clip_preview(
@@ -2409,6 +2519,7 @@ impl D3d11EguiApp for ControlApp {
         }
         self.poll_diagnostics_jobs(ctx);
         self.poll_feedback_jobs(ctx);
+        self.poll_clips_migration();
 
         if let Some(pending_ctx) = self.pending_open_feedback.take() {
             self.open_feedback_modal(ctx, pending_ctx);
@@ -7160,5 +7271,111 @@ mod tests {
         assert_eq!(v_deleted.visible_index_by_path.get(&path_1), None);
         assert_eq!(v_deleted.visible_index_by_path.get(&path_2), Some(&0));
         assert_eq!(v_deleted.visible_clips.len(), 1);
+    }
+
+    #[test]
+    fn clips_dir_migration_worker_runs_off_ui_thread_deduplicates_and_queues_folder_switch() {
+        let base =
+            std::env::temp_dir().join(format!("wisp_ui_bg_migrate_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("folder_a");
+        let dir_b = base.join("folder_b");
+        fs::create_dir_all(&dir_a).expect("create dir_a");
+        fs::create_dir_all(&dir_b).expect("create dir_b");
+
+        // Seed legacy clips in both folders.
+        fs::write(dir_a.join("clip_a.mp4"), b"mp4-a").expect("clip a");
+        fs::write(
+            dir_a.join("clip_a.bookmarks.toml"),
+            "[[bookmark]]\noffset_secs = 3.0\nlabel = \"KILL\"\ncreated_label = \"2026-12-30\"\n",
+        )
+        .expect("bm a");
+        fs::write(
+            dir_a.join(replay_core::LEGACY_WISP_LIBRARY_META_FILENAME),
+            "favourites = [\"clip_a.mp4\"]\nfolders = []\n",
+        )
+        .expect("legacy lib a");
+
+        fs::write(dir_b.join("clip_b.mp4"), b"mp4-b").expect("clip b");
+        fs::write(
+            dir_b.join("clip_b.bookmarks.toml"),
+            "[[bookmark]]\noffset_secs = 7.0\nlabel = \"ACE\"\ncreated_label = \"2026-12-30\"\n",
+        )
+        .expect("bm b");
+
+        // Legacy fallback reads work immediately before background migration completes.
+        let clips_before = scan_clips_dir(&dir_a);
+        assert_eq!(clips_before.len(), 1);
+        assert_eq!(clips_before[0].bookmarks.len(), 1);
+        let meta_before = LibraryMetadata::try_load(&dir_a).expect("fallback meta load");
+        assert!(meta_before.is_favourite("clip_a.mp4"));
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(4);
+        let wake: UiWakeFn = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+
+        let mut worker = ClipsDirMigrationWorker::new();
+        assert!(
+            worker.request_with_runner(dir_a.clone(), Arc::clone(&wake), move |dir| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                organize_clips_directory_if_needed(&dir)
+            })
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker started");
+
+        // Duplicate request for the same in-flight dir must be deduplicated; switching to dir_b
+        // queues dir_b without spawning a second concurrent migration.
+        assert!(!worker.request(dir_a.clone(), Arc::clone(&wake)));
+        assert!(!worker.request(dir_b.clone(), Arc::clone(&wake)));
+        assert!(worker.poll(Arc::clone(&wake)).is_none());
+
+        // Release dir_a migration and wait deterministically on the UI wake signal.
+        release_tx.send(()).expect("release dir_a");
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake for dir_a");
+        let outcome_a = worker
+            .poll(Arc::clone(&wake))
+            .expect("dir_a outcome available");
+        assert_eq!(outcome_a.clips_dir, dir_a);
+        let rep_a = outcome_a.report.expect("dir_a report ok");
+        assert_eq!(rep_a.moved_bookmarks, 1);
+        assert!(rep_a.migrated_library_meta);
+        assert!(rep_a.total_changes() > 0);
+        assert!(replay_core::wisp_layout_marker_path(&dir_a).is_file());
+
+        // Polling dir_a automatically launched queued dir_b; wait on wake for dir_b completion.
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake for dir_b");
+        let outcome_b = worker
+            .poll(Arc::clone(&wake))
+            .expect("dir_b outcome available");
+        assert_eq!(outcome_b.clips_dir, dir_b);
+        let rep_b = outcome_b.report.expect("dir_b report ok");
+        assert_eq!(rep_b.moved_bookmarks, 1);
+        assert!(replay_core::wisp_layout_marker_path(&dir_b).is_file());
+
+        // Already-completed directories are not re-triggered during the same UI session.
+        assert!(!worker.request(dir_a.clone(), Arc::clone(&wake)));
+        assert!(!worker.request(dir_b.clone(), Arc::clone(&wake)));
+
+        // Post-migration clips and metadata remain readable from canonical `.wisp/` paths.
+        let clips_after = scan_clips_dir(&dir_a);
+        assert_eq!(clips_after.len(), 1);
+        assert_eq!(clips_after[0].bookmarks.len(), 1);
+        assert!(
+            LibraryMetadata::try_load(&dir_a)
+                .expect("canonical meta load")
+                .is_favourite("clip_a.mp4")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

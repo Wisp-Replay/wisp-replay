@@ -33,7 +33,8 @@ use replay_core::{
     RuntimePerformanceCounters, SUBMIX_BUS_COUNT, SavedClipInfo, SavedScreenshotInfo,
     SourceConfidence, ToastAction, ToastMessage, ToastTone, VideoCodec,
     apply_remote_control_action_with_runtime, audio_manifest_sidecar_path, bookmarks_sidecar_path,
-    cleanup_stale_ring_cache, migrate_clips_directory, run_storage_retention, write_bytes_atomic,
+    cleanup_stale_ring_cache, organize_clips_directory_if_needed, run_storage_retention,
+    write_bytes_atomic,
 };
 use replay_encode::{
     HardwareVideoEncoder, NativeAacEncoder, VideoEncoder, probe_hardware_video_codecs,
@@ -5379,7 +5380,7 @@ pub(crate) fn build_clip_filename(label: &str) -> (String, String) {
 }
 
 fn log_clips_dir_migration(clips_dir: &Path) {
-    match migrate_clips_directory(clips_dir) {
+    match organize_clips_directory_if_needed(clips_dir) {
         Ok(report) if !report.is_clean() => {
             info!(
                 clips_dir = %clips_dir.display(),

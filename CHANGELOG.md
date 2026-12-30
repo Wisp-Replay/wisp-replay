@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Hardened the native Win32 Minimal Overlay HUD (`Alt+X`) and floating toast overlays for Windowed Fullscreen and Borderless games: added `PerMonitorV2` DPI awareness and Windows 10/11 compatibility manifest to `wisp.exe`, disabled DWM show/hide transition animations, committed the initial DirectComposition MPO frame before showing, enforced `SWP_NOACTIVATE` across `WM_WINDOWPOSCHANGING`/`WM_ACTIVATE`, cached `SetWindowDisplayAffinity` updates, replaced blind 600 ms topmost `SetWindowPos` hammering with on-demand Z-order checks, clamped HUD sizing to the target monitor's DPI and width, hardened Exclusive Fullscreen detection to cross-check the active foreground window (preventing false positives when a game is minimized in the background), and added a dismissible in-app notice advising Windowed Fullscreen when `Alt+X` is used over a legacy Exclusive Fullscreen game.
 - Fixed Clip Player and Audio Studio keyboard shortcuts (`F`, frame-step, `B`/`D`/`L`/`Del`, undo/redo, and `Space`) firing behind open modal overlays such as the Bug Report / Feedback and What's New modals.
 - Fixed window capture after the target app or Wisp restarts: Wisp now detects closed capture targets, re-attaches automatically when the app reopens, and remembers windows by executable name instead of only the window title.
 - Fixed a Direct NVENC crash when a game switches to a stretched resolution mid-recording.

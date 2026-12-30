@@ -16,29 +16,32 @@ use replay_core::{AppConfig, NotificationPosition, ToastMessage, ToastTone};
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, DrawTextW, EnumDisplayMonitors, FillRect, FrameRect, GetMonitorInfoW, HDC,
-    HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors, FillRect, FrameRect,
+    GetMonitorInfoW, HDC, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT, ValidateRect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_HAND, IDC_SIZEALL, IsWindowVisible, KillTimer,
-    LoadCursorW, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, PostMessageW, PostQuitMessage, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCACTIVATE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_HAND, IDC_SIZEALL,
+    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG,
+    PostMessageW, PostQuitMessage, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCACTIVATE, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 use windows_core::BOOL;
 
 use crate::dcomp_presenter::DCompPresenter;
-use crate::tray::{active_monitor_rects, open_in_windows_shell};
+use crate::tray::{active_monitor_info, active_monitor_rects, open_in_windows_shell};
 use crate::win32_util::{
-    DCompPaintGuard, WindowThreadGuard, create_dcomp_popup_window, create_gdi_font, dpi_scale,
-    draw_filled_button, extract_mouse_xy, is_exclusive_d3d_fullscreen,
-    move_topmost_window_noactivate, pt_in_rect, request_mouse_leave_tracking, rgb, to_wide_slice,
+    TopDownDib, WindowThreadGuard, create_dcomp_popup_window, create_gdi_font, dpi_scale,
+    draw_filled_button, enforce_noactivate_windowpos, extract_mouse_xy,
+    is_exclusive_d3d_fullscreen, monitor_dpi_scale, move_topmost_window_noactivate, pt_in_rect,
+    request_mouse_leave_tracking, rgb, sync_capture_exclusion_cached, to_wide_slice,
 };
 
 const TOAST_CLASS_NAME: &str = "WispToastWindow";
@@ -99,6 +102,8 @@ struct ToastLocalState {
     tracking_mouse: bool,
     dragging: bool,
     drag_moved: bool,
+    applied_capture_excluded: bool,
+    render_scale: f32,
     drag_start_cursor: POINT,
     drag_start_win: POINT,
     close_rect: RECT,
@@ -260,17 +265,10 @@ fn run_toast_loop(hwnd_slot: Arc<Mutex<Option<isize>>>, ready_tx: std::sync::mps
 }
 
 fn apply_display_affinity(hwnd: HWND, exclude: bool) {
-    // SAFETY: Updates display affinity strictly on our own top-level notification window.
-    unsafe {
-        let _ = SetWindowDisplayAffinity(
-            hwnd,
-            if exclude {
-                WDA_EXCLUDEFROMCAPTURE
-            } else {
-                WDA_NONE
-            },
-        );
-    }
+    LOCAL_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        sync_capture_exclusion_cached(hwnd, &mut st.applied_capture_excluded, exclude);
+    });
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -546,7 +544,12 @@ fn position_and_show_toast(hwnd: HWND, show: bool, force_show: bool) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     apply_display_affinity(hwnd, settings.exclude_from_capture);
 
-    let scale = dpi_scale(hwnd);
+    let scale = active_monitor_info(Some(hwnd))
+        .map_or_else(
+            || dpi_scale(hwnd),
+            |m| monitor_dpi_scale(m.hmon, Some(hwnd)),
+        )
+        .clamp(0.5, 4.0);
     let phys_w = (TOAST_LOGICAL_W * scale).round() as i32;
     let phys_h = (TOAST_LOGICAL_H * scale).round() as i32;
     let (x, y) = match compute_toast_placement(hwnd, phys_w, phys_h, scale, settings, force_show) {
@@ -569,14 +572,43 @@ fn position_and_show_toast(hwnd: HWND, show: bool, force_show: bool) -> bool {
         }
     };
 
-    // SAFETY: Atomically repositions and shows our own layered non-activating topmost window.
+    LOCAL_STATE.with(|cell| {
+        cell.borrow_mut().render_scale = scale;
+    });
+
+    // SAFETY: Positions while hidden, commits the initial DirectComposition visual before
+    // `SWP_SHOWWINDOW`, and reveals atomically without activation or focus transfer.
     unsafe {
-        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        if show {
-            flags |= SWP_SHOWWINDOW;
+        let was_visible = IsWindowVisible(hwnd).as_bool();
+        if show && !was_visible {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                phys_w,
+                phys_h,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+            render_toast_frame(hwnd, phys_w, phys_h, scale);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+            let _ = ValidateRect(Some(hwnd), None);
+        } else {
+            let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            if show {
+                flags |= SWP_SHOWWINDOW;
+            }
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, phys_w, phys_h, flags);
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, phys_w, phys_h, flags);
-        let _ = InvalidateRect(Some(hwnd), None, false);
     }
     true
 }
@@ -621,6 +653,21 @@ unsafe extern "system" fn toast_wnd_proc(
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCACTIVATE => LRESULT(1),
+        WM_ACTIVATE => LRESULT(0),
+        WM_WINDOWPOSCHANGING => {
+            // SAFETY: Enforces `SWP_NOACTIVATE` on every Win32 window-pos transition so toasts
+            // never steal focus or trigger game focus-loss minimization.
+            unsafe { enforce_noactivate_windowpos(lparam) };
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            LOCAL_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.dragging = false;
+                st.drag_moved = false;
+            });
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_APP_SHOW_TOAST => {
             let next = TOAST_SHARED.get().and_then(|s| {
@@ -945,16 +992,43 @@ fn tone_colors(tone: ToastTone) -> (COLORREF, COLORREF, COLORREF, COLORREF) {
 }
 
 fn paint_toast(hwnd: HWND) {
-    let scale = dpi_scale(hwnd);
+    let mut ps = PAINTSTRUCT::default();
+    let (w, h) = unsafe {
+        let _hdc = BeginPaint(hwnd, &mut ps);
+        let mut cr = RECT::default();
+        let _ = GetClientRect(hwnd, &mut cr);
+        ((cr.right - cr.left).max(1), (cr.bottom - cr.top).max(1))
+    };
+    let scale = LOCAL_STATE.with(|cell| {
+        let cached = cell.borrow().render_scale;
+        if cached > 0.0 {
+            cached
+        } else {
+            dpi_scale(hwnd)
+        }
+    });
+    render_toast_frame(hwnd, w, h, scale);
+    // SAFETY: Balances `BeginPaint` called above.
+    unsafe {
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+fn render_toast_frame(hwnd: HWND, w: i32, h: i32, scale: f32) {
     let sc = |v: f32| -> i32 { (v * scale).round() as i32 };
 
-    let Some(paint) = DCompPaintGuard::begin(hwnd) else {
+    let Some(dib) = TopDownDib::new(w, h) else {
         return;
     };
-    let cr = paint.client_rect();
-    let w = paint.width();
-    let h = paint.height();
-    let mem_dc = paint.dc();
+    let cr = RECT {
+        left: 0,
+        top: 0,
+        right: dib.width(),
+        bottom: dib.height(),
+    };
+    let w = dib.width();
+    let h = dib.height();
+    let mem_dc = dib.dc();
 
     // SAFETY: Renders offscreen 32-bit BGRA DIB and presents via DirectComposition Flip-Model MPO;
     // every allocated GDI object is deselected and deleted before returning.
@@ -1181,7 +1255,7 @@ fn paint_toast(hwnd: HWND) {
         });
     }
 
-    let dib_slice = paint.flush_and_pixels();
+    let dib_slice = dib.flush_and_pixels();
     LOCAL_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         let alpha = st.alpha;

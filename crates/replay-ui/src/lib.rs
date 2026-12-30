@@ -853,6 +853,8 @@ struct ControlApp {
     passive_feedback_banner: Option<PassiveFeedbackBanner>,
     /// Banner keys dismissed during this session.
     dismissed_feedback_banners: HashSet<String>,
+    /// Last `EngineStatus::overlay_exclusive_fs_events` count dismissed in the UI.
+    dismissed_overlay_fse_event_count: u64,
 }
 
 /// Poll an active background worker slot (`discord_share_job`, `cope_export_job`, or
@@ -1041,6 +1043,7 @@ impl ControlApp {
             pending_open_feedback,
             passive_feedback_banner,
             dismissed_feedback_banners: HashSet::new(),
+            dismissed_overlay_fse_event_count: 0,
         }
     }
 
@@ -3210,6 +3213,7 @@ impl ControlApp {
                         .inner_margin(Margin::symmetric(18, 14))
                         .show(ui, |ui| {
                             self.render_passive_feedback_banner(ctx, ui);
+                            self.render_overlay_exclusive_fs_notice(ui, status);
                             self.render_clips_tab(ui);
                         });
                 } else {
@@ -3221,6 +3225,7 @@ impl ControlApp {
                                 .inner_margin(Margin::symmetric(18, 14))
                                 .show(ui, |ui| {
                                     self.render_passive_feedback_banner(ctx, ui);
+                                    self.render_overlay_exclusive_fs_notice(ui, status);
                                     match self.main_tab {
                                         MainTab::Home => self.render_home_tab(ui, status),
                                         MainTab::Library => self.render_clips_tab(ui),
@@ -3428,6 +3433,63 @@ impl ControlApp {
             (self.callbacks.on_show_overlay)();
         }
     }
+
+    fn render_overlay_exclusive_fs_notice(&mut self, ui: &mut egui::Ui, status: &EngineStatus) {
+        if !should_show_overlay_exclusive_fs_notice(status, self.dismissed_overlay_fse_event_count)
+        {
+            return;
+        }
+        let mut dismiss = false;
+        Frame::NONE
+            .fill(AMBER_BG)
+            .stroke(Stroke::new(1.0_f32, AMBER_BORDER))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    icon_widget(ui, WispIcon::AlertTriangle, 16.0, AMBER);
+                    ui.vertical(|ui| {
+                        ui.set_max_width((ui.available_width() - 96.0).max(180.0));
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("Game was in Exclusive Fullscreen")
+                                .font(FontId::proportional(12.5))
+                                .strong()
+                                .color(AMBER),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Windows minimizes legacy Exclusive Fullscreen games when an anti-cheat-safe overlay opens. Switch the game to Windowed Fullscreen to use the overlay without Alt-Tabbing.",
+                            )
+                            .font(FontId::proportional(11.5))
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_sharp_button(ui, WispIcon::Close, "Dismiss", false, vec2(76.0, 26.0))
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(10.0);
+        if dismiss {
+            self.dismissed_overlay_fse_event_count = status.overlay_exclusive_fs_events;
+        }
+    }
+}
+
+const fn should_show_overlay_exclusive_fs_notice(
+    status: &EngineStatus,
+    dismissed_event_count: u64,
+) -> bool {
+    status.overlay_opened_over_exclusive_fullscreen
+        && status.overlay_exclusive_fs_events > dismissed_event_count
 }
 
 // ── Visual Preview Cards ─────────────────────────────────────────────────────────────────────
@@ -5644,5 +5706,25 @@ mod tests {
             Some("2026-12-22")
         );
         assert_eq!(format_published_date("invalid"), None);
+    }
+
+    #[test]
+    fn overlay_exclusive_fs_notice_respects_dismiss_retrigger_and_clear() {
+        let mut st = EngineStatus::default();
+        assert!(!should_show_overlay_exclusive_fs_notice(&st, 0));
+
+        st.overlay_opened_over_exclusive_fullscreen = true;
+        st.overlay_exclusive_fs_events = 1;
+        assert!(should_show_overlay_exclusive_fs_notice(&st, 0));
+        // Dismissing at count 1 hides until a newer Exclusive Fullscreen open occurs.
+        assert!(!should_show_overlay_exclusive_fs_notice(&st, 1));
+
+        // Pressing Alt+X again while Exclusive Fullscreen is foreground re-shows the notice.
+        st.overlay_exclusive_fs_events = 2;
+        assert!(should_show_overlay_exclusive_fs_notice(&st, 1));
+
+        // Opening the HUD cleanly clears the notice regardless of count.
+        st.overlay_opened_over_exclusive_fullscreen = false;
+        assert!(!should_show_overlay_exclusive_fs_notice(&st, 1));
     }
 }

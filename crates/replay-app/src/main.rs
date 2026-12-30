@@ -411,6 +411,9 @@ fn main() -> ExitCode {
     // Opt out of Windows 11 background timer-resolution throttling so tray capture and playback
     // keep sub-millisecond timing accuracy when a fullscreen game is active.
     win32_util::disable_background_timer_throttling();
+    // Ensure Per-Monitor DPI v2 awareness even when launched without the embedded manifest
+    // (e.g., dev/test binaries), keeping DirectComposition overlays MPO-eligible over games.
+    win32_util::enable_per_monitor_dpi_awareness();
 
     // Ultra-fast isolated child worker modes (pure binary/JSON stdio; zero console/logging noise).
     {

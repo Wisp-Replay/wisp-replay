@@ -9,7 +9,8 @@ use replay_ui::APP_WINDOW_TITLE;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -719,11 +720,21 @@ pub fn close_existing_app_window() {
     }
 }
 
-/// Pick the monitor the user is actively on, returning `(rcMonitor, rcWork, fg_is_fullscreen)`:
+/// Active monitor geometry and handle selected for overlay placement.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActiveMonitorInfo {
+    pub hmon: HMONITOR,
+    pub rc_monitor: RECT,
+    pub rc_work: RECT,
+    pub fg_fullscreen: bool,
+}
+
+/// Pick the monitor the user is actively on, returning its `HMONITOR`, full bounds, work area,
+/// and whether the foreground window fills >= 90% of that monitor:
 /// 1. If the current foreground window (excluding `own_hwnd`) fills >= 90% of its monitor
 ///    (a borderless/fullscreen game or maximized app), anchor to that monitor.
 /// 2. Otherwise anchor to the monitor currently under the mouse cursor (`GetCursorPos`).
-pub(crate) fn active_monitor_rects(own_hwnd: Option<HWND>) -> Option<(RECT, RECT, bool)> {
+pub(crate) fn active_monitor_info(own_hwnd: Option<HWND>) -> Option<ActiveMonitorInfo> {
     // SAFETY: Standard Win32 monitor/window queries; read-only.
     unsafe {
         let fg = GetForegroundWindow();
@@ -740,7 +751,12 @@ pub(crate) fn active_monitor_rects(own_hwnd: Option<HWND>) -> Option<(RECT, RECT
                 let fg_w = (fg_rect.right - fg_rect.left).max(0);
                 let fg_h = (fg_rect.bottom - fg_rect.top).max(0);
                 if fg_w * 10 >= mon_w * 9 && fg_h * 10 >= mon_h * 9 {
-                    return Some((mi.rcMonitor, mi.rcWork, true));
+                    return Some(ActiveMonitorInfo {
+                        hmon,
+                        rc_monitor: mi.rcMonitor,
+                        rc_work: mi.rcWork,
+                        fg_fullscreen: true,
+                    });
                 }
             }
         }
@@ -753,7 +769,12 @@ pub(crate) fn active_monitor_rects(own_hwnd: Option<HWND>) -> Option<(RECT, RECT
                 ..Default::default()
             };
             if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                return Some((mi.rcMonitor, mi.rcWork, false));
+                return Some(ActiveMonitorInfo {
+                    hmon,
+                    rc_monitor: mi.rcMonitor,
+                    rc_work: mi.rcWork,
+                    fg_fullscreen: false,
+                });
             }
         }
 
@@ -764,11 +785,21 @@ pub(crate) fn active_monitor_rects(own_hwnd: Option<HWND>) -> Option<(RECT, RECT
                 ..Default::default()
             };
             if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                return Some((mi.rcMonitor, mi.rcWork, false));
+                return Some(ActiveMonitorInfo {
+                    hmon,
+                    rc_monitor: mi.rcMonitor,
+                    rc_work: mi.rcWork,
+                    fg_fullscreen: false,
+                });
             }
         }
         None
     }
+}
+
+/// Pick the monitor the user is actively on, returning `(rcMonitor, rcWork, fg_is_fullscreen)`.
+pub(crate) fn active_monitor_rects(own_hwnd: Option<HWND>) -> Option<(RECT, RECT, bool)> {
+    active_monitor_info(own_hwnd).map(|m| (m.rc_monitor, m.rc_work, m.fg_fullscreen))
 }
 
 unsafe extern "system" fn tray_wnd_proc(

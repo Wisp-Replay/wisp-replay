@@ -42,6 +42,7 @@ struct ActiveDComp {
     _device: ID3D11Device,
     width: u32,
     height: u32,
+    needs_commit: bool,
 }
 
 impl ActiveDComp {
@@ -143,9 +144,6 @@ impl ActiveDComp {
             target
                 .SetRoot(&visual)
                 .map_err(|e| format!("IDCompositionTarget::SetRoot: {e}"))?;
-            dcomp
-                .Commit()
-                .map_err(|e| format!("IDCompositionDevice::Commit: {e}"))?;
             (sc, dcomp, target, visual)
         };
 
@@ -158,6 +156,7 @@ impl ActiveDComp {
             _device: device,
             width: width.max(1),
             height: height.max(1),
+            needs_commit: true,
         })
     }
 
@@ -171,7 +170,9 @@ impl ActiveDComp {
         let h = height.max(1);
 
         // SAFETY: Resizes swapchain if client DPI/dimensions changed, uploads premultiplied BGRA
-        // pixels straight into backbuffer 0, presents non-blocking (`SyncInterval = 0`), and commits.
+        // pixels straight into backbuffer 0, presents non-blocking (`SyncInterval = 0`), and
+        // commits + waits on initial bind or resize so DWM atomically receives a populated
+        // MPO-eligible visual before the overlay HWND becomes visible.
         unsafe {
             if w != self.width || h != self.height {
                 self.swap_chain
@@ -179,9 +180,7 @@ impl ActiveDComp {
                     .map_err(|e| format!("IDXGISwapChain1::ResizeBuffers: {e}"))?;
                 self.width = w;
                 self.height = h;
-                self.dcomp_device
-                    .Commit()
-                    .map_err(|e| format!("IDCompositionDevice::Commit(resize): {e}"))?;
+                self.needs_commit = true;
             }
 
             let backbuf: ID3D11Texture2D = self
@@ -200,6 +199,13 @@ impl ActiveDComp {
                 .Present(0, DXGI_PRESENT(0))
                 .ok()
                 .map_err(|e| format!("IDXGISwapChain1::Present: {e}"))?;
+            if self.needs_commit {
+                self.dcomp_device
+                    .Commit()
+                    .map_err(|e| format!("IDCompositionDevice::Commit: {e}"))?;
+                let _ = self.dcomp_device.WaitForCommitCompletion();
+                self.needs_commit = false;
+            }
         }
         Ok(())
     }

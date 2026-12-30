@@ -1,12 +1,38 @@
 //! Pure-Rust build script that synthesizes a crisp obsidian+indigo+emerald `"W."` Win32 `.res`
-//! icon resource (`RT_ICON` + `RT_GROUP_ICON` ID 1) and `RT_VERSION` (`VS_VERSION_INFO`) file
-//! metadata and links them into `wisp.exe` with zero external tool dependencies.
+//! icon resource (`RT_ICON` + `RT_GROUP_ICON` ID 1), `RT_VERSION` (`VS_VERSION_INFO`) file
+//! metadata, and a Windows 10/11 `PerMonitorV2` application manifest (`RT_MANIFEST` ID 1) and
+//! links them into `wisp.exe` with zero external tool dependencies.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const APP_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="Wisp.Replay" type="win32"/>
+  <description>Wisp — Zero-Bloat Windows Instant Replay Recorder</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
 
 /// Resolve the active Git directory and shared common directory for both normal checkouts
 /// (`../../.git/` directory) and Git worktrees (`../../.git` file with `gitdir: <path>`).
@@ -185,6 +211,11 @@ fn main() {
 
     // 3. RT_VERSION (type = 16, name = 1)
     write_res_entry(&mut res, 16, 1, &version_info);
+
+    // 4. RT_MANIFEST (type = 24, name = 1): Windows 10/11 compatibility + PerMonitorV2 DPI
+    //    awareness so the resident daemon's DirectComposition overlays (`hud.rs`, `toast.rs`,
+    //    `tray_menu.rs`) render at native physical pixels and stay MPO-eligible over games.
+    write_res_entry(&mut res, 24, 1, APP_MANIFEST_XML.as_bytes());
 
     fs::write(&res_path, &res).expect("failed to write app_resources.res");
     println!("cargo:rustc-link-arg-bins={}", res_path.display());

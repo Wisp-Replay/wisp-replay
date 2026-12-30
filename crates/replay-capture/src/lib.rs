@@ -21,9 +21,10 @@ pub use screenshot::{
     capture_d3d11_texture_rgba, capture_primary_screen_rgba, rgba16f_row_to_srgb_rgb24,
 };
 pub use sources::{
-    ActiveGameCandidate, MonitorDiagInfo, MonitorInfo, detect_active_game_candidate,
-    extract_video_thumbnail, is_process_key_alive, list_capture_sources_with_previews,
-    list_monitors_diag_info, list_monitors_info, list_visible_app_processes,
+    ActiveGameCandidate, ActiveGameDetector, MonitorDiagInfo, MonitorInfo,
+    detect_active_game_candidate, extract_video_thumbnail, is_process_key_alive,
+    list_capture_sources_with_previews, list_monitors_diag_info, list_monitors_info,
+    list_visible_app_processes,
 };
 pub use targets::{ResolvedTarget, resolve_target};
 pub use telemetry::{ProcessTelemetry, ResourceSnapshot, query_qpc_timestamp};

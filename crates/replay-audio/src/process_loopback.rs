@@ -22,8 +22,8 @@ use replay_core::{
 };
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{
-    CloseHandle, E_ACCESSDENIED, E_FAIL, FILETIME, HANDLE, PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK,
-    WAIT_OBJECT_0,
+    CloseHandle, E_ACCESSDENIED, E_FAIL, ERROR_ACCESS_DENIED, FILETIME, HANDLE, PROPERTYKEY,
+    RPC_E_CHANGED_MODE, S_OK, WAIT_OBJECT_0,
 };
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
@@ -57,8 +57,8 @@ use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
+    CreateEventW, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
     WaitForMultipleObjects,
 };
 use windows::Win32::System::Variant::VT_BLOB;
@@ -134,12 +134,42 @@ pub trait ProcessAudioBackend: Send {
     ) -> Result<Box<dyn LoopbackStream>, AudioError>;
 }
 
+/// Coordinated snapshot returned by [`SessionDirectory::snapshot_reconcile_inputs`].
+#[derive(Clone, Debug, Default)]
+pub struct ReconcileSnapshot {
+    pub processes: Vec<ProcessIdentity>,
+    pub sessions: Vec<AudioSessionRecord>,
+    pub endpoints: Option<Vec<EndpointMetadata>>,
+}
+
 /// Narrow session & process directory seam enabling deterministic lifecycle/policy tests.
 pub trait SessionDirectory: Send {
     fn snapshot_os(&self) -> OsEvidence;
     fn snapshot_endpoints(&self) -> Result<Vec<EndpointMetadata>, AudioError>;
     fn snapshot_processes(&self) -> Result<Vec<ProcessIdentity>, AudioError>;
     fn snapshot_active_sessions(&self) -> Result<Vec<AudioSessionRecord>, AudioError>;
+
+    /// Snapshot active audio sessions using an already-captured process snapshot so reconcile loops
+    /// do not invoke `snapshot_processes()` twice per tick.
+    fn snapshot_active_sessions_with_processes(
+        &self,
+        _processes: &[ProcessIdentity],
+    ) -> Result<Vec<AudioSessionRecord>, AudioError> {
+        self.snapshot_active_sessions()
+    }
+
+    /// Snapshot process identities, active audio sessions, and render endpoints in one coordinated
+    /// pass so reconcile loops avoid duplicate ToolHelp and COM endpoint enumerations.
+    fn snapshot_reconcile_inputs(&self) -> Result<ReconcileSnapshot, AudioError> {
+        let processes = self.snapshot_processes()?;
+        let sessions = self.snapshot_active_sessions_with_processes(&processes)?;
+        let endpoints = self.snapshot_endpoints().ok();
+        Ok(ReconcileSnapshot {
+            processes,
+            sessions,
+            endpoints,
+        })
+    }
 }
 
 // ============================================================================
@@ -811,17 +841,287 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
     (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
 }
 
-/// Query full path and creation timestamp for `pid` strictly via `PROCESS_QUERY_LIMITED_INFORMATION`.
-/// Never requests `PROCESS_QUERY_INFORMATION` or `PROCESS_VM_READ`.
-fn query_limited_process_metadata(pid: u32) -> (u64, Option<String>) {
+const MAX_PROCESS_METADATA_CACHE_ENTRIES: usize = 4096;
+const MAX_ENDPOINT_FORMAT_CACHE_ENTRIES: usize = 64;
+const MAX_ANCESTOR_WALK_DEPTH: usize = 16;
+const ACCESS_DENIED_CHAIN_RECHECK_TICKS: u8 = 10;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessProbeResult {
+    Alive(u64),
+    AccessDenied,
+    Exited,
+}
+
+#[derive(Clone, Debug)]
+struct CachedEndpointInfo {
+    name: String,
+    fmt: MixFormatInfo,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CachedProcessMetadata {
+    creation_time_100ns: u64,
+    access_denied: bool,
+    denied_ticks_remaining: u8,
+    exe_name: Option<String>,
+    exe_path: Option<String>,
+    parent_pid: Option<u32>,
+    parent_known: bool,
+    parent_absent_at_snapshot: bool,
+    last_seen_gen: u64,
+}
+
+/// Bounded per-PID metadata cache validated by `(pid, creation_time_100ns)` so steady-state
+/// reconciles skip repeated `QueryFullProcessImageNameW` and full-system ToolHelp scans while
+/// remaining strictly PID-reuse safe and access-denied/PPL resilient.
+#[derive(Debug, Default)]
+struct ProcessMetadataCache {
+    generation: u64,
+    entries: HashMap<u32, CachedProcessMetadata>,
+}
+
+impl ProcessMetadataCache {
+    fn begin_snapshot(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation
+    }
+
+    fn enforce_capacity(&mut self, pid: u32, gen_tag: u64) {
+        if !self.entries.contains_key(&pid)
+            && self.entries.len() >= MAX_PROCESS_METADATA_CACHE_ENTRIES
+            && let Some(&evict_pid) = self
+                .entries
+                .iter()
+                .find(|(_, v)| v.last_seen_gen != gen_tag)
+                .or_else(|| self.entries.iter().next())
+                .map(|(k, _)| k)
+        {
+            self.entries.remove(&evict_pid);
+        }
+    }
+
+    fn resolve_with<H, FOpen, FPath>(
+        &mut self,
+        pid: u32,
+        snapshot_gen: Option<u64>,
+        open_and_time: FOpen,
+        query_path: FPath,
+    ) -> (u64, Option<String>)
+    where
+        FOpen: FnOnce(u32) -> Option<(H, u64)>,
+        FPath: FnOnce(&H) -> Option<String>,
+    {
+        if pid == 0 {
+            return (0, None);
+        }
+        let Some((handle, creation_time_100ns)) = open_and_time(pid) else {
+            // Access denied / PPL / exited: clear any stale PID entry so PID reuse never leaks
+            // an old path.
+            self.entries.remove(&pid);
+            return (0, None);
+        };
+
+        let gen_tag = snapshot_gen.unwrap_or(self.generation);
+        if creation_time_100ns != 0
+            && let Some(cached) = self.entries.get_mut(&pid)
+            && !cached.access_denied
+            && cached.creation_time_100ns == creation_time_100ns
+        {
+            cached.last_seen_gen = gen_tag;
+            return (creation_time_100ns, cached.exe_path.clone());
+        }
+
+        let exe_path = query_path(&handle);
+        if creation_time_100ns != 0 {
+            self.enforce_capacity(pid, gen_tag);
+            self.entries.insert(
+                pid,
+                CachedProcessMetadata {
+                    creation_time_100ns,
+                    access_denied: false,
+                    denied_ticks_remaining: 0,
+                    exe_name: None,
+                    exe_path: exe_path.clone(),
+                    parent_pid: None,
+                    parent_known: false,
+                    parent_absent_at_snapshot: false,
+                    last_seen_gen: gen_tag,
+                },
+            );
+        } else {
+            self.entries.remove(&pid);
+        }
+        (creation_time_100ns, exe_path)
+    }
+
+    fn record_topology(
+        &mut self,
+        pid: u32,
+        creation_time_100ns: u64,
+        exe_name: String,
+        parent_pid: Option<u32>,
+        parent_absent_at_snapshot: bool,
+        snapshot_gen: u64,
+    ) {
+        if creation_time_100ns != 0 {
+            if let Some(entry) = self.entries.get_mut(&pid)
+                && !entry.access_denied
+                && entry.creation_time_100ns == creation_time_100ns
+            {
+                entry.exe_name = Some(exe_name);
+                entry.parent_pid = parent_pid;
+                entry.parent_known = true;
+                entry.parent_absent_at_snapshot = parent_absent_at_snapshot;
+                entry.last_seen_gen = snapshot_gen;
+            }
+        } else if pid != 0 {
+            // Access-denied / PPL process (e.g. `services.exe`, `svchost.exe`, or anti-cheat
+            // protected game): record ToolHelp topology with a bounded recheck TTL so steady-state
+            // ticks avoid repeating full ToolHelp snapshots while still catching exits immediately.
+            self.enforce_capacity(pid, snapshot_gen);
+            self.entries.insert(
+                pid,
+                CachedProcessMetadata {
+                    creation_time_100ns: 0,
+                    access_denied: true,
+                    denied_ticks_remaining: ACCESS_DENIED_CHAIN_RECHECK_TICKS,
+                    exe_name: Some(exe_name),
+                    exe_path: None,
+                    parent_pid,
+                    parent_known: true,
+                    parent_absent_at_snapshot,
+                    last_seen_gen: snapshot_gen,
+                },
+            );
+        }
+    }
+
+    /// Validate that every `needed_pid` and its cached ancestor chain are still alive with
+    /// unchanged `(pid, creation_time_100ns)` without invoking `CreateToolhelp32Snapshot`.
+    fn try_resolve_cached_chains<FProbe>(
+        &mut self,
+        needed_pids: &[u32],
+        mut probe: FProbe,
+    ) -> Option<HashMap<u32, ProcessIdentity>>
+    where
+        FProbe: FnMut(u32) -> ProcessProbeResult,
+    {
+        let mut resolved: HashMap<u32, ProcessIdentity> =
+            HashMap::with_capacity(needed_pids.len() * 2);
+        let mut verified_absent_or_newer: HashMap<u32, ProcessProbeResult> = HashMap::new();
+
+        for &start_pid in needed_pids {
+            if start_pid == 0 {
+                continue;
+            }
+            let mut cur_pid = start_pid;
+            let mut visited: BTreeSet<u32> = BTreeSet::new();
+            for _ in 0..MAX_ANCESTOR_WALK_DEPTH {
+                if !visited.insert(cur_pid) {
+                    break;
+                }
+                if let Some(existing) = resolved.get(&cur_pid) {
+                    if let Some(ppid) = existing.parent_pid {
+                        cur_pid = ppid;
+                        continue;
+                    }
+                    break;
+                }
+                let cached = self.entries.get(&cur_pid).cloned()?;
+                if !cached.parent_known {
+                    return None;
+                }
+                let status = probe(cur_pid);
+                if cached.access_denied {
+                    if status != ProcessProbeResult::AccessDenied
+                        || cached.denied_ticks_remaining == 0
+                    {
+                        self.entries.remove(&cur_pid);
+                        return None;
+                    }
+                    if let Some(entry) = self.entries.get_mut(&cur_pid) {
+                        entry.denied_ticks_remaining =
+                            entry.denied_ticks_remaining.saturating_sub(1);
+                    }
+                } else {
+                    if cached.creation_time_100ns == 0
+                        || status != ProcessProbeResult::Alive(cached.creation_time_100ns)
+                    {
+                        self.entries.remove(&cur_pid);
+                        return None;
+                    }
+                }
+
+                let exe_name = cached
+                    .exe_name
+                    .clone()
+                    .or_else(|| cached.exe_path.as_deref().map(normalize_exe_name))?;
+                resolved.insert(
+                    cur_pid,
+                    ProcessIdentity {
+                        pid: cur_pid,
+                        creation_time_100ns: cached.creation_time_100ns,
+                        exe_name,
+                        exe_path: cached.exe_path.clone(),
+                        parent_pid: cached.parent_pid,
+                    },
+                );
+
+                let Some(ppid) = cached.parent_pid else {
+                    break;
+                };
+                if self.entries.contains_key(&ppid) {
+                    cur_pid = ppid;
+                    continue;
+                }
+                if cached.parent_absent_at_snapshot {
+                    // Confirm parent PID is still absent or was reused after child creation.
+                    let parent_status = *verified_absent_or_newer
+                        .entry(ppid)
+                        .or_insert_with(|| probe(ppid));
+                    match parent_status {
+                        ProcessProbeResult::Exited => break,
+                        ProcessProbeResult::Alive(pc)
+                            if cached.creation_time_100ns != 0
+                                && pc > cached.creation_time_100ns =>
+                        {
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+                return None;
+            }
+        }
+
+        Some(resolved)
+    }
+
+    fn prune_unseen(&mut self, snapshot_gen: u64) {
+        self.entries.retain(|_, v| v.last_seen_gen == snapshot_gen);
+    }
+
+    fn prune_not_in_live_map(&mut self, live_pids: &HashMap<u32, (Option<u32>, String)>) {
+        self.entries.retain(|pid, _| live_pids.contains_key(pid));
+    }
+}
+
+fn open_limited_process_and_time(pid: u32) -> Option<(OwnedHandle, u64)> {
+    const STILL_ACTIVE: u32 = 259;
     if pid == 0 {
-        return (0, None);
+        return None;
     }
     // SAFETY: Requests strictly `PROCESS_QUERY_LIMITED_INFORMATION` (anti-cheat safe).
-    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-        return (0, None);
-    };
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let guard = OwnedHandle(handle);
+
+    let mut exit_code = 0_u32;
+    // SAFETY: Valid owned process handle; reject exited zombie handles still in the table.
+    if unsafe { GetExitCodeProcess(guard.0, &mut exit_code) }.is_err() || exit_code != STILL_ACTIVE
+    {
+        return None;
+    }
 
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
@@ -836,11 +1136,51 @@ fn query_limited_process_metadata(pid: u32) -> (u64, Option<String>) {
         } else {
             0
         };
+    Some((guard, created))
+}
 
-    let mut path_buf = vec![0_u16; 1024];
+fn probe_live_process(pid: u32) -> ProcessProbeResult {
+    const STILL_ACTIVE: u32 = 259;
+    if pid == 0 {
+        return ProcessProbeResult::Exited;
+    }
+    // SAFETY: Strictly read-only `PROCESS_QUERY_LIMITED_INFORMATION` handle.
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        Err(err) => {
+            if err.code() == ERROR_ACCESS_DENIED.to_hresult() || err.code() == E_ACCESSDENIED {
+                return ProcessProbeResult::AccessDenied;
+            }
+            return ProcessProbeResult::Exited;
+        }
+    };
+    let guard = OwnedHandle(handle);
+
+    let mut exit_code = 0_u32;
+    if unsafe { GetExitCodeProcess(guard.0, &mut exit_code) }.is_err() || exit_code != STILL_ACTIVE
+    {
+        return ProcessProbeResult::Exited;
+    }
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    if unsafe { GetProcessTimes(guard.0, &mut creation, &mut exit, &mut kernel, &mut user) }.is_ok()
+    {
+        let created = filetime_to_u64(creation);
+        if created != 0 {
+            return ProcessProbeResult::Alive(created);
+        }
+    }
+    ProcessProbeResult::AccessDenied
+}
+
+fn query_full_process_image_name(guard: &OwnedHandle) -> Option<String> {
+    let mut path_buf = [0_u16; 1024];
     let mut path_len = path_buf.len() as u32;
-    // SAFETY: Valid owned process handle and mutable UTF-16 buffer.
-    let path = if unsafe {
+    // SAFETY: Valid owned process handle and mutable stack UTF-16 buffer.
+    unsafe {
         QueryFullProcessImageNameW(
             guard.0,
             PROCESS_NAME_WIN32,
@@ -848,44 +1188,100 @@ fn query_limited_process_metadata(pid: u32) -> (u64, Option<String>) {
             &mut path_len,
         )
     }
-    .is_ok()
-    {
-        Some(String::from_utf16_lossy(&path_buf[..path_len as usize]))
-    } else {
-        None
-    };
+    .ok()?;
+    Some(String::from_utf16_lossy(&path_buf[..path_len as usize]))
+}
 
-    (created, path)
+fn snapshot_toolhelp_process_table() -> Result<HashMap<u32, (Option<u32>, String)>, AudioError> {
+    // SAFETY: Creates process snapshot via ToolHelp (zero memory reads).
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|source| {
+        AudioError::Win32 {
+            context: "CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)",
+            source,
+        }
+    })?;
+    let guard = OwnedHandle(snap);
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut table = HashMap::with_capacity(512);
+
+    // SAFETY: `dwSize` initialized; iterates ToolHelp snapshot entries.
+    if unsafe { Process32FirstW(guard.0, &mut entry) }.is_ok() {
+        loop {
+            let nul = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+            let pid = entry.th32ProcessID;
+            let parent_pid = if entry.th32ParentProcessID == 0 {
+                None
+            } else {
+                Some(entry.th32ParentProcessID)
+            };
+            table.insert(pid, (parent_pid, exe_name));
+
+            // SAFETY: Advances to next snapshot entry until `ERROR_NO_MORE_FILES`.
+            if unsafe { Process32NextW(guard.0, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    Ok(table)
+}
+
+struct RawAudioSession {
+    endpoint_id: String,
+    endpoint_name: String,
+    pid: u32,
+    state: AudioSessionState,
+    is_system_sounds: bool,
 }
 
 /// Production Windows [`SessionDirectory`] enumerating all active `eRender` endpoints,
 /// `IAudioSessionManager2` sessions, and process trees via `CreateToolhelp32Snapshot` +
 /// `PROCESS_QUERY_LIMITED_INFORMATION`.
 #[derive(Default)]
-pub struct WasapiSessionDirectory;
+pub struct WasapiSessionDirectory {
+    metadata_cache: Mutex<ProcessMetadataCache>,
+    endpoint_cache: Mutex<HashMap<String, CachedEndpointInfo>>,
+}
 
 impl WasapiSessionDirectory {
+    /// Create a new [`WasapiSessionDirectory`] with empty per-PID and endpoint-format caches.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Current process PID helper for configuring [`CategoryPolicy::self_pid`].
     #[must_use]
     pub fn current_pid() -> u32 {
         // SAFETY: Stateless Win32 kernel call.
         unsafe { GetCurrentProcessId() }
     }
-}
 
-impl SessionDirectory for WasapiSessionDirectory {
-    fn snapshot_os(&self) -> OsEvidence {
-        let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
-        OsEvidence {
-            product_name: read_reg_string(key, w!("ProductName")),
-            display_version: read_reg_string(key, w!("DisplayVersion")),
-            build_number: read_reg_string(key, w!("CurrentBuildNumber")),
-            ubr: read_reg_dword(key, w!("UBR")),
-            arch: std::env::consts::ARCH.to_string(),
-        }
+    fn query_cached_metadata(&self, pid: u32) -> (u64, Option<String>) {
+        let mut cache = self
+            .metadata_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.resolve_with(
+            pid,
+            None,
+            open_limited_process_and_time,
+            query_full_process_image_name,
+        )
     }
 
-    fn snapshot_endpoints(&self) -> Result<Vec<EndpointMetadata>, AudioError> {
+    fn enumerate_endpoints_and_raw_sessions(
+        &self,
+        include_sessions: bool,
+    ) -> Result<(Vec<EndpointMetadata>, Vec<RawAudioSession>), AudioError> {
         let _com = ComMtaGuard::enter()?;
         // SAFETY: Creates standard Windows audio device enumerator in MTA.
         let enumerator: IMMDeviceEnumerator =
@@ -914,179 +1310,346 @@ impl SessionDirectory for WasapiSessionDirectory {
             })?;
         // SAFETY: Queries count on valid `IMMDeviceCollection`.
         let count = unsafe { collection.GetCount() }.unwrap_or(0);
-        let mut out = Vec::with_capacity(count as usize);
+        let mut endpoints = Vec::with_capacity(count as usize);
+        let mut raw_sessions = Vec::new();
+        let mut active_ids: BTreeSet<String> = BTreeSet::new();
+        let mut ep_cache = self
+            .endpoint_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
         for i in 0..count {
             // SAFETY: `i < count` within valid collection.
             let Ok(dev) = (unsafe { collection.Item(i) }) else {
                 continue;
             };
             let id = read_device_id(&dev).unwrap_or_default();
-            let name = read_device_friendly_name(&dev).unwrap_or_default();
-            let mut fmt = MixFormatInfo {
-                sample_rate: 0,
-                channels: 0,
-                bits_per_sample: 0,
-                block_align: 0,
-                is_float: false,
-            };
-            // SAFETY: Activates `IAudioClient` briefly to inspect native endpoint mix format.
-            if let Ok(client) = unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) }
-                && let Ok(ptr) = unsafe { client.GetMixFormat() }
-            {
-                if let Ok(parsed) = parse_mix_format(ptr) {
-                    fmt = parsed;
+            let info = if let Some(cached) = ep_cache.get(&id) {
+                cached.clone()
+            } else {
+                let name = read_device_friendly_name(&dev).unwrap_or_default();
+                let mut queried = MixFormatInfo {
+                    sample_rate: 0,
+                    channels: 0,
+                    bits_per_sample: 0,
+                    block_align: 0,
+                    is_float: false,
+                };
+                // SAFETY: Activates `IAudioClient` once per endpoint ID to inspect native mix format.
+                if let Ok(client) = unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) }
+                    && let Ok(ptr) = unsafe { client.GetMixFormat() }
+                {
+                    if let Ok(parsed) = parse_mix_format(ptr) {
+                        queried = parsed;
+                    }
+                    // SAFETY: Frees COM-allocated WAVEFORMATEX returned by `GetMixFormat`.
+                    unsafe { CoTaskMemFree(Some(ptr.cast())) };
                 }
-                // SAFETY: Frees COM-allocated WAVEFORMATEX returned by `GetMixFormat`.
-                unsafe { CoTaskMemFree(Some(ptr.cast())) };
+                let entry = CachedEndpointInfo { name, fmt: queried };
+                if !id.is_empty() && entry.fmt.sample_rate > 0 {
+                    if ep_cache.len() >= MAX_ENDPOINT_FORMAT_CACHE_ENTRIES
+                        && !ep_cache.contains_key(&id)
+                        && let Some(evict) = ep_cache.keys().next().cloned()
+                    {
+                        ep_cache.remove(&evict);
+                    }
+                    ep_cache.insert(id.clone(), entry.clone());
+                }
+                entry
+            };
+            if !id.is_empty() {
+                active_ids.insert(id.clone());
             }
-            out.push(EndpointMetadata {
+
+            if include_sessions {
+                // SAFETY: Activates `IAudioSessionManager2` on this active render endpoint.
+                if let Ok(mgr) = unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
+                    && let Ok(sess_enum) = unsafe { mgr.GetSessionEnumerator() }
+                {
+                    let sess_count = unsafe { sess_enum.GetCount() }.unwrap_or(0);
+                    for s in 0..sess_count {
+                        let Ok(ctrl) = (unsafe { sess_enum.GetSession(s) }) else {
+                            continue;
+                        };
+                        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                            continue;
+                        };
+                        // SAFETY: Queries session state, owner PID, and system-sounds flag.
+                        let raw_state =
+                            unsafe { ctrl.GetState() }.unwrap_or(AudioSessionStateInactive);
+                        let state = if raw_state == AudioSessionStateActive {
+                            AudioSessionState::Active
+                        } else if raw_state == AudioSessionStateExpired {
+                            AudioSessionState::Expired
+                        } else {
+                            AudioSessionState::Inactive
+                        };
+                        let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+                        let is_system_sounds = unsafe { ctrl2.IsSystemSoundsSession() } == S_OK;
+                        raw_sessions.push(RawAudioSession {
+                            endpoint_id: id.clone(),
+                            endpoint_name: info.name.clone(),
+                            pid,
+                            state,
+                            is_system_sounds,
+                        });
+                    }
+                }
+            }
+
+            endpoints.push(EndpointMetadata {
                 is_default_console: !default_console.is_empty() && id == default_console,
                 is_default_comms: !default_comms.is_empty() && id == default_comms,
                 id,
-                name,
-                sample_rate: fmt.sample_rate,
-                channels: fmt.channels,
-                bits_per_sample: fmt.bits_per_sample,
-                is_float: fmt.is_float,
+                name: info.name,
+                sample_rate: info.fmt.sample_rate,
+                channels: info.fmt.channels,
+                bits_per_sample: info.fmt.bits_per_sample,
+                is_float: info.fmt.is_float,
                 driver_info: None,
             });
         }
-        Ok(out)
+        ep_cache.retain(|id, _| active_ids.contains(id));
+        Ok((endpoints, raw_sessions))
+    }
+}
+
+impl SessionDirectory for WasapiSessionDirectory {
+    fn snapshot_os(&self) -> OsEvidence {
+        let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+        OsEvidence {
+            product_name: read_reg_string(key, w!("ProductName")),
+            display_version: read_reg_string(key, w!("DisplayVersion")),
+            build_number: read_reg_string(key, w!("CurrentBuildNumber")),
+            ubr: read_reg_dword(key, w!("UBR")),
+            arch: std::env::consts::ARCH.to_string(),
+        }
+    }
+
+    fn snapshot_endpoints(&self) -> Result<Vec<EndpointMetadata>, AudioError> {
+        self.enumerate_endpoints_and_raw_sessions(false)
+            .map(|(endpoints, _)| endpoints)
     }
 
     fn snapshot_processes(&self) -> Result<Vec<ProcessIdentity>, AudioError> {
-        // SAFETY: Creates process snapshot via ToolHelp (zero memory reads).
-        let snap =
-            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|source| {
-                AudioError::Win32 {
-                    context: "CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)",
-                    source,
-                }
-            })?;
-        let guard = OwnedHandle(snap);
+        let table = snapshot_toolhelp_process_table()?;
+        let mut out = Vec::with_capacity(table.len());
 
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut out = Vec::with_capacity(256);
+        let mut cache = self
+            .metadata_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot_gen = cache.begin_snapshot();
 
-        // SAFETY: `dwSize` initialized; iterates ToolHelp snapshot entries.
-        if unsafe { Process32FirstW(guard.0, &mut entry) }.is_ok() {
-            loop {
-                let nul = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
-                let pid = entry.th32ProcessID;
-                let parent_pid = if entry.th32ParentProcessID == 0 {
-                    None
-                } else {
-                    Some(entry.th32ParentProcessID)
-                };
-                let (creation_time_100ns, exe_path) = query_limited_process_metadata(pid);
-                out.push(ProcessIdentity {
-                    pid,
-                    creation_time_100ns,
-                    exe_name,
-                    exe_path,
-                    parent_pid,
-                });
-
-                // SAFETY: Advances to next snapshot entry until `ERROR_NO_MORE_FILES`.
-                if unsafe { Process32NextW(guard.0, &mut entry) }.is_err() {
-                    break;
-                }
-            }
+        for (&pid, (parent_pid, exe_name)) in &table {
+            let (creation_time_100ns, exe_path) = cache.resolve_with(
+                pid,
+                Some(snapshot_gen),
+                open_limited_process_and_time,
+                query_full_process_image_name,
+            );
+            let parent_absent = parent_pid.is_some_and(|pp| !table.contains_key(&pp));
+            cache.record_topology(
+                pid,
+                creation_time_100ns,
+                exe_name.clone(),
+                *parent_pid,
+                parent_absent,
+                snapshot_gen,
+            );
+            out.push(ProcessIdentity {
+                pid,
+                creation_time_100ns,
+                exe_name: exe_name.clone(),
+                exe_path,
+                parent_pid: *parent_pid,
+            });
         }
+        cache.prune_unseen(snapshot_gen);
         Ok(out)
     }
 
     fn snapshot_active_sessions(&self) -> Result<Vec<AudioSessionRecord>, AudioError> {
-        let _com = ComMtaGuard::enter()?;
-        let processes = self.snapshot_processes()?;
-        let proc_map: HashMap<u32, ProcessIdentity> =
-            processes.into_iter().map(|p| (p.pid, p)).collect();
+        self.snapshot_reconcile_inputs().map(|snap| snap.sessions)
+    }
 
-        // SAFETY: Creates standard audio device enumerator in MTA.
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(
-                |source| AudioError::Win32 {
-                    context: "CoCreateInstance(MMDeviceEnumerator)",
-                    source,
-                },
-            )?;
-        // SAFETY: Enumerates all active `eRender` endpoints.
-        let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
-            .map_err(|source| AudioError::Win32 {
-                context: "IMMDeviceEnumerator::EnumAudioEndpoints(eRender)",
-                source,
-            })?;
-        let count = unsafe { collection.GetCount() }.unwrap_or(0);
-        let mut sessions = Vec::new();
+    fn snapshot_active_sessions_with_processes(
+        &self,
+        processes: &[ProcessIdentity],
+    ) -> Result<Vec<AudioSessionRecord>, AudioError> {
+        let (_, raw_sessions) = self.enumerate_endpoints_and_raw_sessions(true)?;
+        let proc_map: HashMap<u32, &ProcessIdentity> =
+            processes.iter().map(|p| (p.pid, p)).collect();
+        let mut sessions = Vec::with_capacity(raw_sessions.len());
 
-        for i in 0..count {
-            let Ok(dev) = (unsafe { collection.Item(i) }) else {
-                continue;
-            };
-            let endpoint_id = read_device_id(&dev).unwrap_or_default();
-            let endpoint_name = read_device_friendly_name(&dev).unwrap_or_default();
-            // SAFETY: Activates `IAudioSessionManager2` on this active render endpoint.
-            let Ok(mgr) = (unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) })
-            else {
-                continue;
-            };
-            let Ok(sess_enum) = (unsafe { mgr.GetSessionEnumerator() }) else {
-                continue;
-            };
-            let sess_count = unsafe { sess_enum.GetCount() }.unwrap_or(0);
-            for s in 0..sess_count {
-                let Ok(ctrl) = (unsafe { sess_enum.GetSession(s) }) else {
-                    continue;
-                };
-                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
-                    continue;
-                };
-                // SAFETY: Queries session state, owner PID, and system-sounds flag.
-                let raw_state = unsafe { ctrl.GetState() }.unwrap_or(AudioSessionStateInactive);
-                let state = if raw_state == AudioSessionStateActive {
-                    AudioSessionState::Active
-                } else if raw_state == AudioSessionStateExpired {
-                    AudioSessionState::Expired
-                } else {
-                    AudioSessionState::Inactive
-                };
-                let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
-                let is_system_sounds = unsafe { ctrl2.IsSystemSoundsSession() } == S_OK;
-
-                let process = proc_map.get(&pid).cloned().unwrap_or_else(|| {
-                    let (creation_time_100ns, exe_path) = query_limited_process_metadata(pid);
-                    let exe_name = exe_path
-                        .as_deref()
-                        .map(normalize_exe_name)
-                        .unwrap_or_else(|| format!("pid-{pid}"));
-                    ProcessIdentity {
-                        pid,
-                        creation_time_100ns,
-                        exe_name,
-                        exe_path,
-                        parent_pid: None,
-                    }
-                });
-                let is_uwp_host = process.normalized_exe_name() == "applicationframehost.exe";
-                sessions.push(AudioSessionRecord {
-                    endpoint_id: endpoint_id.clone(),
-                    endpoint_name: endpoint_name.clone(),
-                    process,
-                    state,
-                    is_system_sounds,
-                    is_uwp_host,
-                });
-            }
+        for raw in raw_sessions {
+            let process = proc_map.get(&raw.pid).copied().cloned().unwrap_or_else(|| {
+                let (creation_time_100ns, exe_path) = self.query_cached_metadata(raw.pid);
+                let exe_name = exe_path
+                    .as_deref()
+                    .map(normalize_exe_name)
+                    .unwrap_or_else(|| format!("pid-{}", raw.pid));
+                ProcessIdentity {
+                    pid: raw.pid,
+                    creation_time_100ns,
+                    exe_name,
+                    exe_path,
+                    parent_pid: None,
+                }
+            });
+            let is_uwp_host = process.normalized_exe_name() == "applicationframehost.exe";
+            sessions.push(AudioSessionRecord {
+                endpoint_id: raw.endpoint_id,
+                endpoint_name: raw.endpoint_name,
+                process,
+                state: raw.state,
+                is_system_sounds: raw.is_system_sounds,
+                is_uwp_host,
+            });
         }
         Ok(sessions)
+    }
+
+    fn snapshot_reconcile_inputs(&self) -> Result<ReconcileSnapshot, AudioError> {
+        let (endpoints, raw_sessions) = self.enumerate_endpoints_and_raw_sessions(true)?;
+        // Only ACTIVE non-system sessions participate in ancestor-chain routing; inactive/expired
+        // sessions frequently reference already-exited PIDs and do not need ToolHelp walks.
+        let mut active_pids: Vec<u32> = Vec::new();
+        let mut seen_active: BTreeSet<u32> = BTreeSet::new();
+        for raw in &raw_sessions {
+            if raw.state == AudioSessionState::Active
+                && !raw.is_system_sounds
+                && raw.pid != 0
+                && seen_active.insert(raw.pid)
+            {
+                active_pids.push(raw.pid);
+            }
+        }
+
+        let resolved_map: HashMap<u32, ProcessIdentity> = if active_pids.is_empty() {
+            HashMap::new()
+        } else {
+            let fast_hit = {
+                let mut cache = self
+                    .metadata_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.try_resolve_cached_chains(&active_pids, probe_live_process)
+            };
+            if let Some(map) = fast_hit {
+                map
+            } else {
+                // Slow path: run ToolHelp once and resolve metadata strictly for active session
+                // PIDs plus their ancestor chains (never touching hundreds of unrelated PIDs).
+                let table = snapshot_toolhelp_process_table()?;
+                let mut chain_pids: BTreeSet<u32> = BTreeSet::new();
+                for &start_pid in &active_pids {
+                    let mut cur = start_pid;
+                    for _ in 0..MAX_ANCESTOR_WALK_DEPTH {
+                        if !chain_pids.insert(cur) {
+                            break;
+                        }
+                        if let Some((Some(ppid), _)) = table.get(&cur) {
+                            cur = *ppid;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                let mut cache = self
+                    .metadata_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let snapshot_gen = cache.begin_snapshot();
+                cache.prune_not_in_live_map(&table);
+
+                let mut map = HashMap::with_capacity(chain_pids.len());
+                for pid in chain_pids {
+                    let (creation_time_100ns, exe_path) = cache.resolve_with(
+                        pid,
+                        Some(snapshot_gen),
+                        open_limited_process_and_time,
+                        query_full_process_image_name,
+                    );
+                    if let Some((parent_pid, exe_name)) = table.get(&pid) {
+                        let parent_absent = parent_pid.is_some_and(|pp| !table.contains_key(&pp));
+                        cache.record_topology(
+                            pid,
+                            creation_time_100ns,
+                            exe_name.clone(),
+                            *parent_pid,
+                            parent_absent,
+                            snapshot_gen,
+                        );
+                        map.insert(
+                            pid,
+                            ProcessIdentity {
+                                pid,
+                                creation_time_100ns,
+                                exe_name: exe_name.clone(),
+                                exe_path,
+                                parent_pid: *parent_pid,
+                            },
+                        );
+                    } else {
+                        let exe_name = exe_path
+                            .as_deref()
+                            .map(normalize_exe_name)
+                            .unwrap_or_else(|| format!("pid-{pid}"));
+                        map.insert(
+                            pid,
+                            ProcessIdentity {
+                                pid,
+                                creation_time_100ns,
+                                exe_name,
+                                exe_path,
+                                parent_pid: None,
+                            },
+                        );
+                    }
+                }
+                map
+            }
+        };
+
+        let mut sessions = Vec::with_capacity(raw_sessions.len());
+        for raw in raw_sessions {
+            let process = resolved_map.get(&raw.pid).cloned().unwrap_or_else(|| {
+                let (creation_time_100ns, exe_path) = if raw.is_system_sounds || raw.pid == 0 {
+                    (0, None)
+                } else {
+                    self.query_cached_metadata(raw.pid)
+                };
+                let exe_name = exe_path
+                    .as_deref()
+                    .map(normalize_exe_name)
+                    .unwrap_or_else(|| format!("pid-{}", raw.pid));
+                ProcessIdentity {
+                    pid: raw.pid,
+                    creation_time_100ns,
+                    exe_name,
+                    exe_path,
+                    parent_pid: None,
+                }
+            });
+            let is_uwp_host = process.normalized_exe_name() == "applicationframehost.exe";
+            sessions.push(AudioSessionRecord {
+                endpoint_id: raw.endpoint_id,
+                endpoint_name: raw.endpoint_name,
+                process,
+                state: raw.state,
+                is_system_sounds: raw.is_system_sounds,
+                is_uwp_host,
+            });
+        }
+
+        let processes: Vec<ProcessIdentity> = resolved_map.into_values().collect();
+        Ok(ReconcileSnapshot {
+            processes,
+            sessions,
+            endpoints: Some(endpoints),
+        })
     }
 }
 
@@ -1095,7 +1658,7 @@ impl SessionDirectory for WasapiSessionDirectory {
 #[must_use]
 pub fn list_running_audio_session_apps() -> Vec<(String, bool)> {
     let self_pid = WasapiSessionDirectory::current_pid();
-    let dir = WasapiSessionDirectory;
+    let dir = WasapiSessionDirectory::new();
     let Ok(sessions) = dir.snapshot_active_sessions() else {
         return Vec::new();
     };
@@ -1475,9 +2038,12 @@ impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B,
     /// roots, tears down exited/disabled roots, handles `E_ACCESSDENIED` cleanly as
     /// `SourceConfidence::Unavailable`, and records restart recovery telemetry.
     pub fn reconcile(&mut self, now_qpc_hns: i64) -> Result<(), AudioError> {
-        let processes = self.directory.snapshot_processes()?;
-        let sessions = self.directory.snapshot_active_sessions()?;
-        if let Ok(endpoints) = self.directory.snapshot_endpoints() {
+        let ReconcileSnapshot {
+            processes,
+            sessions,
+            endpoints,
+        } = self.directory.snapshot_reconcile_inputs()?;
+        if let Some(endpoints) = endpoints {
             self.manifest.endpoints = endpoints;
         }
 
@@ -2267,7 +2833,7 @@ mod tests {
     fn host_session_directory_readonly_smoke_test() {
         // Safe read-only OS/process/endpoint inventory test on the Windows build machine.
         // Never plays audio, opens a mic, or modifies audio routing.
-        let dir = WasapiSessionDirectory;
+        let dir = WasapiSessionDirectory::new();
         let os = dir.snapshot_os();
         assert!(!os.build_number.is_empty(), "OS build should be populated");
         let procs = dir.snapshot_processes().expect("ToolHelp process snapshot");
@@ -2483,5 +3049,207 @@ mod tests {
         assert_eq!(coord.manifest().telemetry.invalidation_count, 2);
         assert_eq!(coord.manifest().telemetry.device_swaps_recovered, 1);
         assert_eq!(coord.manifest().telemetry.dropped_packets, 11);
+    }
+
+    #[test]
+    fn reconcile_passes_single_process_snapshot_to_session_directory() {
+        struct CountingDirectory {
+            world: MockWorld,
+            proc_calls: Arc<std::sync::atomic::AtomicUsize>,
+            with_proc_calls: Arc<std::sync::atomic::AtomicUsize>,
+            plain_session_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl SessionDirectory for CountingDirectory {
+            fn snapshot_os(&self) -> OsEvidence {
+                MockDirectory(self.world.clone()).snapshot_os()
+            }
+
+            fn snapshot_endpoints(&self) -> Result<Vec<EndpointMetadata>, AudioError> {
+                MockDirectory(self.world.clone()).snapshot_endpoints()
+            }
+
+            fn snapshot_processes(&self) -> Result<Vec<ProcessIdentity>, AudioError> {
+                self.proc_calls.fetch_add(1, Ordering::Relaxed);
+                MockDirectory(self.world.clone()).snapshot_processes()
+            }
+
+            fn snapshot_active_sessions(&self) -> Result<Vec<AudioSessionRecord>, AudioError> {
+                self.plain_session_calls.fetch_add(1, Ordering::Relaxed);
+                MockDirectory(self.world.clone()).snapshot_active_sessions()
+            }
+
+            fn snapshot_active_sessions_with_processes(
+                &self,
+                processes: &[ProcessIdentity],
+            ) -> Result<Vec<AudioSessionRecord>, AudioError> {
+                self.with_proc_calls.fetch_add(1, Ordering::Relaxed);
+                assert!(!processes.is_empty());
+                MockDirectory(self.world.clone()).snapshot_active_sessions()
+            }
+        }
+
+        let world = MockWorld::new();
+        let game = mk_proc(42, None, "cs2.exe", 100);
+        *world.processes.lock().unwrap() = vec![game.clone()];
+        *world.sessions.lock().unwrap() = vec![mk_sess(game)];
+
+        let proc_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let with_proc_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plain_session_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut enabled = BTreeSet::new();
+        enabled.insert(AudioTrackCategory::Game);
+
+        let mut coord = ProcessIsolationCoordinator::new(
+            MockBackend(world.clone()),
+            CountingDirectory {
+                world,
+                proc_calls: Arc::clone(&proc_calls),
+                with_proc_calls: Arc::clone(&with_proc_calls),
+                plain_session_calls: Arc::clone(&plain_session_calls),
+            },
+            CategoryPolicy::default(),
+            enabled,
+            DesktopAllMode::Disabled,
+            0,
+        );
+
+        coord.reconcile(0).expect("reconcile 1");
+        coord.reconcile(10_000_000).expect("reconcile 2");
+        assert_eq!(proc_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(with_proc_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(plain_session_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn process_metadata_cache_handles_hits_pid_reuse_eviction_and_access_denied_transitions() {
+        let mut cache = ProcessMetadataCache::default();
+        let mut path_queries = 0usize;
+
+        // Snapshot 1: populate PID 100 (normal) and PID 200 (normal).
+        let gen1 = cache.begin_snapshot();
+        let (t1, p1) = cache.resolve_with(
+            100,
+            Some(gen1),
+            |_| Some(((), 1_000_u64)),
+            |_| {
+                path_queries += 1;
+                Some("C:\\Games\\game_v1.exe".into())
+            },
+        );
+        assert_eq!((t1, p1.as_deref()), (1_000, Some("C:\\Games\\game_v1.exe")));
+        cache.record_topology(100, 1_000, "game_v1.exe".into(), None, false, gen1);
+
+        let _ = cache.resolve_with(
+            200,
+            Some(gen1),
+            |_| Some(((), 2_000_u64)),
+            |_| {
+                path_queries += 1;
+                Some("C:\\Apps\\discord.exe".into())
+            },
+        );
+        cache.record_topology(200, 2_000, "discord.exe".into(), None, false, gen1);
+        assert_eq!(path_queries, 2);
+
+        // Snapshot 2: PID 100 unchanged (cache hit, 0 path queries), PID 200 exited (pruned).
+        let gen2 = cache.begin_snapshot();
+        let (t1_hit, p1_hit) = cache.resolve_with(
+            100,
+            Some(gen2),
+            |_| Some(((), 1_000_u64)),
+            |_| {
+                path_queries += 1;
+                Some("SHOULD_NOT_BE_QUERIED".into())
+            },
+        );
+        assert_eq!(
+            (t1_hit, p1_hit.as_deref()),
+            (1_000, Some("C:\\Games\\game_v1.exe"))
+        );
+        assert_eq!(path_queries, 2);
+        cache.prune_unseen(gen2);
+        assert!(cache.entries.contains_key(&100));
+        assert!(!cache.entries.contains_key(&200));
+
+        // Fast chain validation succeeds while PID 100 has matching creation_time_100ns.
+        let hit_map = cache
+            .try_resolve_cached_chains(&[100], |_| ProcessProbeResult::Alive(1_000))
+            .expect("cached chain hit");
+        assert_eq!(hit_map[&100].exe_name, "game_v1.exe");
+
+        // PID reuse (same PID 100, different creation_time_100ns) must invalidate cached chain and
+        // re-query path on next resolve.
+        assert!(
+            cache
+                .try_resolve_cached_chains(&[100], |_| ProcessProbeResult::Alive(9_999))
+                .is_none()
+        );
+        assert!(!cache.entries.contains_key(&100));
+
+        let gen3 = cache.begin_snapshot();
+        let (t1_reused, p1_reused) = cache.resolve_with(
+            100,
+            Some(gen3),
+            |_| Some(((), 9_999_u64)),
+            |_| {
+                path_queries += 1;
+                Some("C:\\Games\\game_v2.exe".into())
+            },
+        );
+        assert_eq!(
+            (t1_reused, p1_reused.as_deref()),
+            (9_999, Some("C:\\Games\\game_v2.exe"))
+        );
+        assert_eq!(path_queries, 3);
+
+        // Access-denied / PPL transition on PID 100 must clear the old path immediately and return
+        // `(0, None)` without leaking `game_v2.exe`.
+        let gen4 = cache.begin_snapshot();
+        let (t_denied, p_denied) = cache.resolve_with(
+            100,
+            Some(gen4),
+            |_| Option::<((), u64)>::None,
+            |_| {
+                path_queries += 1;
+                Some("UNREACHABLE".into())
+            },
+        );
+        assert_eq!((t_denied, p_denied), (0, None));
+        assert!(!cache.entries.contains_key(&100));
+
+        // Recording PPL ToolHelp topology allows bounded fast-chain hits while access remains
+        // denied, then invalidates immediately on exit or TTL expiration.
+        cache.record_topology(
+            100,
+            0,
+            "VALORANT-Win64-Shipping.exe".into(),
+            None,
+            false,
+            gen4,
+        );
+        let ppl_hit = cache
+            .try_resolve_cached_chains(&[100], |_| ProcessProbeResult::AccessDenied)
+            .expect("PPL chain should hit while still access-denied");
+        assert_eq!(ppl_hit[&100].exe_name, "VALORANT-Win64-Shipping.exe");
+        assert_eq!(ppl_hit[&100].exe_path, None);
+        assert!(
+            cache
+                .try_resolve_cached_chains(&[100], |_| ProcessProbeResult::Exited)
+                .is_none()
+        );
+        assert!(!cache.entries.contains_key(&100));
+
+        // Cache strictly honors `MAX_PROCESS_METADATA_CACHE_ENTRIES` capacity cap.
+        let gen5 = cache.begin_snapshot();
+        for pid in 1..=(MAX_PROCESS_METADATA_CACHE_ENTRIES as u32 + 16) {
+            let _ = cache.resolve_with(
+                pid,
+                Some(gen5),
+                |p| Some(((), u64::from(p) + 10)),
+                |_| Some("C:\\Test\\proc.exe".into()),
+            );
+        }
+        assert!(cache.entries.len() <= MAX_PROCESS_METADATA_CACHE_ENTRIES);
     }
 }

@@ -4,6 +4,7 @@
 //! Strictly read-only Win32/DWM/Shell APIs: zero DLL injection, zero process memory reading,
 //! zero hooks.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -71,6 +72,8 @@ fn enum_monitors() -> Vec<MonitorEntry> {
 fn enum_visible_windows(self_pid: u32) -> Vec<WindowEntry> {
     let mut ctx = EnumWinCtx {
         self_pid,
+        title_buf: Vec::with_capacity(256),
+        pid_cache: HashMap::new(),
         entries: Vec::new(),
     };
     // SAFETY: Standard Win32 `EnumWindows` with stack context pointer.
@@ -245,33 +248,104 @@ pub fn is_process_key_alive(pid: u32, creation_time_100ns: u64) -> bool {
     true
 }
 
-/// Detect the currently captured window process (`WindowTitleContains` / `WindowApp`) or a
-/// borderless/fullscreen foreground application process (`PrimaryMonitor` / `MonitorIndex`) for
-/// automatic `Game` stem classification in 7-track audio mode. Strictly read-only Win32 calls.
-#[must_use]
-pub fn detect_active_game_candidate(target: &CaptureTarget) -> Option<ActiveGameCandidate> {
+fn query_process_identity_info(pid: u32) -> (u64, Option<String>) {
+    if pid == 0 {
+        return (0, None);
+    }
+    // SAFETY: Strictly read-only `PROCESS_QUERY_LIMITED_INFORMATION` metadata query (no memory read).
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return (0, None);
+    };
+    let mut created = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let creation_time =
+        if unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) }
+            .is_ok()
+        {
+            (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
+        } else {
+            0
+        };
+
+    let mut buf = [0_u16; 512];
+    let mut len = buf.len() as u32;
+    let basename = if unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok()
+    {
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&full)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    (creation_time, basename)
+}
+
+fn is_window_fullscreen_on_monitor(hwnd: HWND) -> bool {
+    let mut win_rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err() {
+        return false;
+    }
+    let win_w = (win_rect.right - win_rect.left).max(0);
+    let win_h = (win_rect.bottom - win_rect.top).max(0);
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { !GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+        return false;
+    }
+    let mon_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
+    let mon_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
+    // Match exclusive fullscreen or borderless fullscreen windows covering >= 90% of screen.
+    win_w * 10 >= mon_w * 9 && win_h * 10 >= mon_h * 9
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedActiveGame {
+    hwnd: isize,
+    candidate: ActiveGameCandidate,
+    title: String,
+}
+
+fn detect_active_game_candidate_with_window(target: &CaptureTarget) -> Option<ResolvedActiveGame> {
     let self_pid = unsafe { GetCurrentProcessId() };
     match target {
         CaptureTarget::WindowTitleContains(_) | CaptureTarget::WindowApp { .. } => {
-            let Ok(crate::targets::ResolvedTarget::Window { hwnd, .. }) =
-                crate::targets::resolve_target(target)
-            else {
+            let best = crate::targets::resolve_window_candidate(target)?;
+            if best.pid == 0 || best.pid == self_pid {
                 return None;
+            }
+            let (creation_time_100ns, exe_name) = if let Some(exe) = best.exe_name {
+                (query_process_creation_time_100ns(best.pid), exe)
+            } else {
+                let (created, queried_exe) = query_process_identity_info(best.pid);
+                let exe = queried_exe.or_else(|| target.window_exe_name().map(str::to_string))?;
+                (created, exe)
             };
-            let mut pid = 0_u32;
-            unsafe {
-                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            }
-            if pid == 0 || pid == self_pid {
-                return None;
-            }
-            let exe_name = query_process_basename(pid)
-                .or_else(|| target.window_exe_name().map(str::to_string))?
-                .to_ascii_lowercase();
-            Some(ActiveGameCandidate {
-                pid,
-                creation_time_100ns: query_process_creation_time_100ns(pid),
-                exe_name,
+            Some(ResolvedActiveGame {
+                hwnd: best.hwnd.0 as isize,
+                candidate: ActiveGameCandidate {
+                    pid: best.pid,
+                    creation_time_100ns,
+                    exe_name: exe_name.to_ascii_lowercase(),
+                },
+                title: best.title,
             })
         }
         CaptureTarget::PrimaryMonitor | CaptureTarget::MonitorIndex(_) => {
@@ -290,32 +364,213 @@ pub fn detect_active_game_candidate(target: &CaptureTarget) -> Option<ActiveGame
             if pid == 0 || pid == self_pid {
                 return None;
             }
-            let mut win_rect = RECT::default();
-            if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err() {
+            if !is_window_fullscreen_on_monitor(hwnd) {
                 return None;
             }
-            let win_w = (win_rect.right - win_rect.left).max(0);
-            let win_h = (win_rect.bottom - win_rect.top).max(0);
-            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if unsafe { !GetMonitorInfoW(hmon, &mut mi).as_bool() } {
-                return None;
-            }
-            let mon_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
-            let mon_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
-            // Match exclusive fullscreen or borderless fullscreen windows covering >= 90% of screen.
-            if win_w * 10 < mon_w * 9 || win_h * 10 < mon_h * 9 {
-                return None;
-            }
-            let exe_name = query_process_basename(pid)?.to_ascii_lowercase();
-            Some(ActiveGameCandidate {
-                pid,
-                creation_time_100ns: query_process_creation_time_100ns(pid),
-                exe_name,
+            let (creation_time_100ns, exe_name) = query_process_identity_info(pid);
+            let exe_name = exe_name?.to_ascii_lowercase();
+            let title = crate::targets::read_window_title(hwnd).unwrap_or_default();
+            Some(ResolvedActiveGame {
+                hwnd: hwnd.0 as isize,
+                candidate: ActiveGameCandidate {
+                    pid,
+                    creation_time_100ns,
+                    exe_name,
+                },
+                title,
             })
+        }
+    }
+}
+
+/// Detect the currently captured window process (`WindowTitleContains` / `WindowApp`) or a
+/// borderless/fullscreen foreground application process (`PrimaryMonitor` / `MonitorIndex`) for
+/// automatic `Game` stem classification in 7-track audio mode. Strictly read-only Win32 calls.
+#[must_use]
+pub fn detect_active_game_candidate(target: &CaptureTarget) -> Option<ActiveGameCandidate> {
+    detect_active_game_candidate_with_window(target).map(|r| r.candidate)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CachedActiveWindow {
+    hwnd: isize,
+    pid: u32,
+    creation_time_100ns: u64,
+    exe_name: String,
+    cached_title: String,
+    title_matched_hint: bool,
+    target_fingerprint: CaptureTarget,
+}
+
+trait ActiveGameProbe {
+    fn is_window_capturable(&self, hwnd: isize) -> bool;
+    fn window_pid(&self, hwnd: isize) -> Option<u32>;
+    fn window_title(&self, hwnd: isize) -> Option<String>;
+    fn is_process_identity_alive(&self, pid: u32, creation_time_100ns: u64) -> bool;
+    fn foreground_window(&self) -> Option<isize>;
+    fn is_fullscreen(&self, hwnd: isize) -> bool;
+    fn full_detect(&mut self, target: &CaptureTarget) -> Option<ResolvedActiveGame>;
+}
+
+struct Win32ActiveGameProbe;
+
+impl ActiveGameProbe for Win32ActiveGameProbe {
+    fn is_window_capturable(&self, hwnd: isize) -> bool {
+        crate::targets::is_window_capturable(HWND(hwnd as *mut core::ffi::c_void))
+    }
+
+    fn window_pid(&self, hwnd: isize) -> Option<u32> {
+        let mut pid = 0_u32;
+        // SAFETY: Read-only Win32 `GetWindowThreadProcessId` query.
+        unsafe {
+            let _ = GetWindowThreadProcessId(HWND(hwnd as *mut core::ffi::c_void), Some(&mut pid));
+        }
+        (pid != 0).then_some(pid)
+    }
+
+    fn window_title(&self, hwnd: isize) -> Option<String> {
+        crate::targets::read_window_title(HWND(hwnd as *mut core::ffi::c_void))
+    }
+
+    fn is_process_identity_alive(&self, pid: u32, creation_time_100ns: u64) -> bool {
+        // Require a verified non-zero creation timestamp so PID reuse can never masquerade as a hit.
+        creation_time_100ns != 0 && is_process_key_alive(pid, creation_time_100ns)
+    }
+
+    fn foreground_window(&self) -> Option<isize> {
+        // SAFETY: Read-only Win32 `GetForegroundWindow` query.
+        let fg = unsafe { GetForegroundWindow() };
+        (!fg.0.is_null()).then_some(fg.0 as isize)
+    }
+
+    fn is_fullscreen(&self, hwnd: isize) -> bool {
+        is_window_fullscreen_on_monitor(HWND(hwnd as *mut core::ffi::c_void))
+    }
+
+    fn full_detect(&mut self, target: &CaptureTarget) -> Option<ResolvedActiveGame> {
+        detect_active_game_candidate_with_window(target)
+    }
+}
+
+fn title_matches_cached_target(
+    target: &CaptureTarget,
+    live_title: &str,
+    cached_title: &str,
+    title_matched_hint: bool,
+) -> bool {
+    if crate::targets::is_excluded_window_title(live_title) {
+        return false;
+    }
+    match target {
+        CaptureTarget::WindowTitleContains(needle) => {
+            let needle_lower = needle.trim().to_ascii_lowercase();
+            !needle_lower.is_empty() && live_title.to_ascii_lowercase().contains(&needle_lower)
+        }
+        CaptureTarget::WindowApp {
+            exe_name,
+            title_hint,
+        } => {
+            let hint_lower = title_hint.trim().to_ascii_lowercase();
+            if hint_lower.is_empty() {
+                !exe_name.trim().is_empty()
+            } else if title_matched_hint {
+                live_title.to_ascii_lowercase().contains(&hint_lower)
+            } else {
+                live_title == cached_title
+            }
+        }
+        CaptureTarget::PrimaryMonitor | CaptureTarget::MonitorIndex(_) => true,
+    }
+}
+
+/// Stateful active-game detector that caches the resolved window `(hwnd, pid, creation_time,
+/// target_fingerprint)` and validates it cheaply via `IsWindow` + `GetWindowThreadProcessId` +
+/// `GetWindowTextW` + process creation-time check before falling back to a full desktop scan.
+#[derive(Clone, Debug, Default)]
+pub struct ActiveGameDetector {
+    cached: Option<CachedActiveWindow>,
+}
+
+impl ActiveGameDetector {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { cached: None }
+    }
+
+    /// Resolve the active game candidate for `target`, reusing the cached HWND when still valid.
+    pub fn detect(&mut self, target: &CaptureTarget) -> Option<ActiveGameCandidate> {
+        let mut probe = Win32ActiveGameProbe;
+        self.detect_with_probe(target, &mut probe)
+    }
+
+    fn detect_with_probe<P: ActiveGameProbe>(
+        &mut self,
+        target: &CaptureTarget,
+        probe: &mut P,
+    ) -> Option<ActiveGameCandidate> {
+        if let Some(entry) = &self.cached
+            && entry.target_fingerprint == *target
+            && Self::validate_cached(entry, target, probe)
+        {
+            return Some(ActiveGameCandidate {
+                pid: entry.pid,
+                creation_time_100ns: entry.creation_time_100ns,
+                exe_name: entry.exe_name.clone(),
+            });
+        }
+
+        self.cached = None;
+        let resolved = probe.full_detect(target)?;
+        let title_matched_hint = match target {
+            CaptureTarget::WindowApp { title_hint, .. } => {
+                let hint_lower = title_hint.trim().to_ascii_lowercase();
+                !hint_lower.is_empty() && resolved.title.to_ascii_lowercase().contains(&hint_lower)
+            }
+            CaptureTarget::WindowTitleContains(_) => true,
+            CaptureTarget::PrimaryMonitor | CaptureTarget::MonitorIndex(_) => false,
+        };
+        let candidate = resolved.candidate.clone();
+        self.cached = Some(CachedActiveWindow {
+            hwnd: resolved.hwnd,
+            pid: resolved.candidate.pid,
+            creation_time_100ns: resolved.candidate.creation_time_100ns,
+            exe_name: resolved.candidate.exe_name,
+            cached_title: resolved.title,
+            title_matched_hint,
+            target_fingerprint: target.clone(),
+        });
+        Some(candidate)
+    }
+
+    fn validate_cached<P: ActiveGameProbe>(
+        entry: &CachedActiveWindow,
+        target: &CaptureTarget,
+        probe: &P,
+    ) -> bool {
+        if !probe.is_window_capturable(entry.hwnd) {
+            return false;
+        }
+        if probe.window_pid(entry.hwnd) != Some(entry.pid) {
+            return false;
+        }
+        if !probe.is_process_identity_alive(entry.pid, entry.creation_time_100ns) {
+            return false;
+        }
+        match target {
+            CaptureTarget::WindowTitleContains(_) | CaptureTarget::WindowApp { .. } => {
+                let Some(live_title) = probe.window_title(entry.hwnd) else {
+                    return false;
+                };
+                title_matches_cached_target(
+                    target,
+                    &live_title,
+                    &entry.cached_title,
+                    entry.title_matched_hint,
+                )
+            }
+            CaptureTarget::PrimaryMonitor | CaptureTarget::MonitorIndex(_) => {
+                probe.foreground_window() == Some(entry.hwnd) && probe.is_fullscreen(entry.hwnd)
+            }
         }
     }
 }
@@ -483,6 +738,8 @@ struct WindowEntry {
 
 struct EnumWinCtx {
     self_pid: u32,
+    title_buf: Vec<u16>,
+    pid_cache: HashMap<u32, Option<String>>,
     entries: Vec<WindowEntry>,
 }
 
@@ -497,43 +754,6 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
     if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-        return BOOL(1);
-    }
-
-    // Skip DWM-cloaked background UWP apps.
-    let mut cloaked: u32 = 0;
-    let dwm_res = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    if dwm_res.is_ok() && cloaked != 0 {
-        return BOOL(1);
-    }
-
-    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
-    if title_len <= 0 {
-        return BOOL(1);
-    }
-    let mut buf = vec![0_u16; (title_len as usize) + 1];
-    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
-    if copied <= 0 {
-        return BOOL(1);
-    }
-    let title = String::from_utf16_lossy(&buf[..copied as usize])
-        .trim()
-        .to_string();
-    if title.is_empty()
-        || title == "Program Manager"
-        || title == "Windows Input Experience"
-        || title == "Wisp"
-        || title == "Wisp HUD"
-        || title == "Wisp Notification"
-        || title == "Instant Replay"
-    {
         return BOOL(1);
     }
 
@@ -555,7 +775,44 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    let exe_name = query_process_basename(pid);
+    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+    if title_len <= 0 {
+        return BOOL(1);
+    }
+    let needed = (title_len as usize) + 1;
+    if ctx.title_buf.len() < needed {
+        ctx.title_buf.resize(needed, 0);
+    }
+    let copied = unsafe { GetWindowTextW(hwnd, &mut ctx.title_buf[..needed]) };
+    if copied <= 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&ctx.title_buf[..copied as usize])
+        .trim()
+        .to_string();
+    if crate::targets::is_excluded_window_title(&title) {
+        return BOOL(1);
+    }
+
+    // Skip DWM-cloaked background UWP apps.
+    let mut cloaked: u32 = 0;
+    let dwm_res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if dwm_res.is_ok() && cloaked != 0 {
+        return BOOL(1);
+    }
+
+    let exe_name = ctx
+        .pid_cache
+        .entry(pid)
+        .or_insert_with(|| query_process_basename(pid))
+        .clone();
     ctx.entries.push(WindowEntry {
         hwnd,
         title,
@@ -568,7 +825,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 pub(crate) fn query_process_basename(pid: u32) -> Option<String> {
     // SAFETY: Strictly read-only `PROCESS_QUERY_LIMITED_INFORMATION` metadata query (no memory read).
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = vec![0_u16; 512];
+    let mut buf = [0_u16; 512];
     let mut len = buf.len() as u32;
     let res = unsafe {
         QueryFullProcessImageNameW(
@@ -910,5 +1167,189 @@ mod tests {
                 assert_eq!(thumb.rgba.len(), (THUMB_W * THUMB_H * 4) as usize);
             }
         }
+    }
+
+    #[derive(Clone)]
+    struct MockWindowState {
+        capturable: bool,
+        pid: u32,
+        creation_time_100ns: u64,
+        title: String,
+        fullscreen: bool,
+    }
+
+    struct MockActiveGameProbe {
+        windows: HashMap<isize, MockWindowState>,
+        foreground: Option<isize>,
+        next_full_result: Option<ResolvedActiveGame>,
+        full_detect_calls: usize,
+    }
+
+    impl ActiveGameProbe for MockActiveGameProbe {
+        fn is_window_capturable(&self, hwnd: isize) -> bool {
+            self.windows.get(&hwnd).is_some_and(|w| w.capturable)
+        }
+
+        fn window_pid(&self, hwnd: isize) -> Option<u32> {
+            self.windows.get(&hwnd).map(|w| w.pid)
+        }
+
+        fn window_title(&self, hwnd: isize) -> Option<String> {
+            self.windows.get(&hwnd).map(|w| w.title.clone())
+        }
+
+        fn is_process_identity_alive(&self, pid: u32, creation_time_100ns: u64) -> bool {
+            creation_time_100ns != 0
+                && self
+                    .windows
+                    .values()
+                    .any(|w| w.pid == pid && w.creation_time_100ns == creation_time_100ns)
+        }
+
+        fn foreground_window(&self) -> Option<isize> {
+            self.foreground
+        }
+
+        fn is_fullscreen(&self, hwnd: isize) -> bool {
+            self.windows.get(&hwnd).is_some_and(|w| w.fullscreen)
+        }
+
+        fn full_detect(&mut self, _target: &CaptureTarget) -> Option<ResolvedActiveGame> {
+            self.full_detect_calls += 1;
+            self.next_full_result.clone()
+        }
+    }
+
+    fn mk_resolved(
+        hwnd: isize,
+        pid: u32,
+        created: u64,
+        exe: &str,
+        title: &str,
+    ) -> ResolvedActiveGame {
+        ResolvedActiveGame {
+            hwnd,
+            candidate: ActiveGameCandidate {
+                pid,
+                creation_time_100ns: created,
+                exe_name: exe.to_string(),
+            },
+            title: title.to_string(),
+        }
+    }
+
+    #[test]
+    fn active_game_detector_reuses_valid_hwnd_and_invalidates_on_pid_reuse_close_title_and_target_change()
+     {
+        let target_a = CaptureTarget::WindowApp {
+            exe_name: "cs2.exe".into(),
+            title_hint: "Counter-Strike 2".into(),
+        };
+        let mut windows = HashMap::new();
+        windows.insert(
+            100,
+            MockWindowState {
+                capturable: true,
+                pid: 4242,
+                creation_time_100ns: 111_000,
+                title: "Counter-Strike 2".into(),
+                fullscreen: true,
+            },
+        );
+        let mut probe = MockActiveGameProbe {
+            windows,
+            foreground: Some(100),
+            next_full_result: Some(mk_resolved(
+                100,
+                4242,
+                111_000,
+                "cs2.exe",
+                "Counter-Strike 2",
+            )),
+            full_detect_calls: 0,
+        };
+        let mut detector = ActiveGameDetector::new();
+
+        // 1. Cold tick performs 1 full scan; steady-state ticks reuse cache with 0 extra scans.
+        let first = detector.detect_with_probe(&target_a, &mut probe).unwrap();
+        assert_eq!(first.pid, 4242);
+        assert_eq!(probe.full_detect_calls, 1);
+        for _ in 0..10 {
+            let hit = detector.detect_with_probe(&target_a, &mut probe).unwrap();
+            assert_eq!(hit.pid, 4242);
+        }
+        assert_eq!(probe.full_detect_calls, 1);
+
+        // 2. PID reuse (same HWND & PID, different process creation time) must invalidate cache.
+        probe.windows.get_mut(&100).unwrap().creation_time_100ns = 222_000;
+        probe.next_full_result = Some(mk_resolved(
+            100,
+            4242,
+            222_000,
+            "cs2.exe",
+            "Counter-Strike 2",
+        ));
+        let reused = detector.detect_with_probe(&target_a, &mut probe).unwrap();
+        assert_eq!(reused.creation_time_100ns, 222_000);
+        assert_eq!(probe.full_detect_calls, 2);
+
+        // 3. Window close & reopen with a new HWND must invalidate cache and attach new HWND.
+        probe.windows.get_mut(&100).unwrap().capturable = false;
+        probe.windows.insert(
+            200,
+            MockWindowState {
+                capturable: true,
+                pid: 5151,
+                creation_time_100ns: 333_000,
+                title: "Counter-Strike 2".into(),
+                fullscreen: true,
+            },
+        );
+        probe.next_full_result = Some(mk_resolved(
+            200,
+            5151,
+            333_000,
+            "cs2.exe",
+            "Counter-Strike 2",
+        ));
+        let reopened = detector.detect_with_probe(&target_a, &mut probe).unwrap();
+        assert_eq!(reopened.pid, 5151);
+        assert_eq!(probe.full_detect_calls, 3);
+        // Steady-state hit on reopened HWND.
+        let _ = detector.detect_with_probe(&target_a, &mut probe).unwrap();
+        assert_eq!(probe.full_detect_calls, 3);
+
+        // 4. Title mismatch invalidates cached HWND and triggers full rescan.
+        probe.windows.get_mut(&200).unwrap().title = "Settings".into();
+        probe.next_full_result = Some(mk_resolved(200, 5151, 333_000, "cs2.exe", "Settings"));
+        let _ = detector.detect_with_probe(&target_a, &mut probe).unwrap();
+        assert_eq!(probe.full_detect_calls, 4);
+
+        // 5. Target config change invalidates cache immediately even while previous HWND is valid.
+        let target_b = CaptureTarget::WindowApp {
+            exe_name: "valorant-win64-shipping.exe".into(),
+            title_hint: "VALORANT".into(),
+        };
+        probe.windows.insert(
+            300,
+            MockWindowState {
+                capturable: true,
+                pid: 6262,
+                creation_time_100ns: 444_000,
+                title: "VALORANT".into(),
+                fullscreen: true,
+            },
+        );
+        probe.next_full_result = Some(mk_resolved(
+            300,
+            6262,
+            444_000,
+            "valorant-win64-shipping.exe",
+            "VALORANT",
+        ));
+        let switched = detector.detect_with_probe(&target_b, &mut probe).unwrap();
+        assert_eq!(switched.pid, 6262);
+        assert_eq!(switched.exe_name, "valorant-win64-shipping.exe");
+        assert_eq!(probe.full_detect_calls, 5);
     }
 }

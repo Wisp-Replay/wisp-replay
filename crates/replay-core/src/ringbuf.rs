@@ -50,6 +50,13 @@ impl Drop for SpoolFileGuard {
     }
 }
 
+/// Minimum initial byte capacity for a new `Building` GOP buffer.
+const MIN_GOP_BYTES_CAP: usize = 64 * 1024;
+/// Minimum initial packet-index capacity for a new `Building` GOP.
+const MIN_GOP_ENTRIES_CAP: usize = 16;
+/// Maximum pre-sized packet-index capacity for a new `Building` GOP.
+const MAX_GOP_ENTRIES_CAP: usize = 4096;
+
 #[derive(Clone, Debug)]
 enum GopStorage {
     /// Currently-building active GOP (only 1 at a time in RAM, typically ~2–5 MiB).
@@ -57,15 +64,15 @@ enum GopStorage {
         bytes: Vec<u8>,
         entries: Vec<PacketIndexEntry>,
     },
-    /// Completed GOP packed into a single contiguous RAM allocation (eliminates per-frame heap fragmentation).
+    /// Completed GOP moved zero-copy into a single contiguous RAM allocation.
     RamSlab {
-        slab: Arc<[u8]>,
-        entries: Arc<[PacketIndexEntry]>,
+        slab: Arc<Vec<u8>>,
+        entries: Arc<Vec<PacketIndexEntry>>,
     },
     /// Completed GOP spooled to a rolling temp file on SSD (~0 RAM footprint for video bytes).
     DiskSpool {
         file: Arc<SpoolFileGuard>,
-        entries: Arc<[PacketIndexEntry]>,
+        entries: Arc<Vec<PacketIndexEntry>>,
     },
 }
 
@@ -88,12 +95,12 @@ impl GopSegment {
 #[derive(Clone, Debug)]
 enum SnapshotChunk {
     Ram {
-        slab: Arc<[u8]>,
-        entries: Arc<[PacketIndexEntry]>,
+        slab: Arc<Vec<u8>>,
+        entries: Arc<Vec<PacketIndexEntry>>,
     },
     Disk {
         file: Arc<SpoolFileGuard>,
-        entries: Arc<[PacketIndexEntry]>,
+        entries: Arc<Vec<PacketIndexEntry>>,
     },
 }
 
@@ -206,10 +213,10 @@ impl GopClipSnapshot {
         for chunk in &self.chunks {
             let owned_raw;
             let (bytes, entries): (&[u8], &[PacketIndexEntry]) = match chunk {
-                SnapshotChunk::Ram { slab, entries } => (slab.as_ref(), entries.as_ref()),
+                SnapshotChunk::Ram { slab, entries } => (slab.as_slice(), entries.as_slice()),
                 SnapshotChunk::Disk { file, entries } => {
                     owned_raw = fs::read(&file.path)?;
-                    (&owned_raw, entries.as_ref())
+                    (&owned_raw, entries.as_slice())
                 }
             };
             for e in entries {
@@ -248,8 +255,8 @@ pub fn cleanup_stale_ring_cache(cache_root: &Path) {
 }
 
 /// Bounded IDR-aligned compressed video ring buffer supporting both:
-/// - **RAM Slab mode** (`spool_dir == None`): packs each completed GOP into one contiguous
-///   `Arc<[u8]>` slab (1 allocation per GOP instead of 120–320/GOP, 0 B/s idle disk I/O).
+/// - **RAM Slab mode** (`spool_dir == None`): moves each completed GOP zero-copy into one
+///   contiguous `Arc<Vec<u8>>` slab (adaptive pre-sizing eliminates mid-GOP reallocs, 0 B/s idle disk I/O).
 /// - **Disk Cache Low-RAM mode** (`spool_dir == Some(dir)`): keeps only the single active 2s GOP
 ///   (~3–5 MiB) in RAM and spools completed GOPs to auto-cleaned rolling `.gop` files on SSD.
 ///
@@ -267,6 +274,8 @@ pub struct GopRingBuffer {
     ram_bytes: usize,
     disk_bytes: usize,
     evicted_gops: u64,
+    last_sealed_gop_bytes: usize,
+    last_sealed_gop_entries: usize,
 }
 
 impl GopRingBuffer {
@@ -302,6 +311,8 @@ impl GopRingBuffer {
             ram_bytes: 0,
             disk_bytes: 0,
             evicted_gops: 0,
+            last_sealed_gop_bytes: 0,
+            last_sealed_gop_entries: 0,
         }
     }
 
@@ -327,7 +338,7 @@ impl GopRingBuffer {
     }
 
     /// Seal the previously-active `Building` GOP into either a rolling `.gop` disk file
-    /// (`DiskLowRam`) or a single contiguous `Arc<[u8]>` slab (`RamOnly`).
+    /// (`DiskLowRam`) or a zero-copy `Arc<Vec<u8>>` slab (`RamOnly`).
     fn seal_back_gop(&mut self) {
         let Some(back) = self.gops.back_mut() else {
             return;
@@ -335,10 +346,12 @@ impl GopRingBuffer {
         let GopStorage::Building { bytes, entries } = &mut back.storage else {
             return;
         };
-        let raw_bytes = std::mem::take(bytes);
+        let mut raw_bytes = std::mem::take(bytes);
         let raw_entries = std::mem::take(entries);
         let byte_len = raw_bytes.len();
-        let entries_arc: Arc<[PacketIndexEntry]> = Arc::from(raw_entries);
+        self.last_sealed_gop_bytes = byte_len;
+        self.last_sealed_gop_entries = raw_entries.len();
+        let entries_arc = Arc::new(raw_entries);
 
         if let Some(ref dir_guard) = self.spool_dir {
             self.next_spool_seq = self.next_spool_seq.wrapping_add(1);
@@ -360,9 +373,17 @@ impl GopRingBuffer {
             }
         }
 
-        // Pure-RAM slab mode (or fallback if temp disk write failed): single contiguous allocation.
+        // Reclaim spare capacity only on extreme over-allocation (>50% slack, e.g. after a
+        // sudden scene/bitrate drop); steady-state pre-sized GOPs move into Arc with zero copy.
+        if raw_bytes.capacity() > byte_len.saturating_add(byte_len / 2)
+            && raw_bytes.capacity() > MIN_GOP_BYTES_CAP
+        {
+            raw_bytes.shrink_to_fit();
+        }
+
+        // Pure-RAM slab mode (or fallback if temp disk write failed): zero-copy move into Arc.
         back.storage = GopStorage::RamSlab {
-            slab: Arc::from(raw_bytes),
+            slab: Arc::new(raw_bytes),
             entries: entries_arc,
         };
     }
@@ -378,25 +399,46 @@ impl GopRingBuffer {
 
         if packet.is_keyframe {
             self.seal_back_gop();
-            let mut bytes = Vec::with_capacity(pkt_bytes.max(64 * 1024));
+            let target_bytes_cap = if self.last_sealed_gop_bytes > 0 {
+                // Pre-size from the previous sealed GOP (+6.25% headroom for VBR jitter),
+                // clamped to `[64 KiB, max_bytes]`, eliminating mid-GOP realloc doublings.
+                self.last_sealed_gop_bytes
+                    .saturating_add(self.last_sealed_gop_bytes / 16)
+                    .clamp(MIN_GOP_BYTES_CAP, self.max_bytes)
+                    .max(pkt_bytes)
+            } else {
+                pkt_bytes.max(MIN_GOP_BYTES_CAP)
+            };
+            let target_entries_cap = if self.last_sealed_gop_entries > 0 {
+                self.last_sealed_gop_entries
+                    .saturating_add(self.last_sealed_gop_entries / 16)
+                    .clamp(MIN_GOP_ENTRIES_CAP, MAX_GOP_ENTRIES_CAP)
+            } else {
+                MIN_GOP_ENTRIES_CAP
+            };
+            let (mut bytes, mut entries) = self
+                .take_recyclable_gop_buffers(pkt_end, pkt_bytes, target_bytes_cap)
+                .unwrap_or_else(|| {
+                    (
+                        Vec::with_capacity(target_bytes_cap),
+                        Vec::with_capacity(target_entries_cap),
+                    )
+                });
             bytes.extend_from_slice(&packet.data);
-            let entry = PacketIndexEntry {
+            entries.push(PacketIndexEntry {
                 pts_hns: packet.pts_hns,
                 dts_hns: packet.dts_hns,
                 duration_hns: packet.duration_hns,
                 is_keyframe: true,
                 offset: 0,
                 len: pkt_len_u32,
-            };
+            });
             self.gops.push_back(GopSegment {
                 start_pts_hns: packet.pts_hns,
                 end_pts_hns: pkt_end,
                 byte_len: pkt_bytes,
                 packet_count: 1,
-                storage: GopStorage::Building {
-                    bytes,
-                    entries: vec![entry],
-                },
+                storage: GopStorage::Building { bytes, entries },
             });
             self.total_bytes += pkt_bytes;
             self.ram_bytes += pkt_bytes;
@@ -423,6 +465,65 @@ impl GopRingBuffer {
             self.total_bytes += pkt_bytes;
             self.ram_bytes += pkt_bytes;
             self.evict_old_gops();
+        }
+    }
+
+    /// When pushing an incoming keyframe will evict the oldest `RamSlab` GOP (and no live
+    /// `GopClipSnapshot` still references it), pop it now and immediately reuse its committed
+    /// backing `Vec`s — avoiding paired `VirtualFree` + `VirtualAlloc` + OS page faults on
+    /// steady-state GOP rollovers with zero extra retained RAM.
+    fn take_recyclable_gop_buffers(
+        &mut self,
+        incoming_end: QpcTimestamp,
+        incoming_bytes: usize,
+        target_bytes_cap: usize,
+    ) -> Option<(Vec<u8>, Vec<PacketIndexEntry>)> {
+        if self.spool_dir.is_some() || self.gops.len() < 2 {
+            return None;
+        }
+        let first_start = self.gops.front()?.start_pts_hns.as_hns();
+        let second_start = self.gops.get(1)?.start_pts_hns.as_hns();
+        let projected_span = incoming_end.as_hns().saturating_sub(first_start).max(0);
+        let second_covers = incoming_end.as_hns().saturating_sub(second_start) >= self.lookback_hns;
+        let span_exceeded =
+            projected_span > (self.lookback_hns + self.gop_margin_hns) && second_covers;
+        let bytes_exceeded = self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes;
+        if !span_exceeded && !bytes_exceeded {
+            return None;
+        }
+        let min_ok_cap = self.last_sealed_gop_bytes.max(incoming_bytes);
+        let max_ok_cap = target_bytes_cap
+            .saturating_add(target_bytes_cap / 2)
+            .max(MIN_GOP_BYTES_CAP);
+        let can_recycle = match &self.gops.front()?.storage {
+            GopStorage::RamSlab { slab, .. } => {
+                Arc::strong_count(slab) == 1
+                    && slab.capacity() >= min_ok_cap
+                    && slab.capacity() <= max_ok_cap
+            }
+            _ => false,
+        };
+        if !can_recycle {
+            return None;
+        }
+        let old = self.gops.pop_front()?;
+        self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
+        self.ram_bytes = self.ram_bytes.saturating_sub(old.byte_len);
+        self.evicted_gops += 1;
+        match old.storage {
+            GopStorage::RamSlab { slab, entries } => {
+                let mut bytes = Arc::try_unwrap(slab).ok()?;
+                bytes.clear();
+                let entries = match Arc::try_unwrap(entries) {
+                    Ok(mut v) => {
+                        v.clear();
+                        v
+                    }
+                    Err(_) => Vec::new(),
+                };
+                Some((bytes, entries))
+            }
+            _ => None,
         }
     }
 
@@ -520,8 +621,8 @@ impl GopRingBuffer {
             match &gop.storage {
                 GopStorage::Building { bytes, entries } => {
                     chunks.push(SnapshotChunk::Ram {
-                        slab: Arc::from(bytes.as_slice()),
-                        entries: Arc::from(entries.as_slice()),
+                        slab: Arc::new(bytes.clone()),
+                        entries: Arc::new(entries.clone()),
                     });
                 }
                 GopStorage::RamSlab { slab, entries } => {
@@ -1104,5 +1205,157 @@ mod tests {
             });
         }
         assert!(ring.total_bytes() <= cap);
+    }
+
+    #[test]
+    fn ram_only_seal_is_zero_copy_presizes_next_gop_and_preserves_snapshots_across_eviction() {
+        let mut ring = GopRingBuffer::new(15, 2, 64 * 1024 * 1024);
+
+        // Build GOP 0 (~1 MiB across 10 packets).
+        ring.push(mk_pkt(0, 0, true, 200_000));
+        for f in 1..10_i64 {
+            ring.push(mk_pkt(0, f, false, 100_000));
+        }
+        let building_ptr_gop0 = match &ring.gops.back().unwrap().storage {
+            GopStorage::Building { bytes, .. } => bytes.as_ptr(),
+            other => panic!("expected Building storage, got {other:?}"),
+        };
+
+        // Pushing GOP 1 keyframe seals GOP 0 zero-copy (exact same backing buffer pointer)
+        // and pre-sizes GOP 1 from GOP 0's byte length + headroom.
+        ring.push(mk_pkt(2, 0, true, 200_000));
+        let sealed_ptr_gop0 = match &ring.gops[0].storage {
+            GopStorage::RamSlab { slab, .. } => slab.as_ptr(),
+            other => panic!("expected RamSlab after seal, got {other:?}"),
+        };
+        assert_eq!(
+            sealed_ptr_gop0, building_ptr_gop0,
+            "RamSlab seal must move the Vec buffer without copying"
+        );
+
+        let gop1_initial_cap = match &ring.gops[1].storage {
+            GopStorage::Building { bytes, .. } => bytes.capacity(),
+            other => panic!("expected Building for GOP 1, got {other:?}"),
+        };
+        assert!(
+            gop1_initial_cap >= 1_100_000,
+            "expected GOP 1 pre-sized from GOP 0 (~1.1 MB), got {gop1_initial_cap}"
+        );
+        let gop1_initial_ptr = match &ring.gops[1].storage {
+            GopStorage::Building { bytes, .. } => bytes.as_ptr(),
+            other => panic!("expected Building for GOP 1, got {other:?}"),
+        };
+
+        // Fill GOP 1 with identical size — must NOT reallocate at all.
+        for f in 1..10_i64 {
+            ring.push(mk_pkt(2, f, false, 100_000));
+        }
+        let gop1_final_ptr = match &ring.gops[1].storage {
+            GopStorage::Building { bytes, .. } => bytes.as_ptr(),
+            other => panic!("expected Building for GOP 1, got {other:?}"),
+        };
+        assert_eq!(
+            gop1_final_ptr, gop1_initial_ptr,
+            "pre-sized GOP 1 should incur zero reallocs during P-frames"
+        );
+
+        // Take a lazy snapshot, push enough GOPs to trigger eviction, and verify both
+        // streaming (`try_for_each_packet`) and `materialize()` remain intact.
+        let snap = ring.snapshot_window_lazy(QpcTimestamp::from_hns(3 * HNS_PER_SECOND), 10);
+        for sec in (4..30_i64).step_by(2) {
+            ring.push(mk_pkt(sec, 0, true, 200_000));
+            for f in 1..10_i64 {
+                ring.push(mk_pkt(sec, f, false, 100_000));
+            }
+        }
+        assert!(ring.evicted_gops() > 0);
+
+        let mut streamed_count = 0_usize;
+        let mut streamed_bytes = 0_usize;
+        snap.try_for_each_packet::<io::Error>(|_meta, payload| {
+            streamed_count += 1;
+            streamed_bytes += payload.len();
+            Ok(())
+        })
+        .expect("stream snapshot after eviction");
+        let materialized = snap.materialize().expect("materialize snapshot");
+        assert_eq!(streamed_count, 20);
+        assert_eq!(materialized.len(), 20);
+        assert_eq!(streamed_bytes, 2 * 1_100_000);
+        assert!(materialized[0].is_keyframe);
+        assert_eq!(materialized[0].data[0], 0x65);
+        assert_eq!(materialized[1].data[0], 0x41);
+    }
+
+    #[test]
+    fn ram_only_seal_reclaims_extreme_over_allocation_after_bitrate_drop() {
+        let mut ring = GopRingBuffer::new(30, 2, 64 * 1024 * 1024);
+        // Large 4 MiB GOP sets high pre-size hint for next GOP.
+        ring.push(mk_pkt(0, 0, true, 4 * 1024 * 1024));
+        // Tiny 128 KiB GOP follows (e.g., static menu screen).
+        ring.push(mk_pkt(2, 0, true, 128 * 1024));
+        // Seal the tiny GOP with a new keyframe.
+        ring.push(mk_pkt(4, 0, true, 128 * 1024));
+
+        let sealed_cap = match &ring.gops[1].storage {
+            GopStorage::RamSlab { slab, .. } => slab.capacity(),
+            other => panic!("expected RamSlab, got {other:?}"),
+        };
+        assert!(
+            sealed_cap <= 256 * 1024,
+            "extreme over-allocation should be shrunk on seal, got cap={sealed_cap}"
+        );
+    }
+
+    #[test]
+    fn ram_only_eviction_recycles_unshared_slab_and_protects_snapshotted_slab() {
+        let mut ring = GopRingBuffer::new(4, 2, 32 * 1024 * 1024);
+        // Fill past 4s lookback + 4s margin (2s GOPs -> 5 GOPs = 10s).
+        for sec in (0..10_i64).step_by(2) {
+            ring.push(mk_pkt(sec, 0, true, 128 * 1024));
+            ring.push(mk_pkt(sec, 1, false, 128 * 1024));
+        }
+
+        // Unshared oldest RamSlab should be recycled directly into the next Building GOP.
+        let oldest_unshared_ptr = match &ring.gops.front().unwrap().storage {
+            GopStorage::RamSlab { slab, .. } => slab.as_ptr(),
+            other => panic!("expected RamSlab at front, got {other:?}"),
+        };
+        ring.push(mk_pkt(10, 0, true, 128 * 1024));
+        let recycled_ptr = match &ring.gops.back().unwrap().storage {
+            GopStorage::Building { bytes, .. } => bytes.as_ptr(),
+            other => panic!("expected Building at back, got {other:?}"),
+        };
+        assert_eq!(
+            recycled_ptr, oldest_unshared_ptr,
+            "evicted unshared RamSlab should be recycled directly into next GOP"
+        );
+        ring.push(mk_pkt(10, 1, false, 128 * 1024));
+
+        // Now hold a snapshot referencing the current oldest RamSlab.
+        let protected_ptr = match &ring.gops.front().unwrap().storage {
+            GopStorage::RamSlab { slab, .. } => slab.as_ptr(),
+            other => panic!("expected RamSlab at front, got {other:?}"),
+        };
+        let snap = ring.snapshot_window_lazy(QpcTimestamp::from_hns(11 * HNS_PER_SECOND), 20);
+        // Push next keyframe with distinct payload bytes to force eviction of the snapshotted GOP.
+        let mut distinct_pkt = mk_pkt(12, 0, true, 128 * 1024);
+        distinct_pkt.data = Arc::from(vec![0x7E; 128 * 1024]);
+        ring.push(distinct_pkt);
+        let new_gop_ptr = match &ring.gops.back().unwrap().storage {
+            GopStorage::Building { bytes, .. } => bytes.as_ptr(),
+            other => panic!("expected Building at back, got {other:?}"),
+        };
+        assert_ne!(
+            new_gop_ptr, protected_ptr,
+            "snapshotted RamSlab must NOT be recycled while a snapshot holds an Arc ref"
+        );
+        let pkts = snap
+            .materialize()
+            .expect("materialize snapshotted GOP after eviction");
+        assert_eq!(
+            pkts[0].data[0], 0x65,
+            "snapshotted bytes must remain intact"
+        );
     }
 }

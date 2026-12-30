@@ -131,14 +131,31 @@ impl<T: GpuFrameTap> CaptureSessionGuard<T> {
         }
     }
 
+    /// Snapshot the full bounded pacing summary without stopping capture, reusing `scratch`
+    /// and computing percentiles outside the `FrameArrived` mutex.
+    #[must_use]
+    pub fn live_summary_with_scratch(&self, scratch: &mut Vec<f64>) -> CaptureSummary {
+        let elapsed_secs = self.started_at.elapsed().as_secs_f64();
+        // Reserve before locking so no heap allocation happens inside the WGC callback mutex.
+        if scratch.capacity() < CaptureStats::MAX_RETAINED_INTERVALS {
+            scratch.reserve(CaptureStats::MAX_RETAINED_INTERVALS - scratch.len());
+        }
+        let snapshot = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.stats.snapshot_into(scratch)
+        };
+        snapshot.summarize(elapsed_secs, scratch)
+    }
+
     /// Snapshot the full bounded pacing summary without stopping capture.
+    /// Copies interval samples under the lock and computes percentiles outside the mutex.
     #[must_use]
     pub fn live_summary(&self) -> CaptureSummary {
-        let elapsed_secs = self.started_at.elapsed().as_secs_f64();
-        match self.state.lock() {
-            Ok(guard) => guard.stats.summarize(elapsed_secs),
-            Err(poisoned) => poisoned.into_inner().stats.summarize(elapsed_secs),
-        }
+        let mut scratch = Vec::with_capacity(CaptureStats::MAX_RETAINED_INTERVALS);
+        self.live_summary_with_scratch(&mut scratch)
     }
 
     /// Stop capture cleanly, close WinRT handles, and return the aggregated summary.

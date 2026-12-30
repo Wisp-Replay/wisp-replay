@@ -24,10 +24,10 @@ use replay_capture::{
 use replay_core::{
     AppConfig, AudioCodecConfig, AudioMixParams, AudioProfilePreset, AudioRingBuffer,
     AudioTrackCategory, AudioTrackMode, AvailableCodecs, BookmarkEntry, BookmarkRing,
-    BufferStorageMode, CaptureManifest, CaptureTarget, CategoryManifestEntry, CategoryPolicy,
-    ClipBookmark, ClipEventMeta, Cs2GsiStatus, DEFAULT_TOAST_DURATION_MS, ENGINE_COMMAND_QUEUE_CAP,
-    EncodedAudioPacket, EncodedVideoPacket, EngineCommand, EngineHandle, EngineState, EngineStatus,
-    GopRingBuffer, HNS_PER_SECOND, LibraryMetadata, MIXER_CHANNEL_COUNT,
+    BufferStorageMode, CaptureManifest, CaptureStats, CaptureTarget, CategoryManifestEntry,
+    CategoryPolicy, ClipBookmark, ClipEventMeta, Cs2GsiStatus, DEFAULT_TOAST_DURATION_MS,
+    ENGINE_COMMAND_QUEUE_CAP, EncodedAudioPacket, EncodedVideoPacket, EngineCommand, EngineHandle,
+    EngineState, EngineStatus, GopRingBuffer, HNS_PER_SECOND, LibraryMetadata, MIXER_CHANNEL_COUNT,
     MaintenanceShutdownResponse, MicInputMode, PendingTriggerQueue, ProcessKey, QpcTimestamp,
     RemoteControlEffect, RemoteControlStatus, ReplayTrigger, RuntimeBackendCapabilities,
     RuntimePerformanceCounters, SUBMIX_BUS_COUNT, SavedClipInfo, SavedScreenshotInfo,
@@ -446,6 +446,28 @@ struct TimingWindow {
     max_count: usize,
 }
 
+fn percentiles_p95_p99_u64(scratch: &mut [u64]) -> (u64, u64) {
+    let n = scratch.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let p95_idx = ((n as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let p99_idx = ((n as f64 * 0.99).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let (_, p95_ref, right) = scratch.select_nth_unstable(p95_idx);
+    let p95 = *p95_ref;
+    let p99 = if p99_idx == p95_idx {
+        p95
+    } else {
+        let (_, p99_ref, _) = right.select_nth_unstable(p99_idx - p95_idx - 1);
+        *p99_ref
+    };
+    (p95, p99)
+}
+
 impl TimingWindow {
     fn observe(&mut self, elapsed: Duration) {
         let sample_us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
@@ -475,25 +497,24 @@ impl TimingWindow {
         }
     }
 
-    fn summary(&self) -> (u64, u64, u64, u64, u64) {
+    fn summary_with_scratch(&self, scratch: &mut Vec<u64>) -> (u64, u64, u64, u64, u64) {
         if self.samples_us.is_empty() {
             return (0, 0, 0, 0, 0);
         }
-        let mut sorted: Vec<u64> = self.samples_us.iter().copied().collect();
-        sorted.sort_unstable();
-        let p95_idx = ((sorted.len() as f64 * 0.95).ceil() as usize)
-            .saturating_sub(1)
-            .min(sorted.len() - 1);
-        let p99_idx = ((sorted.len() as f64 * 0.99).ceil() as usize)
-            .saturating_sub(1)
-            .min(sorted.len() - 1);
-        (
-            sorted.len() as u64,
-            self.sum_us / sorted.len() as u64,
-            sorted[p95_idx],
-            sorted[p99_idx],
-            self.max_us,
-        )
+        scratch.clear();
+        let (front, back) = self.samples_us.as_slices();
+        scratch.reserve(front.len() + back.len());
+        scratch.extend_from_slice(front);
+        scratch.extend_from_slice(back);
+        let (p95, p99) = percentiles_p95_p99_u64(scratch);
+        let count = scratch.len() as u64;
+        (count, self.sum_us / count, p95, p99, self.max_us)
+    }
+
+    #[cfg(test)]
+    fn summary(&self) -> (u64, u64, u64, u64, u64) {
+        let mut scratch = Vec::with_capacity(self.samples_us.len());
+        self.summary_with_scratch(&mut scratch)
     }
 }
 
@@ -503,33 +524,35 @@ struct PipelinePerformance {
     frame_step: TimingWindow,
     conversion: TimingWindow,
     encoder: TimingWindow,
+    scratch: Vec<u64>,
 }
 
 impl PipelinePerformance {
     fn new(direct_bgra_active: bool) -> Self {
         Self {
             direct_bgra_active,
+            scratch: Vec::with_capacity(PERF_WINDOW_SAMPLES),
             ..Self::default()
         }
     }
 
-    fn write_to(&self, out: &mut RuntimePerformanceCounters) {
+    fn write_to(&mut self, out: &mut RuntimePerformanceCounters) {
         out.direct_bgra_active = self.direct_bgra_active;
-        let (count, avg, p95, p99, max) = self.frame_step.summary();
+        let (count, avg, p95, p99, max) = self.frame_step.summary_with_scratch(&mut self.scratch);
         out.frame_step_samples = count;
         out.frame_step_avg_us = avg;
         out.frame_step_p95_us = p95;
         out.frame_step_p99_us = p99;
         out.frame_step_max_us = max;
 
-        let (count, avg, p95, p99, max) = self.conversion.summary();
+        let (count, avg, p95, p99, max) = self.conversion.summary_with_scratch(&mut self.scratch);
         out.conversion_samples = count;
         out.conversion_avg_us = avg;
         out.conversion_p95_us = p95;
         out.conversion_p99_us = p99;
         out.conversion_max_us = max;
 
-        let (count, avg, p95, p99, max) = self.encoder.summary();
+        let (count, avg, p95, p99, max) = self.encoder.summary_with_scratch(&mut self.scratch);
         out.encoder_samples = count;
         out.encoder_avg_us = avg;
         out.encoder_p95_us = p95;
@@ -576,6 +599,7 @@ struct ActivePipeline {
     telemetry: ProcessTelemetry,
     backend_capabilities: RuntimeBackendCapabilities,
     performance: PipelinePerformance,
+    capture_summary_scratch: Vec<f64>,
     capture_size: (u32, u32),
     last_observed_tex_size: (u32, u32),
     last_observed_meta_size: (u32, u32),
@@ -891,6 +915,7 @@ impl ActivePipeline {
             telemetry,
             backend_capabilities,
             performance: PipelinePerformance::new(direct_bgra_active),
+            capture_summary_scratch: Vec::with_capacity(CaptureStats::MAX_RETAINED_INTERVALS),
             capture_size: (cap_w, cap_h),
             last_observed_tex_size: (cap_w, cap_h),
             last_observed_meta_size: (cap_w, cap_h),
@@ -4673,16 +4698,20 @@ fn run_engine_supervisor(
                             .bookmarks
                             .prune_older_than(now_qpc, cfg.replay.lookback_secs);
                         // Sample heavy OS/DXGI telemetry (`GetProcessMemoryInfo`, `QueryVideoMemoryInfo`,
-                        // `GetProcessTimes`) at 1 Hz instead of 10 Hz — cuts kernel/dxgkrnl calls by 90%!
-                        let snap = if active.last_os_telemetry_update.elapsed()
+                        // `GetProcessTimes`) and recompute 4,096-sample capture/pipeline percentiles at
+                        // 1 Hz instead of 8 Hz, keeping audio VU meters and buffer readouts at 8 Hz.
+                        let slow_telemetry = if active.last_os_telemetry_update.elapsed()
                             >= Duration::from_secs(1)
                         {
                             active.last_os_telemetry_update = Instant::now();
-                            active.telemetry.sample(active.d3d11.adapter3()).ok()
+                            let os_snap = active.telemetry.sample(active.d3d11.adapter3()).ok();
+                            let capture_summary = active
+                                .capture_session
+                                .live_summary_with_scratch(&mut active.capture_summary_scratch);
+                            Some((os_snap, capture_summary))
                         } else {
                             None
                         };
-                        let capture_summary = active.capture_session.live_summary();
                         let sys_audio_bytes = active
                             .audio_ring
                             .as_ref()
@@ -4750,22 +4779,31 @@ fn run_engine_supervisor(
                         st.buffer_evicted_gops = active.video_ring.evicted_gops();
                         st.effective_bitrate_mbps = active.video_ring.effective_bitrate_mbps();
                         st.active_bookmarks = active.bookmarks.len();
-                        st.dropped_frames = active.dropped_frames + capture_summary.dropped_frames;
-                        let performance = &mut st.runtime_telemetry.performance;
-                        performance.capture_arrived_frames = capture_summary.arrived_frames;
-                        performance.capture_accepted_frames = capture_summary.accepted_frames;
-                        performance.capture_paced_skipped_frames =
-                            capture_summary.paced_skipped_frames;
-                        performance.capture_dropped_frames = capture_summary.dropped_frames;
-                        performance.capture_non_monotonic_frames =
-                            capture_summary.non_monotonic_frames;
-                        performance.capture_recreate_count = capture_summary.recreate_count;
-                        performance.capture_avg_fps = capture_summary.avg_fps;
-                        performance.capture_interval_avg_ms = capture_summary.interval_avg_ms;
-                        performance.capture_interval_p95_ms = capture_summary.interval_p95_ms;
-                        performance.capture_interval_p99_ms = capture_summary.interval_p99_ms;
-                        performance.capture_interval_max_ms = capture_summary.interval_max_ms;
-                        active.performance.write_to(performance);
+                        if let Some((os_snap, capture_summary)) = slow_telemetry {
+                            let performance = &mut st.runtime_telemetry.performance;
+                            performance.capture_arrived_frames = capture_summary.arrived_frames;
+                            performance.capture_accepted_frames = capture_summary.accepted_frames;
+                            performance.capture_paced_skipped_frames =
+                                capture_summary.paced_skipped_frames;
+                            performance.capture_dropped_frames = capture_summary.dropped_frames;
+                            performance.capture_non_monotonic_frames =
+                                capture_summary.non_monotonic_frames;
+                            performance.capture_recreate_count = capture_summary.recreate_count;
+                            performance.capture_avg_fps = capture_summary.avg_fps;
+                            performance.capture_interval_avg_ms = capture_summary.interval_avg_ms;
+                            performance.capture_interval_p95_ms = capture_summary.interval_p95_ms;
+                            performance.capture_interval_p99_ms = capture_summary.interval_p99_ms;
+                            performance.capture_interval_max_ms = capture_summary.interval_max_ms;
+                            active.performance.write_to(performance);
+                            if let Some(s) = os_snap {
+                                st.cpu_pct = s.cpu_pct;
+                                st.ram_mb = s.ram_mb;
+                                st.vram_mb = s.vram_mb;
+                                st.idle_disk_write_bps = s.disk_write_bps;
+                            }
+                        }
+                        st.dropped_frames = active.dropped_frames
+                            + st.runtime_telemetry.performance.capture_dropped_frames;
                         st.system_audio_db = if sys_db > st.system_audio_db {
                             sys_db
                         } else {
@@ -4827,12 +4865,6 @@ fn run_engine_supervisor(
                             st.runtime_telemetry.loopback_restarts_recovered =
                                 lt.restarts_recovered;
                             st.runtime_telemetry.loopback_max_recovery_ms = lt.max_recovery_ms;
-                        }
-                        if let Some(s) = snap {
-                            st.cpu_pct = s.cpu_pct;
-                            st.ram_mb = s.ram_mb;
-                            st.vram_mb = s.vram_mb;
-                            st.idle_disk_write_bps = s.disk_write_bps;
                         }
                     }
                 }
@@ -5617,6 +5649,56 @@ mod tests {
             window.summary(),
             (PERF_WINDOW_SAMPLES as u64, 100, 100, 100, 100)
         );
+    }
+
+    #[test]
+    fn timing_window_select_nth_matches_reference_sort_across_edge_cases() {
+        let reference = |samples: &[u64]| -> (u64, u64) {
+            if samples.is_empty() {
+                return (0, 0);
+            }
+            let mut sorted = samples.to_vec();
+            sorted.sort_unstable();
+            let p95_idx = ((sorted.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(sorted.len() - 1);
+            let p99_idx = ((sorted.len() as f64 * 0.99).ceil() as usize)
+                .saturating_sub(1)
+                .min(sorted.len() - 1);
+            (sorted[p95_idx], sorted[p99_idx])
+        };
+
+        let mut full_4096 = Vec::with_capacity(PERF_WINDOW_SAMPLES);
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        for i in 0..PERF_WINDOW_SAMPLES {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            full_4096.push(100 + (state % 4_000) + if i % 89 == 0 { 25_000 } else { 0 });
+        }
+
+        let cases: Vec<Vec<u64>> = vec![
+            vec![],
+            vec![42],
+            vec![900, 100],
+            vec![100, 900],
+            vec![500; 30],
+            vec![90, 10, 50, 50, 20, 80, 30, 120, 40, 60],
+            full_4096,
+        ];
+
+        let mut scratch = Vec::with_capacity(PERF_WINDOW_SAMPLES);
+        for case in cases {
+            let mut window = TimingWindow::default();
+            for &sample in &case {
+                window.observe(Duration::from_micros(sample));
+            }
+            let (expected_p95, expected_p99) = reference(&case);
+            let (count, _, p95, p99, _) = window.summary_with_scratch(&mut scratch);
+            assert_eq!(count as usize, case.len());
+            assert_eq!(p95, expected_p95, "p95 mismatch for len={}", case.len());
+            assert_eq!(p99, expected_p99, "p99 mismatch for len={}", case.len());
+        }
     }
 
     #[test]

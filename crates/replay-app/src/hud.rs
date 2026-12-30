@@ -599,7 +599,11 @@ fn paint_hud(hwnd: HWND) {
     };
     let status = shared.handle.status();
     let cfg = shared.handle.config();
-    let is_replay_live = status.replay_buffering;
+    let is_replay_armed = status.replay_buffering;
+    let is_waiting_target = matches!(status.state, EngineState::WaitingForTarget(_));
+    let is_error_state = matches!(status.state, EngineState::Error(_));
+    let is_replay_live =
+        is_replay_armed && matches!(status.state, EngineState::Running | EngineState::Starting);
     let is_recording = status.is_recording;
     let save_enabled = matches!(status.state, EngineState::Running) && status.replay_buffering;
     let mark_enabled = matches!(status.state, EngineState::Running);
@@ -718,45 +722,46 @@ fn paint_hud(hwnd: HWND) {
                 right: st.r_live.right + off_w,
                 bottom: row1_bot - sc(1.0),
             };
+            let (live_bg, live_bd, live_fg, live_lbl) = if is_replay_live {
+                (
+                    rgb(12, 46, 28),
+                    rgb(34, 197, 94),
+                    rgb(52, 211, 153),
+                    "● LIVE",
+                )
+            } else if is_replay_armed && is_waiting_target {
+                (rgb(52, 34, 8), rgb(217, 119, 6), rgb(251, 191, 36), "WAIT")
+            } else if is_replay_armed && is_error_state {
+                (rgb(54, 16, 22), rgb(220, 38, 38), rgb(252, 165, 165), "ERR")
+            } else if st.hover == HudHit::LiveBtn {
+                (
+                    rgb(24, 24, 34),
+                    rgb(38, 38, 50),
+                    rgb(126, 126, 146),
+                    "● LIVE",
+                )
+            } else {
+                (rgb(9, 9, 11), rgb(38, 38, 50), rgb(126, 126, 146), "● LIVE")
+            };
             draw_button(
-                mem_dc,
-                st.r_live,
-                if is_replay_live {
-                    rgb(12, 46, 28)
-                } else if st.hover == HudHit::LiveBtn {
-                    rgb(24, 24, 34)
-                } else {
-                    rgb(9, 9, 11)
-                },
-                if is_replay_live {
-                    rgb(34, 197, 94)
-                } else {
-                    rgb(38, 38, 50)
-                },
-                if is_replay_live {
-                    rgb(52, 211, 153)
-                } else {
-                    rgb(126, 126, 146)
-                },
-                f_mono_btn,
-                "● LIVE",
+                mem_dc, st.r_live, live_bg, live_bd, live_fg, f_mono_btn, live_lbl,
             );
             draw_button(
                 mem_dc,
                 st.r_off,
-                if !is_replay_live {
+                if !is_replay_armed {
                     rgb(54, 16, 22)
                 } else if st.hover == HudHit::OffBtn {
                     rgb(24, 24, 34)
                 } else {
                     rgb(9, 9, 11)
                 },
-                if !is_replay_live {
+                if !is_replay_armed {
                     rgb(220, 38, 38)
                 } else {
                     rgb(38, 38, 50)
                 },
-                if !is_replay_live {
+                if !is_replay_armed {
                     rgb(252, 165, 165)
                 } else {
                     rgb(126, 126, 146)
@@ -1229,34 +1234,44 @@ fn paint_hud(hwnd: HWND) {
             }
 
             tx += sc(8.0);
-            let rec_prefix = if is_recording {
-                let rec_mb = status.recording_bytes as f64 / (1024.0 * 1024.0);
-                format!(
-                    "● REC {} ({:.1}M) · ",
-                    format_rec_duration(status.recording_elapsed_secs),
-                    rec_mb
-                )
-            } else {
-                String::new()
+            let (stats_col, stats_str) = match &status.state {
+                EngineState::WaitingForTarget(target) => (
+                    rgb(251, 191, 36),
+                    format!("Waiting for {target} — open app or switch source"),
+                ),
+                EngineState::Error(err) => (rgb(252, 165, 165), format!("Capture error: {err}")),
+                _ => {
+                    let rec_prefix = if is_recording {
+                        let rec_mb = status.recording_bytes as f64 / (1024.0 * 1024.0);
+                        format!(
+                            "● REC {} ({:.1}M) · ",
+                            format_rec_duration(status.recording_elapsed_secs),
+                            rec_mb
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let mut s = format!(
+                        "{rec_prefix}{} · CPU {:.1}% · RAM {:.0}M · VRAM {:.0}M · BUF {:.1}M",
+                        status.active_codec.label(),
+                        status.cpu_pct,
+                        status.ram_mb,
+                        status.vram_mb,
+                        status.buffer_mb,
+                    );
+                    if status.dropped_frames > 0 {
+                        s.push_str(&format!(" · {} DROPS", status.dropped_frames));
+                    }
+                    (rgb(180, 180, 196), s)
+                }
             };
-            let mut stats_str = format!(
-                "{rec_prefix}{} · CPU {:.1}% · RAM {:.0}M · VRAM {:.0}M · BUF {:.1}M",
-                status.active_codec.label(),
-                status.cpu_pct,
-                status.ram_mb,
-                status.vram_mb,
-                status.buffer_mb,
-            );
-            if status.dropped_frames > 0 {
-                stats_str.push_str(&format!(" · {} DROPS", status.dropped_frames));
-            }
             SelectObject(mem_dc, f_mono_sm.into());
-            SetTextColor(mem_dc, rgb(180, 180, 196));
+            SetTextColor(mem_dc, stats_col);
             let mut s_txt = to_wide_slice(&stats_str);
             let mut s_rect = RECT {
                 left: tx,
                 top: row2_top,
-                right: w - sc(250.0),
+                right: w - sc(296.0),
                 bottom: row2_bot,
             };
             DrawTextW(
@@ -1311,9 +1326,12 @@ fn paint_hud(hwnd: HWND) {
             SelectObject(mem_dc, old_f);
         });
 
-        // Outer architectural border (crimson when recording, indigo when live, hairline grid when stopped)
-        let border_col = if is_recording {
+        // Outer architectural border (crimson when recording/error, amber when waiting for window,
+        // indigo when live, hairline grid when stopped)
+        let border_col = if is_recording || (is_replay_armed && is_error_state) {
             rgb(220, 38, 38)
+        } else if is_replay_armed && is_waiting_target {
+            rgb(217, 119, 6)
         } else if is_replay_live {
             rgb(112, 116, 255)
         } else {

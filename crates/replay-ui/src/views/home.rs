@@ -52,6 +52,9 @@ impl ControlApp {
                         EngineState::Starting => {
                             "Starting hardware capture pipeline...".to_string()
                         }
+                        EngineState::WaitingForTarget(target) => {
+                            format!("Waiting for {target} to open")
+                        }
                         EngineState::Stopped => {
                             "Wisp is OFF — click LIVE for Instant Replay or ● REC to record"
                                 .to_string()
@@ -62,11 +65,16 @@ impl ControlApp {
                         RichText::new(headline)
                             .font(FontId::proportional(14.0))
                             .strong()
-                            .color(if matches!(status.state, EngineState::Error(_)) {
-                                AMBER
-                            } else {
-                                TEXT_WHITE
-                            }),
+                            .color(
+                                if matches!(
+                                    status.state,
+                                    EngineState::Error(_) | EngineState::WaitingForTarget(_)
+                                ) {
+                                    AMBER
+                                } else {
+                                    TEXT_WHITE
+                                },
+                            ),
                     );
                 },
                 |ui| {
@@ -95,6 +103,46 @@ impl ControlApp {
                     });
                 },
             );
+
+            if let EngineState::WaitingForTarget(ref target) = status.state {
+                ui.add_space(10.0);
+                let mut switch_to_primary = false;
+                Frame::NONE
+                    .fill(AMBER_BG)
+                    .stroke(Stroke::new(1.0_f32, AMBER_BORDER))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        split_setting_row(
+                            ui,
+                            166.0,
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Capture is set to {target}. Open that app to auto-attach, or switch back to Main monitor."
+                                    ))
+                                    .font(FontId::monospace(10.5))
+                                    .color(AMBER),
+                                );
+                            },
+                            |ui| {
+                                if sharp_button(
+                                    ui,
+                                    "Switch to Main monitor",
+                                    false,
+                                    vec2(158.0, 24.0),
+                                )
+                                .clicked()
+                                {
+                                    switch_to_primary = true;
+                                }
+                            },
+                        );
+                    });
+                if switch_to_primary {
+                    self.switch_target_to_primary_monitor();
+                }
+            }
 
             if status.is_recording {
                 ui.add_space(10.0);
@@ -323,6 +371,8 @@ impl ControlApp {
                     "Replay LIVE + Recording"
                 } else if status.is_recording {
                     "Continuous Recording"
+                } else if matches!(status.state, EngineState::WaitingForTarget(_)) {
+                    "Waiting for window"
                 } else if is_running {
                     "Buffering live"
                 } else {
@@ -330,6 +380,8 @@ impl ControlApp {
                 },
                 if status.is_recording {
                     RED
+                } else if matches!(status.state, EngineState::WaitingForTarget(_)) {
+                    AMBER
                 } else if is_running {
                     EMERALD
                 } else {
@@ -626,6 +678,7 @@ impl ControlApp {
                     }
                     EngineState::Running => (CRIMSON, CRIMSON_BG, CRIMSON_BORDER, "OFF"),
                     EngineState::Starting => (AMBER, AMBER_BG, AMBER_BORDER, "INIT"),
+                    EngineState::WaitingForTarget(_) => (AMBER, AMBER_BG, AMBER_BORDER, "WAIT"),
                     EngineState::Stopped => (CRIMSON, CRIMSON_BG, CRIMSON_BORDER, "OFF"),
                     EngineState::Error(_) => (RED, CRIMSON_BG, CRIMSON_BORDER, "ERR"),
                 };

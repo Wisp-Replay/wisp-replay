@@ -181,7 +181,7 @@ pub fn list_monitors_diag_info() -> Vec<MonitorDiagInfo> {
 pub fn list_visible_app_processes() -> Vec<(String, String)> {
     enum_visible_windows(unsafe { GetCurrentProcessId() })
         .into_iter()
-        .map(|w| (w.exe_name, w.title))
+        .map(|w| (w.exe_name.unwrap_or_else(|| "Application".into()), w.title))
         .collect()
 }
 
@@ -245,32 +245,33 @@ pub fn is_process_key_alive(pid: u32, creation_time_100ns: u64) -> bool {
     true
 }
 
-/// Detect the currently captured window process (`WindowTitleContains`) or a borderless/fullscreen
-/// foreground application process (`PrimaryMonitor`/`MonitorIndex`) for automatic `Game` stem
-/// classification in 7-track audio mode. Strictly read-only Win32 calls (zero injection).
+/// Detect the currently captured window process (`WindowTitleContains` / `WindowApp`) or a
+/// borderless/fullscreen foreground application process (`PrimaryMonitor` / `MonitorIndex`) for
+/// automatic `Game` stem classification in 7-track audio mode. Strictly read-only Win32 calls.
 #[must_use]
 pub fn detect_active_game_candidate(target: &CaptureTarget) -> Option<ActiveGameCandidate> {
     let self_pid = unsafe { GetCurrentProcessId() };
     match target {
-        CaptureTarget::WindowTitleContains(needle) => {
-            let needle_lower = needle.trim().to_ascii_lowercase();
-            if needle_lower.is_empty() {
+        CaptureTarget::WindowTitleContains(_) | CaptureTarget::WindowApp { .. } => {
+            let Ok(crate::targets::ResolvedTarget::Window { hwnd, .. }) =
+                crate::targets::resolve_target(target)
+            else {
                 return None;
-            }
-            let win = enum_visible_windows(self_pid)
-                .into_iter()
-                .find(|w| w.title.to_ascii_lowercase().contains(&needle_lower))?;
+            };
             let mut pid = 0_u32;
             unsafe {
-                let _ = GetWindowThreadProcessId(win.hwnd, Some(&mut pid));
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
             if pid == 0 || pid == self_pid {
                 return None;
             }
+            let exe_name = query_process_basename(pid)
+                .or_else(|| target.window_exe_name().map(str::to_string))?
+                .to_ascii_lowercase();
             Some(ActiveGameCandidate {
                 pid,
                 creation_time_100ns: query_process_creation_time_100ns(pid),
-                exe_name: win.exe_name.to_ascii_lowercase(),
+                exe_name,
             })
         }
         CaptureTarget::PrimaryMonitor | CaptureTarget::MonitorIndex(_) => {
@@ -476,7 +477,7 @@ fn capture_screen_rect_thumb(rect: RECT) -> Option<PreviewImage> {
 struct WindowEntry {
     hwnd: HWND,
     title: String,
-    exe_name: String,
+    exe_name: Option<String>,
     rect: RECT,
 }
 
@@ -554,7 +555,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    let exe_name = query_process_basename(pid).unwrap_or_else(|| "Application".into());
+    let exe_name = query_process_basename(pid);
     ctx.entries.push(WindowEntry {
         hwnd,
         title,
@@ -564,7 +565,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-fn query_process_basename(pid: u32) -> Option<String> {
+pub(crate) fn query_process_basename(pid: u32) -> Option<String> {
     // SAFETY: Strictly read-only `PROCESS_QUERY_LIMITED_INFORMATION` metadata query (no memory read).
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = vec![0_u16; 512];
@@ -594,8 +595,15 @@ fn enumerate_window_previews() -> Vec<CaptureSourcePreview> {
             let width = (w.rect.right - w.rect.left).max(1);
             let height = (w.rect.bottom - w.rect.top).max(1);
             let thumbnail = capture_window_thumb(w.hwnd, w.rect);
-            let subtitle = format!("{} · {}x{}", w.exe_name, width, height);
-            let target = CaptureTarget::WindowTitleContains(w.title.clone());
+            let exe_display = w.exe_name.as_deref().unwrap_or("Application");
+            let subtitle = format!("{exe_display} · {width}x{height}");
+            let target = match w.exe_name {
+                Some(exe_name) if !exe_name.trim().is_empty() => CaptureTarget::WindowApp {
+                    exe_name,
+                    title_hint: w.title.clone(),
+                },
+                _ => CaptureTarget::WindowTitleContains(w.title.clone()),
+            };
             CaptureSourcePreview {
                 id: format!("hwnd:{}", w.hwnd.0 as usize),
                 kind: CaptureSourceKind::Application,

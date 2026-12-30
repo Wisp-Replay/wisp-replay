@@ -416,6 +416,22 @@ impl ControlApp {
             });
             ui.add_space(10.0);
 
+            let capture_hint = if let EngineState::WaitingForTarget(ref target) = status.state
+                && !target_changed
+            {
+                format!("Waiting for {target} to open. Reattaches automatically when launched.")
+            } else if let Some(exe) = self.draft.target.window_exe_name() {
+                format!("Reattaches automatically to {exe} if closed and reopened.")
+            } else {
+                "HDR monitors are converted to normal colours automatically.".to_string()
+            };
+            let capture_hint_col =
+                if matches!(status.state, EngineState::WaitingForTarget(_)) && !target_changed {
+                    AMBER
+                } else {
+                    TEXT_LABEL
+                };
+
             // Monitor selector + Discord-style source picker trigger
             split_setting_row(
                 ui,
@@ -423,11 +439,9 @@ impl ControlApp {
                 |ui| {
                     field_label(ui, "MONITOR");
                     ui.label(
-                        RichText::new(
-                            "HDR monitors are converted to normal colours automatically.",
-                        )
-                        .font(FontId::monospace(10.0))
-                        .color(TEXT_LABEL),
+                        RichText::new(&capture_hint)
+                            .font(FontId::monospace(10.0))
+                            .color(capture_hint_col),
                     );
                 },
                 |ui| {
@@ -461,7 +475,7 @@ impl ControlApp {
                                 },
                             )
                         }
-                        CaptureTarget::WindowTitleContains(_) => {
+                        CaptureTarget::WindowTitleContains(_) | CaptureTarget::WindowApp { .. } => {
                             format!("{kind_badge}: {target_label}")
                         }
                     };
@@ -591,8 +605,14 @@ impl ControlApp {
                     }
 
                     if let Some(target) = picked_target {
-                        if let CaptureTarget::WindowTitleContains(ref s) = target {
-                            self.manual_window_filter = s.clone();
+                        match &target {
+                            CaptureTarget::WindowTitleContains(s) => {
+                                self.manual_window_filter = s.clone();
+                            }
+                            CaptureTarget::WindowApp { title_hint, .. } => {
+                                self.manual_window_filter = title_hint.clone();
+                            }
+                            _ => {}
                         }
                         self.draft.target = target;
                     }
@@ -862,6 +882,7 @@ impl ControlApp {
                 self.draft.target = active.target;
                 self.manual_window_filter = match &self.draft.target {
                     CaptureTarget::WindowTitleContains(s) => s.clone(),
+                    CaptureTarget::WindowApp { title_hint, .. } => title_hint.clone(),
                     _ => String::new(),
                 };
             }

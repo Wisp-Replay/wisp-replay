@@ -1045,10 +1045,18 @@ pub enum CaptureTarget {
     MonitorIndex(usize),
     /// First visible top-level window whose title contains this case-insensitive substring.
     WindowTitleContains(String),
+    /// Application window matched resiliently across restarts: prefers `title_hint` within
+    /// `exe_name` and falls back to the best visible top-level window owned by `exe_name` when
+    /// the window title changes between sessions.
+    WindowApp {
+        exe_name: String,
+        #[serde(default)]
+        title_hint: String,
+    },
 }
 
 impl CaptureTarget {
-    /// Parse CLI syntax: `"primary"`, `"monitor:<idx>"`, or `"window:<substr>"`.
+    /// Parse CLI syntax: `"primary"`, `"monitor:<idx>"`, `"window:<substr>"`, or `"app:<exe>"`.
     pub fn parse(raw: &str) -> Result<Self, SettingsError> {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("primary") {
@@ -1068,7 +1076,82 @@ impl CaptureTarget {
             }
             return Ok(Self::WindowTitleContains(needle.to_string()));
         }
+        if let Some(rest) = trimmed.strip_prefix("app:") {
+            let exe = rest.trim();
+            if exe.is_empty() {
+                return Err(SettingsError::InvalidTarget(raw.to_string()));
+            }
+            return Ok(Self::WindowApp {
+                exe_name: exe.to_string(),
+                title_hint: String::new(),
+            });
+        }
         Err(SettingsError::InvalidTarget(raw.to_string()))
+    }
+
+    /// True when this target captures a specific application window rather than a display monitor.
+    #[must_use]
+    pub const fn is_window(&self) -> bool {
+        matches!(self, Self::WindowTitleContains(_) | Self::WindowApp { .. })
+    }
+
+    /// Validate that window target fields are non-empty.
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        match self {
+            Self::PrimaryMonitor | Self::MonitorIndex(_) => Ok(()),
+            Self::WindowTitleContains(needle) => {
+                if needle.trim().is_empty() {
+                    Err(SettingsError::InvalidTarget("window:".into()))
+                } else {
+                    Ok(())
+                }
+            }
+            Self::WindowApp {
+                exe_name,
+                title_hint,
+            } => {
+                if exe_name.trim().is_empty() && title_hint.trim().is_empty() {
+                    Err(SettingsError::InvalidTarget("app:".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Concise human-readable label for status banners, HUD hints, and toasts.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::PrimaryMonitor => "Main monitor".to_string(),
+            Self::MonitorIndex(idx) => format!("Monitor {}", idx + 1),
+            Self::WindowTitleContains(needle) => needle.trim().to_string(),
+            Self::WindowApp {
+                exe_name,
+                title_hint,
+            } => {
+                let title = title_hint.trim();
+                let exe = exe_name.trim();
+                if !title.is_empty() && (title.chars().count() <= 40 || exe.is_empty()) {
+                    title.to_string()
+                } else if !exe.is_empty() {
+                    exe.to_string()
+                } else {
+                    "Application window".to_string()
+                }
+            }
+        }
+    }
+
+    /// Executable basename when this target is bound to an application executable.
+    #[must_use]
+    pub fn window_exe_name(&self) -> Option<&str> {
+        match self {
+            Self::WindowApp { exe_name, .. } if !exe_name.trim().is_empty() => {
+                Some(exe_name.trim())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1725,6 +1808,7 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn validate(&self) -> Result<(), SettingsError> {
         self.replay.validate()?;
+        self.target.validate()?;
         self.mic_dsp.validate()?;
         self.auto_duck.validate()?;
         self.routing_matrix.validate()?;
@@ -2150,8 +2234,44 @@ mod tests {
             CaptureTarget::parse("window:Valorant"),
             Ok(CaptureTarget::WindowTitleContains("Valorant".into()))
         );
+        assert_eq!(
+            CaptureTarget::parse("app:chrome.exe"),
+            Ok(CaptureTarget::WindowApp {
+                exe_name: "chrome.exe".into(),
+                title_hint: String::new(),
+            })
+        );
         assert!(CaptureTarget::parse("window:   ").is_err());
+        assert!(CaptureTarget::parse("app:   ").is_err());
         assert!(CaptureTarget::parse("monitor:abc").is_err());
+
+        let app_target = CaptureTarget::WindowApp {
+            exe_name: "VALORANT-Win64-Shipping.exe".into(),
+            title_hint: "VALORANT".into(),
+        };
+        assert!(app_target.is_window());
+        assert!(app_target.validate().is_ok());
+        assert_eq!(app_target.display_label(), "VALORANT");
+        assert_eq!(
+            app_target.window_exe_name(),
+            Some("VALORANT-Win64-Shipping.exe")
+        );
+
+        let long_title_target = CaptureTarget::WindowApp {
+            exe_name: "chrome.exe".into(),
+            title_hint: "A Very Long Browser Tab Title That Changes Frequently Across Sessions"
+                .into(),
+        };
+        assert_eq!(long_title_target.display_label(), "chrome.exe");
+
+        assert!(
+            CaptureTarget::WindowApp {
+                exe_name: "  ".into(),
+                title_hint: String::new(),
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

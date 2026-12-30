@@ -74,6 +74,7 @@ const MENU_OPEN_REPLAYS: usize = 1014;
 const MENU_TOGGLE_COPE_LOCK: usize = 1015;
 const MENU_TOGGLE_RECORDING: usize = 1016;
 const MENU_UPDATE_ACTION: usize = 1017;
+const MENU_SWITCH_MAIN_MONITOR: usize = 1018;
 
 #[derive(Clone)]
 struct PendingHotkeys {
@@ -521,11 +522,14 @@ fn show_context_menu(hwnd: HWND) {
             .map(|r| format!("Update Available (v{})", r.version)),
         _ => None,
     };
-    let toggle_label = if status.replay_buffering {
+    let toggle_label = if matches!(status.state, replay_core::EngineState::WaitingForTarget(_)) {
+        "Stop Instant Replay (Waiting for Window)"
+    } else if status.replay_buffering {
         "Stop Instant Replay"
     } else {
         "Start Instant Replay"
     };
+    let show_switch_main_monitor = cfg.target.is_window() && !status.is_recording;
     let fmt_menu_key = |label: &str, detail: Option<&str>, key: &str| -> String {
         let key = key.trim();
         match (detail, key.is_empty()) {
@@ -582,6 +586,7 @@ fn show_context_menu(hwnd: HWND) {
         let shot_w = to_wide_z(&shot_label);
         let mark_w = to_wide_z(&mark_label);
         let toggle_w = to_wide_z(toggle_label);
+        let switch_main_w = to_wide_z("Switch Capture to Main Monitor");
         let folder_w = to_wide_z("Open Clips Folder");
         let logs_w = to_wide_z("Open Logs Folder");
         let diag_w = to_wide_z("Export Diagnostics (.zip)");
@@ -641,6 +646,14 @@ fn show_context_menu(hwnd: HWND) {
             MENU_TOGGLE_REPLAY,
             PCWSTR(toggle_w.as_ptr()),
         );
+        if show_switch_main_monitor {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_SWITCH_MAIN_MONITOR,
+                PCWSTR(switch_main_w.as_ptr()),
+            );
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_FOLDER, PCWSTR(folder_w.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_LOGS, PCWSTR(logs_w.as_ptr()));
@@ -961,6 +974,13 @@ unsafe extern "system" fn tray_wnd_proc(
                         } else {
                             EngineCommand::StartReplay
                         });
+                    }
+                    MENU_SWITCH_MAIN_MONITOR => {
+                        let mut next = state.handle.config();
+                        next.target = replay_core::CaptureTarget::PrimaryMonitor;
+                        let _ = state
+                            .handle
+                            .send(EngineCommand::ApplyConfig(Box::new(next)));
                     }
                     MENU_OPEN_FOLDER => {
                         let dir = state.handle.config().clips_dir;

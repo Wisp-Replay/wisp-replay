@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -14,9 +15,11 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows_core::{AgileReference, IInspectable, Interface, Ref};
 
 use crate::d3d11::D3d11Context;
@@ -76,8 +79,11 @@ struct SharedCaptureState<T: GpuFrameTap> {
 pub struct CaptureSessionGuard<T: GpuFrameTap> {
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
-    _item: GraphicsCaptureItem,
+    item: GraphicsCaptureItem,
     frame_arrived_token: i64,
+    item_closed_token: Option<i64>,
+    target_closed: Arc<AtomicBool>,
+    target_hwnd: Option<isize>,
     started_at: Instant,
     initial_size: SizeInt32,
     state: Arc<Mutex<SharedCaptureState<T>>>,
@@ -91,6 +97,24 @@ impl<T: GpuFrameTap> CaptureSessionGuard<T> {
             self.initial_size.Width.max(0) as u32,
             self.initial_size.Height.max(0) as u32,
         )
+    }
+
+    /// Returns `true` once the captured window or display item has been closed/destroyed by Windows
+    /// (`GraphicsCaptureItem::Closed` or `!IsWindow(hwnd)`).
+    #[must_use]
+    pub fn is_target_closed(&self) -> bool {
+        if self.target_closed.load(Ordering::Acquire) {
+            return true;
+        }
+        if let Some(raw_hwnd) = self.target_hwnd {
+            let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+            // SAFETY: `IsWindow` safely inspects whether a Win32 HWND handle is still valid.
+            if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                self.target_closed.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        false
     }
 
     /// Snapshot live telemetry counters without stopping capture.
@@ -132,6 +156,9 @@ impl<T: GpuFrameTap> CaptureSessionGuard<T> {
             return;
         }
         self.closed = true;
+        if let Some(tok) = self.item_closed_token.take() {
+            let _ = self.item.RemoveClosed(tok);
+        }
         let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
@@ -207,6 +234,28 @@ impl WgcCapturer {
         }
 
         let item = create_capture_item(resolved_target)?;
+        let target_hwnd = match *resolved_target {
+            ResolvedTarget::Window { hwnd, .. } => Some(hwnd.0 as isize),
+            ResolvedTarget::Monitor { .. } => None,
+        };
+        let target_closed = Arc::new(AtomicBool::new(false));
+        let target_closed_for_cb = Arc::clone(&target_closed);
+        let closed_handler = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
+            move |_sender: Ref<GraphicsCaptureItem>, _args: Ref<IInspectable>| {
+                target_closed_for_cb.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        let item_closed_token = match item.Closed(&closed_handler) {
+            Ok(tok) => Some(tok),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "GraphicsCaptureItem::Closed subscription unavailable; relying on Win32 HWND liveness check"
+                );
+                None
+            }
+        };
         let initial_size = item.Size().map_err(|source| CaptureError::Win32 {
             context: "GraphicsCaptureItem::Size",
             source,
@@ -415,8 +464,11 @@ impl WgcCapturer {
         Ok(CaptureSessionGuard {
             frame_pool,
             session,
-            _item: item,
+            item,
             frame_arrived_token,
+            item_closed_token,
+            target_closed,
+            target_hwnd,
             started_at,
             initial_size,
             state,

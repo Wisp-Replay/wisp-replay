@@ -870,6 +870,7 @@ impl ControlApp {
             draft.routing_matrix.enabled || draft.vst3_rack.enabled || draft.remote_control.enabled;
         let manual_window_filter = match &draft.target {
             CaptureTarget::WindowTitleContains(s) => s.clone(),
+            CaptureTarget::WindowApp { title_hint, .. } => title_hint.clone(),
             _ => String::new(),
         };
         let monitors = (callbacks.on_list_monitors)();
@@ -1361,9 +1362,7 @@ impl ControlApp {
 
     fn commit_config_now(&mut self, msg: Option<&str>) {
         self.sync_draft_derived_fields();
-        if let CaptureTarget::WindowTitleContains(ref s) = self.draft.target
-            && s.trim().is_empty()
-        {
+        if self.draft.target.validate().is_err() {
             self.show_error_toast("Invalid Source", "Window title filter cannot be empty.");
             return;
         }
@@ -1413,6 +1412,28 @@ impl ControlApp {
             self.show_error_toast("Engine Error", &format!("Engine channel error: {err}"));
         } else if let Some(text) = msg {
             self.show_info_toast(text, "Saved · auto-closes in 5s");
+        }
+    }
+
+    pub(crate) fn switch_target_to_primary_monitor(&mut self) {
+        if self.handle.status().is_recording {
+            self.show_error_toast(
+                "Recording Active",
+                "Stop active recording before switching capture source.",
+            );
+            return;
+        }
+        let mut next = self.handle.config();
+        next.target = CaptureTarget::PrimaryMonitor;
+        self.draft.target = CaptureTarget::PrimaryMonitor;
+        self.manual_window_filter.clear();
+        if let Err(err) = self.handle.send(EngineCommand::ApplyConfig(Box::new(next))) {
+            self.show_error_toast("Engine Error", &format!("Engine channel error: {err}"));
+        } else {
+            self.show_info_toast(
+                "Switched to Main monitor",
+                "Instant Replay is now capturing your primary display",
+            );
         }
     }
 
@@ -2246,6 +2267,13 @@ impl ControlApp {
                                             )
                                             .on_hover_text(if clip_save_enabled {
                                                 enabled_tip
+                                            } else if let EngineState::WaitingForTarget(
+                                                ref target,
+                                            ) = status.state
+                                            {
+                                                format!(
+                                                    "Waiting for {target} to open before buffering clips"
+                                                )
                                             } else if save_enabled {
                                                 "Buffering fresh footage after clip save..."
                                                     .to_string()
@@ -2352,11 +2380,22 @@ impl ControlApp {
                                     }
 
                                     let mut mode_idx = usize::from(!status.replay_buffering);
+                                    let (live_lbl, live_tone) = match &status.state {
+                                        EngineState::WaitingForTarget(_)
+                                            if status.replay_buffering =>
+                                        {
+                                            ("WAIT", SegmentTone::Amber)
+                                        }
+                                        EngineState::Error(_) if status.replay_buffering => {
+                                            ("ERR", SegmentTone::Crimson)
+                                        }
+                                        _ => ("● LIVE", SegmentTone::Emerald),
+                                    };
                                     if segmented_group_toned(
                                         ui,
                                         &mut mode_idx,
                                         &[
-                                            ("● LIVE", SegmentTone::Emerald),
+                                            (live_lbl, live_tone),
                                             ("OFF", SegmentTone::Crimson),
                                         ],
                                         52.0,
@@ -3873,6 +3912,7 @@ fn describe_capture_target(target: &CaptureTarget) -> (&'static str, String) {
         CaptureTarget::PrimaryMonitor => ("SCREEN", "Primary Display (Full Screen)".to_string()),
         CaptureTarget::MonitorIndex(i) => ("SCREEN", format!("Display #{}", i + 1)),
         CaptureTarget::WindowTitleContains(s) => ("WINDOW", s.clone()),
+        CaptureTarget::WindowApp { .. } => ("WINDOW", target.display_label()),
     }
 }
 

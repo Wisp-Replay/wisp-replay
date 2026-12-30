@@ -468,7 +468,17 @@ pub enum EngineState {
     Stopped,
     Starting,
     Running,
+    /// Instant Replay is armed for a window target that is currently closed/minimized and will
+    /// automatically re-attach as soon as a matching window appears.
+    WaitingForTarget(String),
     Error(String),
+}
+
+impl EngineState {
+    #[must_use]
+    pub const fn is_waiting_for_target(&self) -> bool {
+        matches!(self, Self::WaitingForTarget(_))
+    }
 }
 
 /// Default auto-dismiss duration for floating screen pop-up notifications (5 seconds).

@@ -655,7 +655,7 @@ impl ActivePipeline {
                     CapturePixelFormat::Bgra8,
                     fb_tap,
                 )
-                .map_err(&map_wgc_start_err)?;
+                .map_err(map_wgc_start_err)?;
                 (fb_slot, fb_session)
             }
             Err(err) => return Err(map_wgc_start_err(err)),

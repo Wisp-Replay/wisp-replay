@@ -2497,6 +2497,17 @@ impl SevenTrackPerAppGuard {
                             sticky_active_game = None;
                         }
                         coordinator.policy_mut().active_game_process = sticky_active_game;
+                        if topo_events.iter().any(|ev| {
+                            matches!(
+                                ev,
+                                AudioTopologyEvent::DefaultRenderDeviceChanged { .. }
+                                    | AudioTopologyEvent::DeviceStateChanged { .. }
+                                    | AudioTopologyEvent::DeviceAdded { .. }
+                                    | AudioTopologyEvent::DeviceRemoved { .. }
+                            )
+                        }) {
+                            coordinator.invalidate_endpoint_cache();
+                        }
                         if let Err(err) = coordinator.reconcile(now_qpc) {
                             debug!(error = %err, "per-app process loopback reconcile failed");
                         }

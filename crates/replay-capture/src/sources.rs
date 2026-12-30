@@ -391,6 +391,13 @@ pub fn detect_active_game_candidate(target: &CaptureTarget) -> Option<ActiveGame
     detect_active_game_candidate_with_window(target).map(|r| r.candidate)
 }
 
+/// Periodic full-scan cadence for cached fullscreen/exact-hint active windows (~30 s at 1 Hz).
+const ACTIVE_GAME_FULLSCREEN_REVALIDATE_TICKS: u32 = 30;
+/// Faster periodic full-scan cadence for non-fullscreen or fallback-title windows (e.g. a small
+/// splash/launcher window) so a background-spawned real game window promotes quickly even if it
+/// never steals foreground focus.
+const ACTIVE_GAME_NON_FULLSCREEN_REVALIDATE_TICKS: u32 = 15;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CachedActiveWindow {
     hwnd: isize,
@@ -399,12 +406,37 @@ struct CachedActiveWindow {
     exe_name: String,
     cached_title: String,
     title_matched_hint: bool,
+    is_fullscreen: bool,
     target_fingerprint: CaptureTarget,
+    hits_since_full_scan: u32,
+    /// Last foreground `(hwnd, pid)` already verified as non-promoting (either an unrelated app
+    /// during Alt-Tab or a window `full_detect` already ranked below `self.hwnd`), avoiding repeat
+    /// `QueryFullProcessImageNameW` or full-scan thrashing while focus stays unchanged.
+    ignored_foreground: Option<(isize, u32)>,
+}
+
+impl CachedActiveWindow {
+    fn revalidate_limit(&self) -> u32 {
+        let exact_or_no_hint = match &self.target_fingerprint {
+            CaptureTarget::WindowApp { title_hint, .. } => {
+                title_hint.trim().is_empty() || self.title_matched_hint
+            }
+            CaptureTarget::WindowTitleContains(_)
+            | CaptureTarget::PrimaryMonitor
+            | CaptureTarget::MonitorIndex(_) => true,
+        };
+        if self.is_fullscreen && exact_or_no_hint {
+            ACTIVE_GAME_FULLSCREEN_REVALIDATE_TICKS
+        } else {
+            ACTIVE_GAME_NON_FULLSCREEN_REVALIDATE_TICKS
+        }
+    }
 }
 
 trait ActiveGameProbe {
     fn is_window_capturable(&self, hwnd: isize) -> bool;
     fn window_pid(&self, hwnd: isize) -> Option<u32>;
+    fn process_exe_name(&self, pid: u32) -> Option<String>;
     fn window_title(&self, hwnd: isize) -> Option<String>;
     fn is_process_identity_alive(&self, pid: u32, creation_time_100ns: u64) -> bool;
     fn foreground_window(&self) -> Option<isize>;
@@ -426,6 +458,10 @@ impl ActiveGameProbe for Win32ActiveGameProbe {
             let _ = GetWindowThreadProcessId(HWND(hwnd as *mut core::ffi::c_void), Some(&mut pid));
         }
         (pid != 0).then_some(pid)
+    }
+
+    fn process_exe_name(&self, pid: u32) -> Option<String> {
+        query_process_basename(pid)
     }
 
     fn window_title(&self, hwnd: isize) -> Option<String> {
@@ -508,10 +544,12 @@ impl ActiveGameDetector {
         target: &CaptureTarget,
         probe: &mut P,
     ) -> Option<ActiveGameCandidate> {
-        if let Some(entry) = &self.cached
+        if let Some(entry) = self.cached.as_mut()
             && entry.target_fingerprint == *target
+            && entry.hits_since_full_scan + 1 < entry.revalidate_limit()
             && Self::validate_cached(entry, target, probe)
         {
+            entry.hits_since_full_scan += 1;
             return Some(ActiveGameCandidate {
                 pid: entry.pid,
                 creation_time_100ns: entry.creation_time_100ns,
@@ -529,6 +567,14 @@ impl ActiveGameDetector {
             CaptureTarget::WindowTitleContains(_) => true,
             CaptureTarget::PrimaryMonitor | CaptureTarget::MonitorIndex(_) => false,
         };
+        let is_fullscreen = probe.is_fullscreen(resolved.hwnd);
+        // If `full_detect` already ran while another window held foreground and still selected
+        // `resolved.hwnd`, remember that foreground `(hwnd, pid)` so we do not thrash full scans
+        // while focus remains unchanged.
+        let ignored_foreground = probe
+            .foreground_window()
+            .filter(|&fg| fg != resolved.hwnd)
+            .and_then(|fg| probe.window_pid(fg).map(|pid| (fg, pid)));
         let candidate = resolved.candidate.clone();
         self.cached = Some(CachedActiveWindow {
             hwnd: resolved.hwnd,
@@ -537,13 +583,92 @@ impl ActiveGameDetector {
             exe_name: resolved.candidate.exe_name,
             cached_title: resolved.title,
             title_matched_hint,
+            is_fullscreen,
             target_fingerprint: target.clone(),
+            hits_since_full_scan: 0,
+            ignored_foreground,
         });
         Some(candidate)
     }
 
+    fn foreground_switches_to_other_target_window<P: ActiveGameProbe>(
+        entry: &mut CachedActiveWindow,
+        target: &CaptureTarget,
+        probe: &P,
+    ) -> bool {
+        let Some(fg_hwnd) = probe.foreground_window() else {
+            entry.ignored_foreground = None;
+            return false;
+        };
+        if fg_hwnd == entry.hwnd {
+            entry.ignored_foreground = None;
+            return false;
+        }
+        if !probe.is_window_capturable(fg_hwnd) {
+            return false;
+        }
+        let Some(fg_pid) = probe.window_pid(fg_hwnd) else {
+            return false;
+        };
+        if entry.ignored_foreground == Some((fg_hwnd, fg_pid)) {
+            return false;
+        }
+        // Another capturable window owned by the same process just took foreground (e.g. single-
+        // process splash/launcher opening the real game window).
+        if fg_pid == entry.pid {
+            return true;
+        }
+        match target {
+            CaptureTarget::WindowApp {
+                exe_name,
+                title_hint,
+            } => {
+                let exe_lower = exe_name.trim();
+                if !exe_lower.is_empty() {
+                    if let Some(fg_exe) = probe.process_exe_name(fg_pid) {
+                        if fg_exe.eq_ignore_ascii_case(exe_lower) {
+                            return true;
+                        }
+                        entry.ignored_foreground = Some((fg_hwnd, fg_pid));
+                        return false;
+                    }
+                    // Elevated/PPL fallback: if exe name could not be queried, check title hint.
+                    let hint_lower = title_hint.trim().to_ascii_lowercase();
+                    if !hint_lower.is_empty()
+                        && let Some(fg_title) = probe.window_title(fg_hwnd)
+                        && !crate::targets::is_excluded_window_title(&fg_title)
+                        && fg_title.to_ascii_lowercase().contains(&hint_lower)
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                let hint_lower = title_hint.trim().to_ascii_lowercase();
+                if !hint_lower.is_empty()
+                    && let Some(fg_title) = probe.window_title(fg_hwnd)
+                    && !crate::targets::is_excluded_window_title(&fg_title)
+                    && fg_title.to_ascii_lowercase().contains(&hint_lower)
+                {
+                    return true;
+                }
+                false
+            }
+            CaptureTarget::WindowTitleContains(needle) => {
+                let needle_lower = needle.trim().to_ascii_lowercase();
+                if needle_lower.is_empty() {
+                    return false;
+                }
+                probe.window_title(fg_hwnd).is_some_and(|fg_title| {
+                    !crate::targets::is_excluded_window_title(&fg_title)
+                        && fg_title.to_ascii_lowercase().contains(&needle_lower)
+                })
+            }
+            CaptureTarget::PrimaryMonitor | CaptureTarget::MonitorIndex(_) => false,
+        }
+    }
+
     fn validate_cached<P: ActiveGameProbe>(
-        entry: &CachedActiveWindow,
+        entry: &mut CachedActiveWindow,
         target: &CaptureTarget,
         probe: &P,
     ) -> bool {
@@ -561,12 +686,15 @@ impl ActiveGameDetector {
                 let Some(live_title) = probe.window_title(entry.hwnd) else {
                     return false;
                 };
-                title_matches_cached_target(
+                if !title_matches_cached_target(
                     target,
                     &live_title,
                     &entry.cached_title,
                     entry.title_matched_hint,
-                )
+                ) {
+                    return false;
+                }
+                !Self::foreground_switches_to_other_target_window(entry, target, probe)
             }
             CaptureTarget::PrimaryMonitor | CaptureTarget::MonitorIndex(_) => {
                 probe.foreground_window() == Some(entry.hwnd) && probe.is_fullscreen(entry.hwnd)
@@ -1174,6 +1302,7 @@ mod tests {
         capturable: bool,
         pid: u32,
         creation_time_100ns: u64,
+        exe_name: Option<String>,
         title: String,
         fullscreen: bool,
     }
@@ -1183,6 +1312,7 @@ mod tests {
         foreground: Option<isize>,
         next_full_result: Option<ResolvedActiveGame>,
         full_detect_calls: usize,
+        exe_name_queries: std::cell::Cell<usize>,
     }
 
     impl ActiveGameProbe for MockActiveGameProbe {
@@ -1192,6 +1322,15 @@ mod tests {
 
         fn window_pid(&self, hwnd: isize) -> Option<u32> {
             self.windows.get(&hwnd).map(|w| w.pid)
+        }
+
+        fn process_exe_name(&self, pid: u32) -> Option<String> {
+            self.exe_name_queries
+                .set(self.exe_name_queries.get().saturating_add(1));
+            self.windows
+                .values()
+                .find(|w| w.pid == pid)
+                .and_then(|w| w.exe_name.clone())
         }
 
         fn window_title(&self, hwnd: isize) -> Option<String> {
@@ -1252,6 +1391,7 @@ mod tests {
                 capturable: true,
                 pid: 4242,
                 creation_time_100ns: 111_000,
+                exe_name: Some("cs2.exe".into()),
                 title: "Counter-Strike 2".into(),
                 fullscreen: true,
             },
@@ -1267,6 +1407,7 @@ mod tests {
                 "Counter-Strike 2",
             )),
             full_detect_calls: 0,
+            exe_name_queries: std::cell::Cell::new(0),
         };
         let mut detector = ActiveGameDetector::new();
 
@@ -1301,10 +1442,12 @@ mod tests {
                 capturable: true,
                 pid: 5151,
                 creation_time_100ns: 333_000,
+                exe_name: Some("cs2.exe".into()),
                 title: "Counter-Strike 2".into(),
                 fullscreen: true,
             },
         );
+        probe.foreground = Some(200);
         probe.next_full_result = Some(mk_resolved(
             200,
             5151,
@@ -1336,10 +1479,12 @@ mod tests {
                 capturable: true,
                 pid: 6262,
                 creation_time_100ns: 444_000,
+                exe_name: Some("valorant-win64-shipping.exe".into()),
                 title: "VALORANT".into(),
                 fullscreen: true,
             },
         );
+        probe.foreground = Some(300);
         probe.next_full_result = Some(mk_resolved(
             300,
             6262,
@@ -1351,5 +1496,299 @@ mod tests {
         assert_eq!(switched.pid, 6262);
         assert_eq!(switched.exe_name, "valorant-win64-shipping.exe");
         assert_eq!(probe.full_detect_calls, 5);
+    }
+
+    #[test]
+    fn active_game_detector_promotes_splash_to_main_window_on_foreground_switch_and_ttl() {
+        let target = CaptureTarget::WindowApp {
+            exe_name: "game.exe".into(),
+            title_hint: "My Game".into(),
+        };
+        let mut windows = HashMap::new();
+        // Small launcher/splash window stays visible in the background throughout.
+        windows.insert(
+            100,
+            MockWindowState {
+                capturable: true,
+                pid: 1000,
+                creation_time_100ns: 10_000,
+                exe_name: Some("game.exe".into()),
+                title: "Launcher".into(),
+                fullscreen: false,
+            },
+        );
+        // Unrelated app (Discord) used to verify Alt-Tab neither invalidates nor thrashes lookups.
+        windows.insert(
+            900,
+            MockWindowState {
+                capturable: true,
+                pid: 9000,
+                creation_time_100ns: 90_000,
+                exe_name: Some("discord.exe".into()),
+                title: "Discord".into(),
+                fullscreen: false,
+            },
+        );
+        let mut probe = MockActiveGameProbe {
+            windows,
+            foreground: Some(100),
+            next_full_result: Some(mk_resolved(100, 1000, 10_000, "game.exe", "Launcher")),
+            full_detect_calls: 0,
+            exe_name_queries: std::cell::Cell::new(0),
+        };
+        let mut detector = ActiveGameDetector::new();
+
+        // 1. Cold tick caches small splash window (hwnd 100, pid 1000).
+        let splash = detector.detect_with_probe(&target, &mut probe).unwrap();
+        assert_eq!(splash.pid, 1000);
+        assert_eq!(probe.full_detect_calls, 1);
+
+        // 2. Alt-Tab to unrelated Discord window: exe queried once, cached as unrelated, 0 rescans.
+        probe.foreground = Some(900);
+        for _ in 0..5 {
+            let hit = detector.detect_with_probe(&target, &mut probe).unwrap();
+            assert_eq!(hit.pid, 1000);
+        }
+        assert_eq!(probe.full_detect_calls, 1);
+        assert_eq!(probe.exe_name_queries.get(), 1);
+
+        // 3. Real fullscreen game window (different PID, same exe_name) opens and takes foreground
+        // while splash window 100 remains visible -> promotes IMMEDIATELY on that tick!
+        probe.windows.insert(
+            200,
+            MockWindowState {
+                capturable: true,
+                pid: 2000,
+                creation_time_100ns: 20_000,
+                exe_name: Some("game.exe".into()),
+                title: "My Game".into(),
+                fullscreen: true,
+            },
+        );
+        probe.foreground = Some(200);
+        probe.next_full_result = Some(mk_resolved(200, 2000, 20_000, "game.exe", "My Game"));
+        let promoted = detector.detect_with_probe(&target, &mut probe).unwrap();
+        assert_eq!(promoted.pid, 2000);
+        assert_eq!(probe.full_detect_calls, 2);
+
+        // 4. Secondary options dialog of the SAME PID opens in foreground, but `full_detect` still
+        // ranks main window 200 above dialog 201 -> checks once and does not thrash while open.
+        probe.windows.insert(
+            201,
+            MockWindowState {
+                capturable: true,
+                pid: 2000,
+                creation_time_100ns: 20_000,
+                exe_name: Some("game.exe".into()),
+                title: "Options".into(),
+                fullscreen: false,
+            },
+        );
+        probe.foreground = Some(201);
+        let _ = detector.detect_with_probe(&target, &mut probe).unwrap();
+        assert_eq!(probe.full_detect_calls, 3);
+        for _ in 0..10 {
+            let _ = detector.detect_with_probe(&target, &mut probe).unwrap();
+        }
+        assert_eq!(probe.full_detect_calls, 3);
+
+        // 5. Background splash -> main window promotion without foreground focus change via
+        // bounded periodic revalidation TTL (`ACTIVE_GAME_NON_FULLSCREEN_REVALIDATE_TICKS`).
+        let mut bg_detector = ActiveGameDetector::new();
+        let mut bg_windows = HashMap::new();
+        bg_windows.insert(
+            100,
+            MockWindowState {
+                capturable: true,
+                pid: 1000,
+                creation_time_100ns: 10_000,
+                exe_name: Some("game.exe".into()),
+                title: "Launcher".into(),
+                fullscreen: false,
+            },
+        );
+        let mut bg_probe = MockActiveGameProbe {
+            windows: bg_windows,
+            foreground: Some(100),
+            next_full_result: Some(mk_resolved(100, 1000, 10_000, "game.exe", "Launcher")),
+            full_detect_calls: 0,
+            exe_name_queries: std::cell::Cell::new(0),
+        };
+        assert_eq!(
+            bg_detector
+                .detect_with_probe(&target, &mut bg_probe)
+                .unwrap()
+                .pid,
+            1000
+        );
+        assert_eq!(bg_probe.full_detect_calls, 1);
+
+        // Real game opens in the background (foreground stays on splash 100).
+        bg_probe.windows.insert(
+            300,
+            MockWindowState {
+                capturable: true,
+                pid: 3000,
+                creation_time_100ns: 30_000,
+                exe_name: Some("game.exe".into()),
+                title: "My Game".into(),
+                fullscreen: true,
+            },
+        );
+        bg_probe.next_full_result = Some(mk_resolved(300, 3000, 30_000, "game.exe", "My Game"));
+
+        // Cached hits run for `ACTIVE_GAME_NON_FULLSCREEN_REVALIDATE_TICKS - 1` ticks.
+        for _ in 1..ACTIVE_GAME_NON_FULLSCREEN_REVALIDATE_TICKS {
+            let hit = bg_detector
+                .detect_with_probe(&target, &mut bg_probe)
+                .unwrap();
+            assert_eq!(hit.pid, 1000);
+        }
+        assert_eq!(bg_probe.full_detect_calls, 1);
+
+        // On the TTL boundary tick, periodic revalidation runs and promotes to main window 300.
+        let bg_promoted = bg_detector
+            .detect_with_probe(&target, &mut bg_probe)
+            .unwrap();
+        assert_eq!(bg_promoted.pid, 3000);
+        assert_eq!(bg_probe.full_detect_calls, 2);
+
+        // Fullscreen exact-hint window now uses the longer `ACTIVE_GAME_FULLSCREEN_REVALIDATE_TICKS`.
+        bg_probe.foreground = Some(300);
+        for _ in 1..ACTIVE_GAME_FULLSCREEN_REVALIDATE_TICKS {
+            let hit = bg_detector
+                .detect_with_probe(&target, &mut bg_probe)
+                .unwrap();
+            assert_eq!(hit.pid, 3000);
+        }
+        assert_eq!(bg_probe.full_detect_calls, 2);
+        let _ = bg_detector
+            .detect_with_probe(&target, &mut bg_probe)
+            .unwrap();
+        assert_eq!(bg_probe.full_detect_calls, 3);
+    }
+
+    #[test]
+    fn active_game_detector_handles_minimized_and_restored_windows() {
+        // 1. WindowApp target: minimizing drops cache and returns None; restoring re-attaches and
+        // resumes cached hits cleanly.
+        let win_target = CaptureTarget::WindowApp {
+            exe_name: "cs2.exe".into(),
+            title_hint: "Counter-Strike 2".into(),
+        };
+        let mut windows = HashMap::new();
+        windows.insert(
+            500,
+            MockWindowState {
+                capturable: true,
+                pid: 7000,
+                creation_time_100ns: 70_000,
+                exe_name: Some("cs2.exe".into()),
+                title: "Counter-Strike 2".into(),
+                fullscreen: true,
+            },
+        );
+        let mut probe = MockActiveGameProbe {
+            windows,
+            foreground: Some(500),
+            next_full_result: Some(mk_resolved(
+                500,
+                7000,
+                70_000,
+                "cs2.exe",
+                "Counter-Strike 2",
+            )),
+            full_detect_calls: 0,
+            exe_name_queries: std::cell::Cell::new(0),
+        };
+        let mut detector = ActiveGameDetector::new();
+
+        assert_eq!(
+            detector
+                .detect_with_probe(&win_target, &mut probe)
+                .unwrap()
+                .pid,
+            7000
+        );
+        assert_eq!(probe.full_detect_calls, 1);
+
+        // Minimize window (`IsIconic` -> `capturable = false`, `full_detect = None`).
+        probe.windows.get_mut(&500).unwrap().capturable = false;
+        probe.foreground = None;
+        probe.next_full_result = None;
+        assert!(
+            detector
+                .detect_with_probe(&win_target, &mut probe)
+                .is_none()
+        );
+        assert_eq!(probe.full_detect_calls, 2);
+
+        // Restore window -> re-attaches and subsequent ticks hit cache with 0 extra scans.
+        probe.windows.get_mut(&500).unwrap().capturable = true;
+        probe.foreground = Some(500);
+        probe.next_full_result = Some(mk_resolved(
+            500,
+            7000,
+            70_000,
+            "cs2.exe",
+            "Counter-Strike 2",
+        ));
+        let restored = detector.detect_with_probe(&win_target, &mut probe).unwrap();
+        assert_eq!(restored.pid, 7000);
+        assert_eq!(probe.full_detect_calls, 3);
+        for _ in 0..5 {
+            assert_eq!(
+                detector
+                    .detect_with_probe(&win_target, &mut probe)
+                    .unwrap()
+                    .pid,
+                7000
+            );
+        }
+        assert_eq!(probe.full_detect_calls, 3);
+
+        // 2. PrimaryMonitor target: minimizing or leaving fullscreen invalidates immediately;
+        // restoring to foreground fullscreen re-caches cleanly.
+        let mon_target = CaptureTarget::PrimaryMonitor;
+        let _ = detector.detect_with_probe(&mon_target, &mut probe).unwrap();
+        assert_eq!(probe.full_detect_calls, 4);
+        let _ = detector.detect_with_probe(&mon_target, &mut probe).unwrap();
+        assert_eq!(probe.full_detect_calls, 4);
+
+        // Leave fullscreen / minimize.
+        probe.windows.get_mut(&500).unwrap().fullscreen = false;
+        probe.next_full_result = None;
+        assert!(
+            detector
+                .detect_with_probe(&mon_target, &mut probe)
+                .is_none()
+        );
+        assert_eq!(probe.full_detect_calls, 5);
+
+        // Restore fullscreen in foreground.
+        probe.windows.get_mut(&500).unwrap().fullscreen = true;
+        probe.next_full_result = Some(mk_resolved(
+            500,
+            7000,
+            70_000,
+            "cs2.exe",
+            "Counter-Strike 2",
+        ));
+        assert_eq!(
+            detector
+                .detect_with_probe(&mon_target, &mut probe)
+                .unwrap()
+                .pid,
+            7000
+        );
+        assert_eq!(probe.full_detect_calls, 6);
+        assert_eq!(
+            detector
+                .detect_with_probe(&mon_target, &mut probe)
+                .unwrap()
+                .pid,
+            7000
+        );
+        assert_eq!(probe.full_detect_calls, 6);
     }
 }

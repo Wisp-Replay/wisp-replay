@@ -6,14 +6,15 @@
 //! raw compressed samples straight out of `mdat`, and writes a new fast-start MP4 clip.
 
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::Path;
 
 use replay_core::AudioCodecConfig;
 use thiserror::Error;
 
 use crate::{
-    AudioSampleMeta, MuxError, MuxSummary, NamedAudioTrackInput, PreparedAudioSample,
+    AudioSampleMeta, MuxError, MuxSummary, NamedAudioTrackInput, PreparedAudioSampleMeta,
     PreparedAudioTrack, StreamingAudioTrackMeta, VIDEO_TIMESCALE, VideoSampleMeta,
     VideoTrackDescription, build_named_audio_track_metas, open_mp4_buf_writer,
     write_streaming_av_mp4_with_delay,
@@ -230,17 +231,8 @@ pub fn estimate_trimmed_mp4_size(
     let mut audio_bytes = 0_u64;
     let mut audio_samples = 0_usize;
     for a in &idx.audio_tracks {
-        let a_times = cumulative_sample_times(&a.samples)?;
-        let a_start_ticks = (span.actual_start_secs * f64::from(a.timescale)).round() as u64;
-        let a_end_ticks = (span.actual_end_secs * f64::from(a.timescale)).round() as u64;
-        for (i, loc) in a.samples.iter().enumerate() {
-            let t = a_times[i];
-            if t.saturating_add(u64::from(loc.delta_ticks)) <= a_start_ticks {
-                continue;
-            }
-            if t >= a_end_ticks {
-                break;
-            }
+        let range = audio_track_time_range(a, span.actual_start_secs, span.actual_end_secs)?;
+        for loc in &a.samples[range] {
             audio_bytes += u64::from(loc.size);
             audio_samples += 1;
         }
@@ -288,8 +280,7 @@ pub fn remux_mp4_with_audio(
         .collect::<Result<_, _>>()?;
 
     let mut writer = open_mp4_buf_writer(output)?;
-    let mut reader = BufReader::with_capacity(256 * 1024, f);
-    let mut reader_pos: Option<u64> = None;
+    let mut reader = BufferedSampleReader::new(f, MP4_IO_BUF_CAPACITY);
     let summary = write_streaming_av_mp4_with_delay::<_, TrimError, _>(
         &mut writer,
         &vtrack.config,
@@ -297,17 +288,14 @@ pub fn remux_mp4_with_audio(
         &audio_meta,
         0,
         |w| {
-            let mut scratch: Vec<u8> = Vec::new();
             stream_sample_locs(
                 &mut reader,
-                &mut reader_pos,
                 &vtrack.samples[span.start_idx..=span.end_idx],
-                &mut scratch,
                 w,
             )?;
             for a in replacement_audio {
-                for sample in &a.samples {
-                    w.write_all(&sample.bytes)?;
+                if !a.payload.is_empty() {
+                    w.write_all(&a.payload)?;
                 }
             }
             Ok(())
@@ -374,8 +362,7 @@ pub struct Mp4AudioTrackStream {
     timescale: u32,
     samples: Vec<SampleLoc>,
     duration_ticks: u64,
-    reader: BufReader<File>,
-    file_pos: u64,
+    reader: BufferedSampleReader,
 }
 
 impl Mp4AudioTrackStream {
@@ -414,12 +401,7 @@ impl Mp4AudioTrackStream {
         let size = loc.size as usize;
         out.resize(size, 0);
         if size > 0 {
-            if self.file_pos != loc.offset {
-                self.reader.seek(SeekFrom::Start(loc.offset))?;
-                self.file_pos = loc.offset;
-            }
-            self.reader.read_exact(out)?;
-            self.file_pos += size as u64;
+            self.reader.read_exact_at(loc.offset, out)?;
         }
         Ok(true)
     }
@@ -442,8 +424,7 @@ pub fn open_mp4_audio_track_streams(input: &Path) -> Result<Vec<Mp4AudioTrackStr
             timescale: track.timescale,
             samples: track.samples,
             duration_ticks,
-            reader: BufReader::with_capacity(16 * 1024, track_file),
-            file_pos: u64::MAX,
+            reader: BufferedSampleReader::new(track_file, 16 * 1024),
         });
     }
 
@@ -453,29 +434,14 @@ pub fn open_mp4_audio_track_streams(input: &Path) -> Result<Vec<Mp4AudioTrackStr
 /// Extract every raw AAC audio track in full from `input` with zero re-encoding.
 pub fn extract_all_mp4_audio_tracks(input: &Path) -> Result<Vec<PreparedAudioTrack>, TrimError> {
     let mut f = File::open(input)?;
+    let file_len = f.metadata()?.len();
     let moov = read_moov_bytes(&mut f)?;
     let tracks = parse_audio_traks(&moov, true)?;
-    let mut out_audio_tracks = Vec::with_capacity(tracks.len());
-
-    for track in tracks {
-        let mut out_a_samples = Vec::with_capacity(track.samples.len());
-        for loc in &track.samples {
-            let mut buf = vec![0_u8; loc.size as usize];
-            f.seek(SeekFrom::Start(loc.offset))?;
-            f.read_exact(&mut buf)?;
-            out_a_samples.push(PreparedAudioSample {
-                bytes: buf,
-                delta_ticks: loc.delta_ticks,
-            });
-        }
-        out_audio_tracks.push(PreparedAudioTrack::new(
-            track.label,
-            track.config,
-            out_a_samples,
-        ));
-    }
-
-    Ok(out_audio_tracks)
+    let track_slices: Vec<(&ParsedAudioTrack, &[SampleLoc])> = tracks
+        .iter()
+        .map(|track| (track, track.samples.as_slice()))
+        .collect();
+    read_audio_track_slices(f, file_len, &track_slices)
 }
 
 /// Losslessly copy the video track (`H.264`, `HEVC`, or `AV1`) from `input` into a new fast-start
@@ -498,8 +464,7 @@ pub fn rewrite_mp4_with_new_audio_tracks(
     let (audio_meta, included_audio) = build_named_audio_track_metas(replacement_audio)?;
 
     let mut writer = open_mp4_buf_writer(output)?;
-    let mut reader = BufReader::with_capacity(256 * 1024, f);
-    let mut reader_pos: Option<u64> = None;
+    let mut reader = BufferedSampleReader::new(f, MP4_IO_BUF_CAPACITY);
     let summary = write_streaming_av_mp4_with_delay::<_, TrimError, _>(
         &mut writer,
         &vtrack.config,
@@ -507,14 +472,7 @@ pub fn rewrite_mp4_with_new_audio_tracks(
         &audio_meta,
         0,
         |w| {
-            let mut scratch: Vec<u8> = Vec::new();
-            stream_sample_locs(
-                &mut reader,
-                &mut reader_pos,
-                &vtrack.samples,
-                &mut scratch,
-                w,
-            )?;
+            stream_sample_locs(&mut reader, &vtrack.samples, w)?;
             for &track_idx in &included_audio {
                 for pkt in replacement_audio[track_idx].packets {
                     if !pkt.data.is_empty() {
@@ -551,7 +509,13 @@ pub fn extract_mp4_audio_tracks(
     validate_range(start_secs, end_secs)?;
     let mut f = File::open(input)?;
     let idx = parse_mp4_index(&mut f)?;
-    read_sliced_audio_tracks(&mut f, &idx.audio_tracks, start_secs, end_secs)
+    read_sliced_audio_tracks(
+        f,
+        idx.file_size_bytes,
+        &idx.audio_tracks,
+        start_secs,
+        end_secs,
+    )
 }
 
 /// Losslessly trim `input` to `[start_secs, end_secs]` (snapping `start_secs` to the nearest
@@ -580,8 +544,7 @@ pub fn trim_mp4_lossless(
     )?;
 
     let mut writer = open_mp4_buf_writer(output)?;
-    let mut reader = BufReader::with_capacity(256 * 1024, f);
-    let mut reader_pos: Option<u64> = None;
+    let mut reader = BufferedSampleReader::new(f, MP4_IO_BUF_CAPACITY);
     let summary = write_streaming_av_mp4_with_delay::<_, TrimError, _>(
         &mut writer,
         &vtrack.config,
@@ -589,25 +552,14 @@ pub fn trim_mp4_lossless(
         &audio_meta,
         0,
         |w| {
-            let mut scratch: Vec<u8> = Vec::new();
             stream_sample_locs(
                 &mut reader,
-                &mut reader_pos,
                 &vtrack.samples[span.start_idx..=span.end_idx],
-                &mut scratch,
                 w,
             )?;
-            for (track_idx, sample_indices) in &audio_ranges {
-                let samples = &idx.audio_tracks[*track_idx].samples;
-                for &sidx in sample_indices {
-                    stream_one_sample(
-                        &mut reader,
-                        &mut reader_pos,
-                        &samples[sidx],
-                        &mut scratch,
-                        w,
-                    )?;
-                }
+            for (track_idx, range) in &audio_ranges {
+                let samples = &idx.audio_tracks[*track_idx].samples[range.clone()];
+                stream_sample_locs(&mut reader, samples, w)?;
             }
             Ok(())
         },
@@ -939,7 +891,125 @@ fn build_sliced_video_sample_metas(
     out
 }
 
-type SlicedAudioTrackMetas = (Vec<StreamingAudioTrackMeta>, Vec<(usize, Vec<usize>)>);
+const MP4_IO_BUF_CAPACITY: usize = 256 * 1024;
+const MAX_AUDIO_RUN_READ_BYTES: usize = 1024 * 1024;
+
+/// Buffered MP4 sample reader that tracks the logical file offset and avoids discarding the
+/// `BufReader` window (or issuing OS seeks) for contiguous reads and small in-buffer skips.
+struct BufferedSampleReader {
+    reader: BufReader<File>,
+    pos: Option<u64>,
+}
+
+impl BufferedSampleReader {
+    fn new(file: File, capacity: usize) -> Self {
+        Self {
+            reader: BufReader::with_capacity(capacity, file),
+            pos: None,
+        }
+    }
+
+    fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        if let Some(cur) = self.pos {
+            if cur == offset {
+                return Ok(());
+            }
+            if let Some(fwd) = offset.checked_sub(cur) {
+                if fwd <= self.reader.buffer().len() as u64 {
+                    self.reader.consume(fwd as usize);
+                    self.pos = Some(offset);
+                    return Ok(());
+                }
+            } else if let Some(back) = cur.checked_sub(offset) {
+                // Keep small backward jumps within the buffer window zero-syscall via
+                // `seek_relative`; out-of-window jumps fall back to an absolute seek.
+                if back <= self.reader.capacity() as u64
+                    && let Ok(back_i64) = i64::try_from(back)
+                {
+                    self.pos = None;
+                    self.reader.seek_relative(-back_i64)?;
+                    self.pos = Some(offset);
+                    return Ok(());
+                }
+            }
+        }
+        self.pos = None;
+        self.reader.seek(SeekFrom::Start(offset))?;
+        self.pos = Some(offset);
+        Ok(())
+    }
+
+    fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        self.seek_to(offset)?;
+        self.pos = None;
+        self.reader.read_exact(dst)?;
+        self.pos = offset.checked_add(dst.len() as u64);
+        Ok(())
+    }
+
+    fn copy_exact_at<W: Write>(
+        &mut self,
+        offset: u64,
+        mut remaining: u64,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        if remaining == 0 {
+            return Ok(());
+        }
+        self.seek_to(offset)?;
+        let target_end = offset.checked_add(remaining);
+        self.pos = None;
+        while remaining > 0 {
+            let buf = self.reader.fill_buf()?;
+            if buf.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while copying MP4 sample data",
+                ));
+            }
+            let take = (buf.len() as u64).min(remaining) as usize;
+            writer.write_all(&buf[..take])?;
+            self.reader.consume(take);
+            remaining -= take as u64;
+        }
+        self.pos = target_end;
+        Ok(())
+    }
+}
+
+type SlicedAudioTrackMetas = (Vec<StreamingAudioTrackMeta>, Vec<(usize, Range<usize>)>);
+
+/// Compute the contiguous index range of samples in `atrack` overlapping `[start_secs, end_secs]`.
+fn audio_track_time_range(
+    atrack: &ParsedAudioTrack,
+    start_secs: f64,
+    end_secs: f64,
+) -> Result<Range<usize>, TrimError> {
+    let a_start_ticks = (start_secs * f64::from(atrack.timescale)).round() as u64;
+    let a_end_ticks = (end_secs * f64::from(atrack.timescale)).round() as u64;
+    let mut acc = 0_u64;
+    let mut first: Option<usize> = None;
+    let mut end = 0_usize;
+    for (idx, loc) in atrack.samples.iter().enumerate() {
+        let t = acc;
+        acc = acc
+            .checked_add(u64::from(loc.delta_ticks))
+            .ok_or(TrimError::InvalidMp4("sample timestamp overflow"))?;
+        if t.saturating_add(u64::from(loc.delta_ticks)) <= a_start_ticks {
+            continue;
+        }
+        if t < a_end_ticks {
+            if first.is_none() {
+                first = Some(idx);
+            }
+            end = idx + 1;
+        }
+    }
+    Ok(first.map_or(0..0, |s| s..end))
+}
 
 fn build_sliced_audio_track_metas(
     audio_tracks: &[ParsedAudioTrack],
@@ -949,107 +1019,208 @@ fn build_sliced_audio_track_metas(
     let mut metas = Vec::with_capacity(audio_tracks.len());
     let mut ranges = Vec::with_capacity(audio_tracks.len());
     for (track_idx, atrack) in audio_tracks.iter().enumerate() {
-        let a_times = cumulative_sample_times(&atrack.samples)?;
-        let a_start_ticks = (start_secs * f64::from(atrack.timescale)).round() as u64;
-        let a_end_ticks = (end_secs * f64::from(atrack.timescale)).round() as u64;
-
-        let mut samples = Vec::new();
-        let mut indices = Vec::new();
-        for (idx, loc) in atrack.samples.iter().enumerate() {
-            let t = a_times[idx];
-            if t.saturating_add(u64::from(loc.delta_ticks)) <= a_start_ticks {
-                continue;
-            }
-            if t >= a_end_ticks {
-                break;
-            }
-            samples.push(AudioSampleMeta {
+        let range = audio_track_time_range(atrack, start_secs, end_secs)?;
+        if range.is_empty() {
+            continue;
+        }
+        let samples = atrack.samples[range.clone()]
+            .iter()
+            .map(|loc| AudioSampleMeta {
                 byte_len: loc.size,
                 delta_ticks: loc.delta_ticks,
-            });
-            indices.push(idx);
-        }
-        if !samples.is_empty() {
-            metas.push(StreamingAudioTrackMeta::new(
-                atrack.label.clone(),
-                atrack.config.clone(),
-                samples,
-            ));
-            ranges.push((track_idx, indices));
-        }
+            })
+            .collect();
+        metas.push(StreamingAudioTrackMeta::new(
+            atrack.label.clone(),
+            atrack.config.clone(),
+            samples,
+        ));
+        ranges.push((track_idx, range));
     }
     Ok((metas, ranges))
 }
 
-fn stream_one_sample<W: Write>(
-    reader: &mut BufReader<File>,
-    reader_pos: &mut Option<u64>,
-    loc: &SampleLoc,
-    scratch: &mut Vec<u8>,
-    writer: &mut W,
-) -> io::Result<()> {
-    let size = loc.size as usize;
-    if size == 0 {
-        return Ok(());
-    }
-    if *reader_pos != Some(loc.offset) {
-        reader.seek(SeekFrom::Start(loc.offset))?;
-    }
-    scratch.resize(size, 0);
-    reader.read_exact(scratch)?;
-    *reader_pos = Some(loc.offset + loc.size as u64);
-    writer.write_all(scratch)
-}
-
 fn stream_sample_locs<W: Write>(
-    reader: &mut BufReader<File>,
-    reader_pos: &mut Option<u64>,
+    reader: &mut BufferedSampleReader,
     locs: &[SampleLoc],
-    scratch: &mut Vec<u8>,
     writer: &mut W,
 ) -> io::Result<()> {
+    let mut run: Option<(u64, u64)> = None;
     for loc in locs {
-        stream_one_sample(reader, reader_pos, loc, scratch, writer)?;
+        if loc.size == 0 {
+            continue;
+        }
+        let len = u64::from(loc.size);
+        match run {
+            Some((start, total)) if start.checked_add(total) == Some(loc.offset) => {
+                if let Some(new_total) = total.checked_add(len) {
+                    run = Some((start, new_total));
+                } else {
+                    reader.copy_exact_at(start, total, writer)?;
+                    run = Some((loc.offset, len));
+                }
+            }
+            Some((start, total)) => {
+                reader.copy_exact_at(start, total, writer)?;
+                run = Some((loc.offset, len));
+            }
+            None => {
+                run = Some((loc.offset, len));
+            }
+        }
+    }
+    if let Some((start, total)) = run {
+        reader.copy_exact_at(start, total, writer)?;
     }
     Ok(())
 }
 
 fn read_sliced_audio_tracks(
-    f: &mut File,
+    file: File,
+    file_len: u64,
     audio_tracks: &[ParsedAudioTrack],
     start_secs: f64,
     end_secs: f64,
 ) -> Result<Vec<PreparedAudioTrack>, TrimError> {
-    let mut out_audio_tracks = Vec::with_capacity(audio_tracks.len());
+    let mut track_slices: Vec<(&ParsedAudioTrack, &[SampleLoc])> =
+        Vec::with_capacity(audio_tracks.len());
     for atrack in audio_tracks {
-        let a_times = cumulative_sample_times(&atrack.samples)?;
-        let a_start_ticks = (start_secs * f64::from(atrack.timescale)).round() as u64;
-        let a_end_ticks = (end_secs * f64::from(atrack.timescale)).round() as u64;
+        let range = audio_track_time_range(atrack, start_secs, end_secs)?;
+        if !range.is_empty() {
+            track_slices.push((atrack, &atrack.samples[range]));
+        }
+    }
+    read_audio_track_slices(file, file_len, &track_slices)
+}
 
-        let mut out_a_samples = Vec::new();
-        for (idx, loc) in atrack.samples.iter().enumerate() {
-            let t = a_times[idx];
-            if t.saturating_add(u64::from(loc.delta_ticks)) <= a_start_ticks {
-                continue;
+fn read_audio_track_slices(
+    file: File,
+    file_len: u64,
+    track_slices: &[(&ParsedAudioTrack, &[SampleLoc])],
+) -> Result<Vec<PreparedAudioTrack>, TrimError> {
+    if track_slices.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let track_count = track_slices.len();
+    let mut sample_metas: Vec<Vec<PreparedAudioSampleMeta>> = Vec::with_capacity(track_count);
+    let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(track_count);
+    let mut cursors: Vec<usize> = Vec::with_capacity(track_count);
+
+    for &(_, slice) in track_slices {
+        let mut metas = Vec::with_capacity(slice.len());
+        let mut total_bytes = 0_usize;
+        for loc in slice {
+            if loc.size > 0
+                && loc
+                    .offset
+                    .checked_add(u64::from(loc.size))
+                    .is_none_or(|end| end > file_len)
+            {
+                return Err(TrimError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "MP4 audio sample extends past end of file",
+                )));
             }
-            if t >= a_end_ticks {
-                break;
-            }
-            let mut buf = vec![0_u8; loc.size as usize];
-            f.seek(SeekFrom::Start(loc.offset))?;
-            f.read_exact(&mut buf)?;
-            out_a_samples.push(PreparedAudioSample {
-                bytes: buf,
+            let size_usize = usize::try_from(loc.size)
+                .map_err(|_| TrimError::InvalidMp4("audio sample exceeds platform size limit"))?;
+            let next_total = total_bytes
+                .checked_add(size_usize)
+                .ok_or(TrimError::InvalidMp4(
+                    "audio track payload exceeds platform size limit",
+                ))?;
+            metas.push(PreparedAudioSampleMeta {
+                offset: total_bytes,
+                byte_len: loc.size,
                 delta_ticks: loc.delta_ticks,
             });
+            total_bytes = next_total;
         }
-        if !out_a_samples.is_empty() {
-            out_audio_tracks.push(PreparedAudioTrack::new(
-                atrack.label.clone(),
-                atrack.config.clone(),
-                out_a_samples,
-            ));
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(total_bytes)
+            .map_err(|_| TrimError::InvalidMp4("audio track payload exceeds available memory"))?;
+        let first_non_empty = slice
+            .iter()
+            .position(|loc| loc.size > 0)
+            .unwrap_or(slice.len());
+        sample_metas.push(metas);
+        payloads.push(payload);
+        cursors.push(first_non_empty);
+    }
+
+    let mut reader = BufferedSampleReader::new(file, MP4_IO_BUF_CAPACITY);
+
+    // Read samples in ascending file-offset order across tracks so interleaved multi-track MP4s
+    // require a single sequential pass over `mdat` while preserving per-track sample order.
+    loop {
+        let mut best_t: Option<usize> = None;
+        let mut best_offset = u64::MAX;
+        let mut next_other_offset = u64::MAX;
+
+        for t in 0..track_count {
+            let cur = cursors[t];
+            let slice = track_slices[t].1;
+            if cur >= slice.len() {
+                continue;
+            }
+            let off = slice[cur].offset;
+            if best_t.is_none() || off < best_offset {
+                if best_t.is_some() {
+                    next_other_offset = next_other_offset.min(best_offset);
+                }
+                best_t = Some(t);
+                best_offset = off;
+            } else {
+                next_other_offset = next_other_offset.min(off);
+            }
         }
+
+        let Some(t) = best_t else {
+            break;
+        };
+
+        let slice = track_slices[t].1;
+        let mut cur = cursors[t];
+        let run_offset = slice[cur].offset;
+        let mut run_len = 0_usize;
+
+        while cur < slice.len() {
+            let loc = &slice[cur];
+            if loc.size == 0 {
+                cur += 1;
+                continue;
+            }
+            let expected_off = run_offset.checked_add(run_len as u64);
+            let size_usize = loc.size as usize;
+            if run_len > 0
+                && (expected_off != Some(loc.offset)
+                    || loc.offset >= next_other_offset
+                    || run_len.saturating_add(size_usize) > MAX_AUDIO_RUN_READ_BYTES)
+            {
+                break;
+            }
+            run_len += size_usize;
+            cur += 1;
+        }
+        while cur < slice.len() && slice[cur].size == 0 {
+            cur += 1;
+        }
+        cursors[t] = cur;
+
+        let dst_start = payloads[t].len();
+        payloads[t].resize(dst_start + run_len, 0);
+        reader.read_exact_at(run_offset, &mut payloads[t][dst_start..])?;
+    }
+
+    let mut out_audio_tracks = Vec::with_capacity(track_count);
+    for ((&(atrack, _), payload), metas) in track_slices.iter().zip(payloads).zip(sample_metas) {
+        out_audio_tracks.push(PreparedAudioTrack::new(
+            atrack.label.clone(),
+            atrack.config.clone(),
+            payload,
+            metas,
+        ));
     }
     Ok(out_audio_tracks)
 }
@@ -2075,5 +2246,422 @@ mod tests {
             parse_sample_table(&stbl_excess_spc),
             Err(TrimError::InvalidMp4("stsc sample count exceeds stsz"))
         ));
+    }
+
+    #[test]
+    fn interleaved_multitrack_extraction_streaming_and_trim_match_exact_payloads() {
+        use crate::{StreamingAudioTrackConfig, StreamingMp4Writer};
+        use replay_core::VideoCodecConfig;
+
+        let dir = std::env::temp_dir().join("clipping-vid-app-interleaved-7t-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("interleaved_7t.mp4");
+        let trimmed = dir.join("interleaved_7t_trimmed.mp4");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&trimmed);
+
+        let vcfg = VideoCodecConfig::Avc(AvcCodecConfig {
+            sps: vec![0x67, 0x64, 0x00, 0x28, 0xAC],
+            pps: vec![0x68, 0xEE, 0x3C, 0x80],
+            width: 1920,
+            height: 1080,
+            fps: 30,
+        });
+        let acfg = AudioCodecConfig::aac_lc(48_000, 2, 192_000);
+        let labels = [
+            "MasterMix",
+            "DesktopAll",
+            "Game",
+            "VoiceChat",
+            "Browsers",
+            "Music",
+            "Microphone",
+        ];
+        let track_cfgs: Vec<StreamingAudioTrackConfig> = labels
+            .iter()
+            .map(|&l| StreamingAudioTrackConfig {
+                label: l.to_string(),
+                config: acfg.clone(),
+            })
+            .collect();
+
+        let mut writer =
+            StreamingMp4Writer::create(&src, vcfg, track_cfgs).expect("create streaming writer");
+
+        // 6 seconds @ 30 fps (180 frames, IDR every 60 frames = 2.0s) interleaved with
+        // 7 audio tracks (~281 AAC frames per track @ 48 kHz).
+        let frame_hns = HNS_PER_SECOND / 30;
+        let a_hns = (1024 * HNS_PER_SECOND) / 48_000;
+        let total_audio = 281_usize;
+        let mut expected_audio: Vec<Vec<Vec<u8>>> = (0..labels.len())
+            .map(|_| Vec::with_capacity(total_audio))
+            .collect();
+
+        let mut next_a = 0_usize;
+        for f_idx in 0..180_usize {
+            let is_idr = f_idx % 60 == 0;
+            let nal = if is_idr { 0x65_u8 } else { 0x41_u8 };
+            writer
+                .push_video_packet(&EncodedVideoPacket {
+                    pts_hns: QpcTimestamp::from_hns(f_idx as i64 * frame_hns),
+                    dts_hns: QpcTimestamp::from_hns(f_idx as i64 * frame_hns),
+                    duration_hns: frame_hns,
+                    is_keyframe: is_idr,
+                    data: Arc::from([0, 0, 0, 1, nal, (f_idx & 0xFF) as u8, 0xCA, 0xFE]),
+                })
+                .expect("push video");
+
+            let target_a = (((f_idx + 1) * total_audio) / 180).min(total_audio);
+            for a_idx in next_a..target_a {
+                for (t_idx, exp) in expected_audio.iter_mut().enumerate() {
+                    let payload = vec![
+                        0x21,
+                        t_idx as u8,
+                        ((a_idx >> 8) & 0xFF) as u8,
+                        (a_idx & 0xFF) as u8,
+                        ((t_idx * 31 + a_idx * 17) & 0xFF) as u8,
+                    ];
+                    exp.push(payload.clone());
+                    writer
+                        .push_audio_packet(
+                            t_idx,
+                            &EncodedAudioPacket {
+                                pts_hns: QpcTimestamp::from_hns(a_idx as i64 * a_hns),
+                                duration_hns: a_hns,
+                                data: Arc::from(payload),
+                            },
+                        )
+                        .expect("push audio");
+                }
+            }
+            next_a = target_a;
+        }
+        writer.finalize().expect("finalize streaming mp4");
+
+        // 1. Full extraction matches every track and sample payload bit-for-bit.
+        let extracted_all = extract_all_mp4_audio_tracks(&src).expect("extract_all");
+        assert_eq!(extracted_all.len(), labels.len());
+        for (t_idx, track) in extracted_all.iter().enumerate() {
+            assert_eq!(track.label(), labels[t_idx]);
+            assert_eq!(track.sample_count(), total_audio);
+            let got: Vec<&[u8]> = track.sample_bytes().collect();
+            let want: Vec<&[u8]> = expected_audio[t_idx].iter().map(Vec::as_slice).collect();
+            assert_eq!(got, want, "track {t_idx} full extraction mismatch");
+        }
+
+        // 2. Streaming reader matches both sequentially and across backward/forward random seeks.
+        let mut streams = open_mp4_audio_track_streams(&src).expect("open streams");
+        assert_eq!(streams.len(), labels.len());
+        let mut scratch = Vec::new();
+        for (t_idx, stream) in streams.iter_mut().enumerate() {
+            for (idx, want) in expected_audio[t_idx].iter().enumerate() {
+                assert!(
+                    stream
+                        .read_sample_into(idx, &mut scratch)
+                        .expect("seq read")
+                );
+                assert_eq!(&scratch, want);
+            }
+            for &idx in &[total_audio - 1, 10, 200, 12, 0, 150, 149, 280] {
+                assert!(
+                    stream
+                        .read_sample_into(idx, &mut scratch)
+                        .expect("seek read")
+                );
+                assert_eq!(scratch, expected_audio[t_idx][idx]);
+            }
+            assert!(
+                !stream
+                    .read_sample_into(total_audio, &mut scratch)
+                    .expect("eof")
+            );
+            assert!(scratch.is_empty());
+        }
+
+        // 3. Lossless trim on interleaved 7-track MP4 snaps to IDR at 2.0s and matches
+        //    `extract_mp4_audio_tracks` over the exact snapped window bit-for-bit.
+        let summary = trim_mp4_lossless(&src, &trimmed, 2.35, 4.9).expect("trim interleaved");
+        assert!((summary.actual_start_secs - 2.0).abs() < 0.05);
+        assert_eq!(summary.audio_tracks, labels.len());
+
+        let sliced_from_src =
+            extract_mp4_audio_tracks(&src, summary.actual_start_secs, summary.actual_end_secs)
+                .expect("extract sliced");
+        let extracted_trimmed =
+            extract_all_mp4_audio_tracks(&trimmed).expect("extract trimmed audio");
+        assert_eq!(sliced_from_src.len(), labels.len());
+        assert_eq!(extracted_trimmed.len(), labels.len());
+        for t_idx in 0..labels.len() {
+            assert_eq!(sliced_from_src[t_idx].label(), labels[t_idx]);
+            let want: Vec<&[u8]> = sliced_from_src[t_idx].sample_bytes().collect();
+            let got: Vec<&[u8]> = extracted_trimmed[t_idx].sample_bytes().collect();
+            assert_eq!(got, want, "trimmed track {t_idx} payload mismatch");
+            assert!(got.len() > 100 && got.len() < total_audio);
+        }
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&trimmed);
+    }
+
+    #[test]
+    fn buffered_reader_handles_stco_co64_sparse_non_monotonic_zero_size_and_truncated_samples() {
+        let dir = std::env::temp_dir().join("clipping-vid-app-sparse-nonmono-test");
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Build a synthetic 2-track audio MP4 where:
+        // - Track 0 has: normal sample, zero-sized sample, small in-buffer forward gap,
+        //   large (>256 KiB) out-of-buffer forward jump, backward in-buffer jump, and
+        //   backward out-of-buffer jump.
+        // - Track 1 is interleaved with Track 0 in non-monotonic file order and also has a
+        //   zero-sized sample.
+        // Tested with both 32-bit `stco` and 64-bit `co64` chunk offset tables.
+        let build_custom_mp4 = |path: &Path, use_co64: bool, truncate_tail_bytes: usize| {
+            let ftyp = make_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41");
+            let mdat_payload_start = ftyp.len() as u64 + 16;
+
+            // Place distinct payloads at deliberate offsets inside a 320 KiB mdat buffer.
+            let mut mdat_data = vec![0xEE_u8; 320 * 1024];
+            let t0_payloads: [(&[u8], usize); 6] = [
+                (b"T0-S0-first", 64),
+                (b"", 9999), // zero-sized sample (offset ignored)
+                (b"T0-S2-inbuf-fwd", 1024),
+                (b"T0-S3-far-fwd-past-256k", 280 * 1024),
+                (b"T0-S4-inbuf-back", 279 * 1024),
+                (b"T0-S5-far-back-to-start", 128),
+            ];
+            let t1_payloads: [(&[u8], usize); 4] = [
+                (b"T1-S0-mid", 2048),
+                (b"T1-S1-back-before-t0", 16),
+                (b"", 0), // zero-sized sample
+                (b"T1-S3-tail", 310 * 1024),
+            ];
+            for &(bytes, rel_off) in t0_payloads.iter().chain(t1_payloads.iter()) {
+                if !bytes.is_empty() {
+                    mdat_data[rel_off..rel_off + bytes.len()].copy_from_slice(bytes);
+                }
+            }
+
+            let build_audio_trak = |label: &str, entries: &[(&[u8], usize)]| -> Vec<u8> {
+                let sample_count = entries.len() as u32;
+                let mut mdhd = vec![0_u8; 24];
+                mdhd[12..16].copy_from_slice(&48_000_u32.to_be_bytes());
+                mdhd[16..20].copy_from_slice(&(sample_count * 1024).to_be_bytes());
+
+                let mut hdlr = vec![0_u8; 24];
+                hdlr[8..12].copy_from_slice(b"soun");
+                hdlr.extend_from_slice(label.as_bytes());
+                hdlr.push(0);
+
+                let mut mp4a = vec![0_u8; 28];
+                mp4a[16..18].copy_from_slice(&2_u16.to_be_bytes());
+                mp4a[24..28].copy_from_slice(&(48_000_u32 << 16).to_be_bytes());
+                let mut stsd = vec![0_u8; 8];
+                stsd[4..8].copy_from_slice(&1_u32.to_be_bytes());
+                stsd.extend(make_box(b"mp4a", &mp4a));
+
+                let mut stts = vec![0_u8; 16];
+                stts[4..8].copy_from_slice(&1_u32.to_be_bytes());
+                stts[8..12].copy_from_slice(&sample_count.to_be_bytes());
+                stts[12..16].copy_from_slice(&1024_u32.to_be_bytes());
+
+                let mut stsc = vec![0_u8; 20];
+                stsc[4..8].copy_from_slice(&1_u32.to_be_bytes());
+                stsc[8..12].copy_from_slice(&1_u32.to_be_bytes());
+                stsc[12..16].copy_from_slice(&1_u32.to_be_bytes());
+                stsc[16..20].copy_from_slice(&1_u32.to_be_bytes());
+
+                let mut stsz = vec![0_u8; 12 + entries.len() * 4];
+                stsz[8..12].copy_from_slice(&sample_count.to_be_bytes());
+                for (i, &(bytes, _)) in entries.iter().enumerate() {
+                    let off = 12 + i * 4;
+                    stsz[off..off + 4].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+                }
+
+                let chunk_box = if use_co64 {
+                    let mut co64 = vec![0_u8; 8 + entries.len() * 8];
+                    co64[4..8].copy_from_slice(&sample_count.to_be_bytes());
+                    for (i, &(_, rel_off)) in entries.iter().enumerate() {
+                        let off = 8 + i * 8;
+                        let abs = mdat_payload_start + rel_off as u64;
+                        co64[off..off + 8].copy_from_slice(&abs.to_be_bytes());
+                    }
+                    make_box(b"co64", &co64)
+                } else {
+                    let mut stco = vec![0_u8; 8 + entries.len() * 4];
+                    stco[4..8].copy_from_slice(&sample_count.to_be_bytes());
+                    for (i, &(_, rel_off)) in entries.iter().enumerate() {
+                        let off = 8 + i * 4;
+                        let abs = (mdat_payload_start + rel_off as u64) as u32;
+                        stco[off..off + 4].copy_from_slice(&abs.to_be_bytes());
+                    }
+                    make_box(b"stco", &stco)
+                };
+
+                let mut stbl = Vec::new();
+                stbl.extend(make_box(b"stsd", &stsd));
+                stbl.extend(make_box(b"stts", &stts));
+                stbl.extend(make_box(b"stsc", &stsc));
+                stbl.extend(make_box(b"stsz", &stsz));
+                stbl.extend(chunk_box);
+
+                let mut mdia = Vec::new();
+                mdia.extend(make_box(b"mdhd", &mdhd));
+                mdia.extend(make_box(b"hdlr", &hdlr));
+                mdia.extend(make_box(b"minf", &make_box(b"stbl", &stbl)));
+                make_box(b"trak", &make_box(b"mdia", &mdia))
+            };
+
+            let mut mvhd = vec![0_u8; 100];
+            mvhd[12..16].copy_from_slice(&48_000_u32.to_be_bytes());
+            mvhd[16..20].copy_from_slice(&(6_u32 * 1024).to_be_bytes());
+
+            let mut moov_payload = Vec::new();
+            moov_payload.extend(make_box(b"mvhd", &mvhd));
+            moov_payload.extend(build_audio_trak("SparseA", &t0_payloads));
+            moov_payload.extend(build_audio_trak("SparseB", &t1_payloads));
+            let moov_box = make_box(b"moov", &moov_payload);
+
+            // Put `moov` BEFORE `mdat` when truncating `mdat` so `moov` remains readable and
+            // sample reads hit EOF inside `mdat`.
+            let mut file_bytes = Vec::new();
+            if truncate_tail_bytes > 0 {
+                // Recompute offsets with moov before mdat by shifting sample offsets by moov_box.len().
+                let shift = moov_box.len();
+                let shifted_t0: Vec<(&[u8], usize)> =
+                    t0_payloads.iter().map(|&(b, o)| (b, o + shift)).collect();
+                let shifted_t1: Vec<(&[u8], usize)> =
+                    t1_payloads.iter().map(|&(b, o)| (b, o + shift)).collect();
+                let mut moov_shifted = Vec::new();
+                moov_shifted.extend(make_box(b"mvhd", &mvhd));
+                moov_shifted.extend(build_audio_trak("SparseA", &shifted_t0));
+                moov_shifted.extend(build_audio_trak("SparseB", &shifted_t1));
+                let moov_shifted_box = make_box(b"moov", &moov_shifted);
+                assert_eq!(moov_shifted_box.len(), shift);
+
+                file_bytes.extend_from_slice(&ftyp);
+                file_bytes.extend_from_slice(&moov_shifted_box);
+                file_bytes.extend_from_slice(&1_u32.to_be_bytes());
+                file_bytes.extend_from_slice(b"mdat");
+                file_bytes.extend_from_slice(&(16 + mdat_data.len() as u64).to_be_bytes());
+                file_bytes.extend_from_slice(&mdat_data[..mdat_data.len() - truncate_tail_bytes]);
+            } else {
+                file_bytes.extend_from_slice(&ftyp);
+                file_bytes.extend_from_slice(&1_u32.to_be_bytes());
+                file_bytes.extend_from_slice(b"mdat");
+                file_bytes.extend_from_slice(&(16 + mdat_data.len() as u64).to_be_bytes());
+                file_bytes.extend_from_slice(&mdat_data);
+                file_bytes.extend_from_slice(&moov_box);
+            }
+            std::fs::write(path, &file_bytes).expect("write custom mp4");
+            (
+                t0_payloads
+                    .iter()
+                    .map(|&(b, _)| b.to_vec())
+                    .collect::<Vec<_>>(),
+                t1_payloads
+                    .iter()
+                    .map(|&(b, _)| b.to_vec())
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        for use_co64 in [false, true] {
+            let tag = if use_co64 { "co64" } else { "stco" };
+            let ok_path = dir.join(format!("sparse_nonmono_{tag}.mp4"));
+            let (want_t0, want_t1) = build_custom_mp4(&ok_path, use_co64, 0);
+
+            // Full extraction preserves exact order, sparse/non-monotonic payloads, and zero-sized samples.
+            let tracks = extract_all_mp4_audio_tracks(&ok_path).expect("extract_all sparse");
+            assert_eq!(tracks.len(), 2);
+            assert_eq!(tracks[0].label(), "SparseA");
+            assert_eq!(tracks[1].label(), "SparseB");
+            assert_eq!(
+                tracks[0]
+                    .sample_bytes()
+                    .map(<[u8]>::to_vec)
+                    .collect::<Vec<_>>(),
+                want_t0
+            );
+            assert_eq!(
+                tracks[1]
+                    .sample_bytes()
+                    .map(<[u8]>::to_vec)
+                    .collect::<Vec<_>>(),
+                want_t1
+            );
+
+            // Sliced extraction over samples 1..=4 (1024..5120 ticks @ 48 kHz).
+            let start_s = 1024.0 / 48_000.0;
+            let end_s = 5120.0 / 48_000.0;
+            let sliced =
+                extract_mp4_audio_tracks(&ok_path, start_s, end_s).expect("extract sliced");
+            assert_eq!(sliced.len(), 2);
+            assert_eq!(
+                sliced[0]
+                    .sample_bytes()
+                    .map(<[u8]>::to_vec)
+                    .collect::<Vec<_>>(),
+                want_t0[1..5].to_vec()
+            );
+            assert_eq!(
+                sliced[1]
+                    .sample_bytes()
+                    .map(<[u8]>::to_vec)
+                    .collect::<Vec<_>>(),
+                want_t1[1..4].to_vec()
+            );
+
+            // Stream reader handles sparse/non-monotonic jumps and zero-sized samples.
+            let mut streams = open_mp4_audio_track_streams(&ok_path).expect("open sparse streams");
+            let mut buf = Vec::new();
+            for (i, want) in want_t0.iter().enumerate() {
+                assert!(streams[0].read_sample_into(i, &mut buf).expect("stream t0"));
+                assert_eq!(&buf, want);
+            }
+            for (i, want) in want_t1.iter().enumerate() {
+                assert!(streams[1].read_sample_into(i, &mut buf).expect("stream t1"));
+                assert_eq!(&buf, want);
+            }
+
+            // Truncated mdat (cuts off T1-S3 at 310 KiB) returns UnexpectedEof cleanly across all APIs.
+            let trunc_path = dir.join(format!("sparse_truncated_{tag}.mp4"));
+            let _ = build_custom_mp4(&trunc_path, use_co64, 20 * 1024);
+            match extract_all_mp4_audio_tracks(&trunc_path) {
+                Err(TrimError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+                Err(other) => {
+                    panic!("expected UnexpectedEof from extract_all ({tag}), got {other:?}")
+                }
+                Ok(tracks) => panic!(
+                    "expected UnexpectedEof from extract_all ({tag}), got Ok({} tracks)",
+                    tracks.len()
+                ),
+            }
+            match extract_mp4_audio_tracks(&trunc_path, 0.0, 1.0) {
+                Err(TrimError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+                Err(other) => {
+                    panic!("expected UnexpectedEof from extract_sliced ({tag}), got {other:?}")
+                }
+                Ok(tracks) => panic!(
+                    "expected UnexpectedEof from extract_sliced ({tag}), got Ok({} tracks)",
+                    tracks.len()
+                ),
+            }
+            let mut t_streams =
+                open_mp4_audio_track_streams(&trunc_path).expect("open truncated streams");
+            match t_streams[1].read_sample_into(3, &mut buf) {
+                Err(TrimError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+                other => panic!("expected UnexpectedEof from stream ({tag}), got {other:?}"),
+            }
+            // After an I/O error, subsequent reads of valid earlier samples still succeed.
+            assert!(
+                t_streams[1]
+                    .read_sample_into(0, &mut buf)
+                    .expect("recover after eof")
+            );
+            assert_eq!(buf, want_t1[0]);
+
+            let _ = std::fs::remove_file(&ok_path);
+            let _ = std::fs::remove_file(&trunc_path);
+        }
     }
 }

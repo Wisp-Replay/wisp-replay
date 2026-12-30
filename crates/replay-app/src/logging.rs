@@ -9,7 +9,10 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,7 +24,15 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle,
+};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows_core::PCWSTR;
@@ -125,6 +136,181 @@ pub(crate) fn with_forced_log_lock_failure<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+const LOG_FILE_SHARE_MODE: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0;
+
+fn fnv1a_lower_path_hash(path: &Path) -> u64 {
+    let key_str = path.to_string_lossy().to_ascii_lowercase();
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for b in key_str.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn create_named_log_mutex_handle(path: &Path) -> io::Result<HANDLE> {
+    #[cfg(test)]
+    if FORCE_LOG_LOCK_FAILURE.with(std::cell::Cell::get) {
+        LOG_LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "injected cross-process log mutex acquisition failure",
+        ));
+    }
+
+    let hash = fnv1a_lower_path_hash(path.parent().unwrap_or(path));
+    let name = format!("Local\\WispLogLock_{hash:016x}");
+    let wide: Vec<u16> = OsStr::new(&name).encode_wide().chain(Some(0)).collect();
+    // SAFETY: Standard Win32 `CreateMutexW`; caller owns and closes the returned `HANDLE`.
+    unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.map_err(|err| {
+        LOG_LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
+        io::Error::other(format!("create cross-process log mutex failed: {err}"))
+    })
+}
+
+fn wait_named_log_mutex_handle(handle: HANDLE, timeout_ms: u32) -> io::Result<()> {
+    #[cfg(test)]
+    if FORCE_LOG_LOCK_FAILURE.with(std::cell::Cell::get) {
+        LOG_LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "injected cross-process log mutex acquisition failure",
+        ));
+    }
+
+    // SAFETY: `handle` is an open Win32 mutex handle; bounded wait prevents unbounded stalls.
+    let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
+    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+        return Ok(());
+    }
+    LOG_LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
+    if wait == WAIT_TIMEOUT {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out acquiring cross-process log mutex",
+        ));
+    }
+    Err(io::Error::other(format!(
+        "cross-process log mutex wait failed: {wait:?}"
+    )))
+}
+
+/// Cached Win32 named mutex handle reused across `BoundedRotatingLogFile::write_bounded` calls
+/// without recreating the kernel object on every log line.
+struct CachedCrossProcessMutex {
+    handle: HANDLE,
+}
+
+// SAFETY: A Win32 mutex `HANDLE` is process-wide; ownership is only held temporarily on the
+// calling thread inside `CachedCrossProcessMutexGuard` (which is `!Send`) and closed in `Drop`.
+unsafe impl Send for CachedCrossProcessMutex {}
+
+struct CachedCrossProcessMutexGuard<'a> {
+    handle: HANDLE,
+    // PhantomData<*mut ()> makes the guard `!Send` so `ReleaseMutex` always runs on the locking thread.
+    _not_send: PhantomData<(&'a CachedCrossProcessMutex, *mut ())>,
+}
+
+impl CachedCrossProcessMutex {
+    fn open_for_path(path: &Path) -> io::Result<Self> {
+        let handle = create_named_log_mutex_handle(path)?;
+        Ok(Self { handle })
+    }
+
+    fn lock(&self, timeout_ms: u32) -> io::Result<CachedCrossProcessMutexGuard<'_>> {
+        wait_named_log_mutex_handle(self.handle, timeout_ms)?;
+        Ok(CachedCrossProcessMutexGuard {
+            handle: self.handle,
+            _not_send: PhantomData,
+        })
+    }
+}
+
+impl Drop for CachedCrossProcessMutexGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Releases the Win32 mutex acquired on this same thread in `lock()`.
+        unsafe {
+            let _ = ReleaseMutex(self.handle);
+        }
+    }
+}
+
+impl Drop for CachedCrossProcessMutex {
+    fn drop(&mut self) {
+        // SAFETY: Closes the cached Win32 mutex handle created in `open_for_path`.
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Cross-process 8-byte pagefile-backed generation counter (`Local\WispLogGen_<hash>`) incremented
+/// under the held log mutex whenever `active_path` rotates to `prev_path`, allowing sibling
+/// processes with persistent append handles to detect rotations without `CreateFileW` per line.
+struct SharedLogGeneration {
+    mapping: HANDLE,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+}
+
+// SAFETY: Both the pagefile mapping handle and mapped 8-byte `AtomicU64` view are process-wide
+// kernel resources; access is atomic and unmapped/closed strictly in `Drop`.
+unsafe impl Send for SharedLogGeneration {}
+
+impl SharedLogGeneration {
+    fn open_for_path(active_path: &Path) -> Option<Self> {
+        let hash = fnv1a_lower_path_hash(active_path);
+        let name = format!("Local\\WispLogGen_{hash:016x}");
+        let wide: Vec<u16> = OsStr::new(&name).encode_wide().chain(Some(0)).collect();
+        // SAFETY: Standard Win32 pagefile-backed named section (`INVALID_HANDLE_VALUE`, 8 bytes);
+        // zero disk I/O, cleaned up in `Drop`.
+        let mapping = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                8,
+                PCWSTR(wide.as_ptr()),
+            )
+        }
+        .ok()?;
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 8) };
+        if view.Value.is_null() {
+            unsafe {
+                let _ = CloseHandle(mapping);
+            }
+            return None;
+        }
+        Some(Self { mapping, view })
+    }
+
+    fn counter(&self) -> &AtomicU64 {
+        // SAFETY: `MapViewOfFile` returns a 64 KiB-aligned pointer to at least 8 writable bytes
+        // backed by the system paging file for the entire lifetime of `self`.
+        unsafe { &*(self.view.Value as *const AtomicU64) }
+    }
+
+    fn load(&self) -> u64 {
+        self.counter().load(Ordering::Acquire)
+    }
+
+    fn bump(&self) -> u64 {
+        self.counter()
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+}
+
+impl Drop for SharedLogGeneration {
+    fn drop(&mut self) {
+        // SAFETY: Unmaps the view and closes the mapping handle created in `open_for_path`.
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self.mapping);
+        }
+    }
+}
+
 /// Cross-process Windows named mutex guarding log/crash rotation and append across Wisp's
 /// daemon, `--app-window`, and overlay processes.
 ///
@@ -141,49 +327,17 @@ impl CrossProcessLogLock {
     }
 
     fn acquire_for_path_with_timeout(path: &Path, timeout_ms: u32) -> io::Result<Self> {
-        #[cfg(test)]
-        if FORCE_LOG_LOCK_FAILURE.with(std::cell::Cell::get) {
-            LOG_LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "injected cross-process log mutex acquisition failure",
-            ));
-        }
-
-        let key_dir = path.parent().unwrap_or(path);
-        let key_str = key_dir.to_string_lossy().to_ascii_lowercase();
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for b in key_str.as_bytes() {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        let name = format!("Local\\WispLogLock_{hash:016x}");
-        let wide: Vec<u16> = OsStr::new(&name).encode_wide().chain(Some(0)).collect();
-        // SAFETY: Standard Win32 `CreateMutexW` + bounded `WaitForSingleObject`; handle is released
-        // and closed in `Drop`.
-        let handle =
-            unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.map_err(|err| {
-                LOG_LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
-                io::Error::other(format!("create cross-process log mutex failed: {err}"))
-            })?;
-        let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
-        let acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
-        if !acquired {
+        let handle = create_named_log_mutex_handle(path)?;
+        if let Err(err) = wait_named_log_mutex_handle(handle, timeout_ms) {
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            LOG_LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
-            if wait == WAIT_TIMEOUT {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out acquiring cross-process log mutex",
-                ));
-            }
-            return Err(io::Error::other(format!(
-                "cross-process log mutex wait failed: {wait:?}"
-            )));
+            return Err(err);
         }
-        Ok(Self { handle, acquired })
+        Ok(Self {
+            handle,
+            acquired: true,
+        })
     }
 }
 
@@ -474,166 +628,393 @@ pub fn install_panic_hook(role: &'static str) {
     }));
 }
 
-// ── Bulletproof Secret & PII Scrubber (Zero Regex Crate Bloat) ───────────────────────────────
+// ── Bulletproof Secret & PII Scrubber (Zero Regex Crate Bloat, Single-Pass Zero-Alloc) ──────
+
+const SCRUB_FLAG_HOME: u8 = 1 << 0;
+const SCRUB_FLAG_COLON: u8 = 1 << 1;
+const SCRUB_FLAG_WISP: u8 = 1 << 2;
+const SCRUB_FLAG_BEARER_BASIC: u8 = 1 << 3;
+const SCRUB_FLAG_JWS: u8 = 1 << 4;
+const SCRUB_FLAG_SECRET_KEY: u8 = 1 << 5;
+const SCRUB_FLAG_EMAIL: u8 = 1 << 6;
+const SCRUB_FLAG_UUID: u8 = 1 << 7;
+
+struct ScrubTables {
+    dispatch: [u8; 256],
+    home_patterns: Vec<Box<[u8]>>,
+    home_second_lower: Option<u8>,
+}
+
+const fn base_scrub_dispatch() -> [u8; 256] {
+    let mut t = [0_u8; 256];
+    t[b':' as usize] |= SCRUB_FLAG_COLON;
+    t[b'w' as usize] |= SCRUB_FLAG_WISP;
+    t[b'b' as usize] |= SCRUB_FLAG_BEARER_BASIC;
+    t[b'B' as usize] |= SCRUB_FLAG_BEARER_BASIC;
+    t[b'e' as usize] |= SCRUB_FLAG_JWS;
+    t[b'@' as usize] |= SCRUB_FLAG_EMAIL;
+    t[b'-' as usize] |= SCRUB_FLAG_UUID;
+
+    // First bytes of all 23 named secret/credential/account keys (ASCII case-insensitive).
+    let key_starts = b"aclprstux";
+    let mut k = 0;
+    while k < key_starts.len() {
+        let lower = key_starts[k];
+        let upper = lower - 32;
+        t[lower as usize] |= SCRUB_FLAG_SECRET_KEY;
+        t[upper as usize] |= SCRUB_FLAG_SECRET_KEY;
+        k += 1;
+    }
+    t
+}
+
+fn scrub_tables() -> &'static ScrubTables {
+    static TABLES: OnceLock<ScrubTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut dispatch = base_scrub_dispatch();
+        let mut home_patterns: Vec<Box<[u8]>> = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            let home_bs = home.to_string_lossy().to_string();
+            if !home_bs.is_empty() {
+                let home_json_bs = home_bs.replace('\\', "\\\\");
+                let home_fs = home_bs.replace('\\', "/");
+                let mut raw = vec![home_json_bs, home_bs, home_fs];
+                // Longest-first so JSON-escaped `C:\\Users\\Name` matches before `C:\Users\Name`.
+                raw.sort_by_key(|a| std::cmp::Reverse(a.len()));
+                raw.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+                for s in raw {
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let pat = s.to_ascii_lowercase().into_bytes().into_boxed_slice();
+                    if let Some(&b0) = pat.first() {
+                        dispatch[b0 as usize] |= SCRUB_FLAG_HOME;
+                        if b0.is_ascii_lowercase() {
+                            dispatch[(b0 - 32) as usize] |= SCRUB_FLAG_HOME;
+                        }
+                    }
+                    home_patterns.push(pat);
+                }
+            }
+        }
+        let home_second_lower = home_patterns
+            .first()
+            .and_then(|p| p.get(1).copied())
+            .filter(|&b1| home_patterns.iter().all(|p| p.get(1) == Some(&b1)));
+        ScrubTables {
+            dispatch,
+            home_patterns,
+            home_second_lower,
+        }
+    })
+}
+
+/// Scrub secrets, auth tokens, compact JWS strings, emails, Riot PUUIDs/Subjects, and Windows
+/// user profile paths from text so `wisp.log`, `crash.log`, and Export Diagnostics `.zip` bundles
+/// are always safe to share in Discord or public issue trackers.
+///
+/// Returns `Cow::Borrowed(input)` with zero heap allocations on clean text.
+#[must_use]
+pub fn scrub_sensitive_text_cow(input: &str) -> Cow<'_, str> {
+    if input.is_empty() {
+        return Cow::Borrowed(input);
+    }
+    let tables = scrub_tables();
+    let dispatch = &tables.dispatch;
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+
+    let mut out: Option<String> = None;
+    let mut last_copied = 0_usize;
+    let mut i = 0_usize;
+
+    while i < len {
+        let flags = dispatch[bytes[i] as usize];
+        if flags == 0 {
+            i += 1;
+            continue;
+        }
+
+        // 1. Current user's cached `%USERPROFILE%` home-directory variants (longest-first).
+        if (flags & SCRUB_FLAG_HOME) != 0
+            && let Some(end) = try_match_home_dir(bytes, i, tables)
+        {
+            emit_scrub_replacement(input, &mut out, &mut last_copied, i, end, "%USERPROFILE%");
+            i = end;
+            continue;
+        }
+
+        // 2. Generic `<Drive>:\Users\<name>`, `<Drive>:/Users/<name>`, or `<Drive>:\\Users\\<name>`.
+        if (flags & SCRUB_FLAG_COLON) != 0
+            && let Some((start, end)) =
+                try_match_windows_users_path_at_colon(input, bytes, i, last_copied)
+        {
+            emit_scrub_replacement(
+                input,
+                &mut out,
+                &mut last_copied,
+                start,
+                end,
+                "%USERPROFILE%",
+            );
+            i = end;
+            continue;
+        }
+
+        // 3. Wisp access/refresh tokens (`wisp_at_*`, `wisp_rt_*`).
+        if (flags & SCRUB_FLAG_WISP) != 0
+            && let Some((end, replacement)) = try_match_wisp_token(bytes, i)
+        {
+            emit_scrub_replacement(input, &mut out, &mut last_copied, i, end, replacement);
+            i = end;
+            continue;
+        }
+
+        // 4. `Bearer <tok>` and `Basic <cred>` authorization values.
+        if (flags & SCRUB_FLAG_BEARER_BASIC) != 0
+            && let Some(m) = try_match_bearer_or_basic(input, bytes, i)
+        {
+            match m {
+                BearerOrBasicMatch::SkipClean(end) => {
+                    i = end;
+                    continue;
+                }
+                BearerOrBasicMatch::Redact {
+                    val_start,
+                    val_end,
+                    replacement,
+                } => {
+                    emit_scrub_replacement(
+                        input,
+                        &mut out,
+                        &mut last_copied,
+                        val_start,
+                        val_end,
+                        replacement,
+                    );
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+
+        // 5. 3-part compact JWS/JWT strings (`eyJ<hdr>.eyJ<pay>.<sig>`).
+        if (flags & SCRUB_FLAG_JWS) != 0
+            && let Some(end) = try_match_compact_jws(bytes, i)
+        {
+            emit_scrub_replacement(input, &mut out, &mut last_copied, i, end, "[REDACTED_JWS]");
+            i = end;
+            continue;
+        }
+
+        // 6. Named secret/credential/account key-value fields (23 keys in JSON/TOML/headers/query).
+        if (flags & SCRUB_FLAG_SECRET_KEY) != 0
+            && let Some(m) = try_match_named_secret_field(input, bytes, i)
+        {
+            match m {
+                NamedSecretMatch::SkipClean(end) => {
+                    i = end;
+                    continue;
+                }
+                NamedSecretMatch::Redact {
+                    val_start,
+                    val_end,
+                    advance_to,
+                } => {
+                    emit_scrub_replacement(
+                        input,
+                        &mut out,
+                        &mut last_copied,
+                        val_start,
+                        val_end,
+                        "[REDACTED]",
+                    );
+                    i = advance_to;
+                    continue;
+                }
+            }
+        }
+
+        // 7. Email addresses (`local@domain.tld`).
+        if (flags & SCRUB_FLAG_EMAIL) != 0
+            && let Some((start, end)) = try_match_email_at(input, bytes, i, last_copied)
+        {
+            emit_scrub_replacement(
+                input,
+                &mut out,
+                &mut last_copied,
+                start,
+                end,
+                "[REDACTED_EMAIL]",
+            );
+            i = end;
+            continue;
+        }
+
+        // 8. 36-char RFC 4122 UUIDs (Riot PUUIDs / Subject & WASAPI device GUIDs), anchored on first `-`.
+        if (flags & SCRUB_FLAG_UUID) != 0
+            && let Some((start, end)) = try_match_uuid_at_dash(input, bytes, i, last_copied)
+        {
+            emit_scrub_replacement(
+                input,
+                &mut out,
+                &mut last_copied,
+                start,
+                end,
+                "[REDACTED_PUUID]",
+            );
+            i = end;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[last_copied..]);
+            Cow::Owned(buf)
+        }
+    }
+}
 
 /// Scrub secrets, auth tokens, compact JWS strings, emails, Riot PUUIDs/Subjects, and Windows
 /// user profile paths from text so `wisp.log`, `crash.log`, and Export Diagnostics `.zip` bundles
 /// are always safe to share in Discord or public issue trackers.
 #[must_use]
 pub fn scrub_sensitive_text(input: &str) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-    let s = redact_home_paths(input);
-    let s = redact_windows_users_paths(&s);
-    let s = redact_wisp_tokens(&s);
-    let s = redact_bearer_tokens(&s);
-    let s = redact_compact_jws(&s);
-    let s = redact_named_secret_fields(&s);
-    let s = redact_emails(&s);
-    redact_uuids(&s)
+    scrub_sensitive_text_cow(input).into_owned()
 }
 
-fn redact_home_paths(input: &str) -> String {
-    let Some(home) = dirs::home_dir() else {
-        return input.to_string();
-    };
-    let home_bs = home.to_string_lossy().to_string();
-    let home_fs = home_bs.replace('\\', "/");
-    let home_json_bs = home_bs.replace('\\', "\\\\");
-    let mut out = replace_ascii_case_insensitive(input, &home_json_bs, "%USERPROFILE%");
-    out = replace_ascii_case_insensitive(&out, &home_bs, "%USERPROFILE%");
-    if home_fs != home_bs {
-        out = replace_ascii_case_insensitive(&out, &home_fs, "%USERPROFILE%");
-    }
-    out
+#[inline]
+fn emit_scrub_replacement(
+    input: &str,
+    out: &mut Option<String>,
+    last_copied: &mut usize,
+    match_start: usize,
+    match_end: usize,
+    replacement: &str,
+) {
+    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+    buf.push_str(&input[*last_copied..match_start]);
+    buf.push_str(replacement);
+    *last_copied = match_end;
 }
 
-fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return haystack.to_string();
+#[inline]
+fn try_match_home_dir(bytes: &[u8], i: usize, tables: &ScrubTables) -> Option<usize> {
+    if let Some(b1) = tables.home_second_lower
+        && bytes
+            .get(i + 1)
+            .is_none_or(|&x| x.to_ascii_lowercase() != b1)
+    {
+        return None;
     }
-    let hay_low = haystack.to_ascii_lowercase();
-    let needle_low = needle.to_ascii_lowercase();
-    let mut out = String::with_capacity(haystack.len());
-    let mut pos = 0_usize;
-    while let Some(rel) = hay_low[pos..].find(&needle_low) {
-        let match_start = pos + rel;
-        out.push_str(&haystack[pos..match_start]);
-        out.push_str(replacement);
-        pos = match_start + needle.len();
-    }
-    out.push_str(&haystack[pos..]);
-    out
-}
-
-/// Redact any `<Drive>:\Users\<name>`, `<Drive>:/Users/<name>`, or JSON-escaped
-/// `<Drive>:\\Users\\<name>` path even if a log contains paths from another Windows profile.
-fn redact_windows_users_paths(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        if i + 9 <= bytes.len() && bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' {
-            let sep1_len = if i + 3 < bytes.len() && bytes[i + 2] == b'\\' && bytes[i + 3] == b'\\'
-            {
-                2
-            } else if bytes[i + 2] == b'\\' || bytes[i + 2] == b'/' {
-                1
-            } else {
-                0
-            };
-            let users_start = i + 2 + sep1_len;
-            if sep1_len > 0
-                && users_start + 6 <= bytes.len()
-                && bytes[users_start..users_start + 5].eq_ignore_ascii_case(b"users")
-            {
-                let after_users = users_start + 5;
-                let sep2_len = if after_users + 1 < bytes.len()
-                    && bytes[after_users] == b'\\'
-                    && bytes[after_users + 1] == b'\\'
-                {
-                    2
-                } else if after_users < bytes.len()
-                    && (bytes[after_users] == b'\\' || bytes[after_users] == b'/')
-                {
-                    1
-                } else {
-                    0
-                };
-                if sep2_len > 0 {
-                    let name_start = after_users + sep2_len;
-                    let mut name_end = name_start;
-                    while name_end < bytes.len()
-                        && !matches!(
-                            bytes[name_end],
-                            b'\\'
-                                | b'/'
-                                | b' '
-                                | b'\t'
-                                | b'\r'
-                                | b'\n'
-                                | b'"'
-                                | b'\''
-                                | b','
-                                | b';'
-                                | b')'
-                                | b']'
-                                | b'>'
-                        )
-                    {
-                        name_end += 1;
-                    }
-                    let uname = &input[name_start..name_end];
-                    if !uname.is_empty()
-                        && !uname.eq_ignore_ascii_case("public")
-                        && !uname.eq_ignore_ascii_case("default")
-                        && !uname.eq_ignore_ascii_case("all")
-                    {
-                        out.push_str("%USERPROFILE%");
-                        i = name_end;
-                        continue;
-                    }
-                }
-            }
+    for pat in &tables.home_patterns {
+        let plen = pat.len();
+        if i + plen <= bytes.len() && bytes[i..i + plen].eq_ignore_ascii_case(pat) {
+            return Some(i + plen);
         }
-        let ch = input[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
     }
-    out
+    None
 }
 
+/// Match `<Drive>:\Users\<name>`, `<Drive>:/Users/<name>`, or JSON-escaped
+/// `<Drive>:\\Users\\<name>` anchored at the `:` byte.
+#[inline]
+fn try_match_windows_users_path_at_colon(
+    input: &str,
+    bytes: &[u8],
+    colon: usize,
+    last_copied: usize,
+) -> Option<(usize, usize)> {
+    if colon <= last_copied || !bytes[colon - 1].is_ascii_alphabetic() {
+        return None;
+    }
+    let sep1_len =
+        if colon + 2 < bytes.len() && bytes[colon + 1] == b'\\' && bytes[colon + 2] == b'\\' {
+            2
+        } else if colon + 1 < bytes.len() && (bytes[colon + 1] == b'\\' || bytes[colon + 1] == b'/')
+        {
+            1
+        } else {
+            return None;
+        };
+    let users_start = colon + 1 + sep1_len;
+    if users_start + 6 > bytes.len()
+        || !bytes[users_start..users_start + 5].eq_ignore_ascii_case(b"users")
+    {
+        return None;
+    }
+    let after_users = users_start + 5;
+    let sep2_len = if after_users + 1 < bytes.len()
+        && bytes[after_users] == b'\\'
+        && bytes[after_users + 1] == b'\\'
+    {
+        2
+    } else if after_users < bytes.len()
+        && (bytes[after_users] == b'\\' || bytes[after_users] == b'/')
+    {
+        1
+    } else {
+        return None;
+    };
+    let name_start = after_users + sep2_len;
+    let mut name_end = name_start;
+    while name_end < bytes.len()
+        && !matches!(
+            bytes[name_end],
+            b'\\'
+                | b'/'
+                | b' '
+                | b'\t'
+                | b'\r'
+                | b'\n'
+                | b'"'
+                | b'\''
+                | b','
+                | b';'
+                | b')'
+                | b']'
+                | b'>'
+        )
+    {
+        name_end += 1;
+    }
+    let uname = &input[name_start..name_end];
+    if uname.is_empty()
+        || uname.eq_ignore_ascii_case("public")
+        || uname.eq_ignore_ascii_case("default")
+        || uname.eq_ignore_ascii_case("all")
+    {
+        return None;
+    }
+    Some((colon - 1, name_end))
+}
+
+#[inline]
 fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~' | b'+')
 }
 
-fn redact_wisp_tokens(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"wisp_at_") {
-            let mut end = i + 8;
-            while end < bytes.len() && is_token_char(bytes[end]) {
-                end += 1;
-            }
-            out.push_str("[REDACTED_WISP_ACCESS_TOKEN]");
-            i = end;
-        } else if bytes[i..].starts_with(b"wisp_rt_") {
-            let mut end = i + 8;
-            while end < bytes.len() && is_token_char(bytes[end]) {
-                end += 1;
-            }
-            out.push_str("[REDACTED_WISP_REFRESH_TOKEN]");
-            i = end;
-        } else {
-            let ch = input[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+#[inline]
+fn try_match_wisp_token(bytes: &[u8], i: usize) -> Option<(usize, &'static str)> {
+    if i + 8 > bytes.len() || bytes[i + 1] != b'i' {
+        return None;
     }
-    out
+    let replacement = if bytes[i..].starts_with(b"wisp_at_") {
+        "[REDACTED_WISP_ACCESS_TOKEN]"
+    } else if bytes[i..].starts_with(b"wisp_rt_") {
+        "[REDACTED_WISP_REFRESH_TOKEN]"
+    } else {
+        return None;
+    };
+    let mut end = i + 8;
+    while end < bytes.len() && is_token_char(bytes[end]) {
+        end += 1;
+    }
+    Some((end, replacement))
 }
 
 /// Returns true when the text immediately preceding `"Basic "` is an explicit HTTP auth header
@@ -701,268 +1082,355 @@ fn looks_like_basic_auth_credential(tok: &str) -> bool {
             .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
 }
 
-fn redact_bearer_tokens(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        let scheme_len = if i + 7 <= bytes.len()
-            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
-            && (bytes[i + 6] == b' ' || bytes[i + 6] == b'\t')
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
-            6
-        } else if i + 6 <= bytes.len()
-            && bytes[i..i + 5].eq_ignore_ascii_case(b"basic")
-            && (bytes[i + 5] == b' ' || bytes[i + 5] == b'\t')
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
-            5
-        } else {
-            0
-        };
-        if scheme_len > 0 {
-            let mut tok_start = i + scheme_len + 1;
-            while tok_start < bytes.len() && (bytes[tok_start] == b' ' || bytes[tok_start] == b'\t')
-            {
-                tok_start += 1;
-            }
-            // Keep scrubbing idempotent: never re-redact an existing `[REDACTED...]` placeholder.
-            if input[tok_start..].starts_with("[REDACTED")
-                && let Some(close_rel) = input[tok_start..].find(']')
-            {
-                let end = tok_start + close_rel + 1;
-                out.push_str(&input[i..end]);
-                i = end;
-                continue;
-            }
-            let mut tok_end = tok_start;
-            while tok_end < bytes.len()
-                && !bytes[tok_end].is_ascii_whitespace()
-                && !matches!(bytes[tok_end], b'"' | b'\'' | b',' | b'}' | b']' | b')')
-            {
-                tok_end += 1;
-            }
-            if tok_end > tok_start {
-                let tok = &input[tok_start..tok_end];
-                let should_redact = if scheme_len == 6 {
-                    // Always redact `Bearer <token>` fail-closed.
-                    true
-                } else {
-                    // Redact `Basic <cred>` when under an explicit auth header or matching RFC 7617
-                    // Base64 credential shape; preserve benign names like `Microsoft Basic Render Driver`.
-                    has_explicit_auth_header_prefix(&input[..i])
-                        || looks_like_basic_auth_credential(tok)
-                };
-                if should_redact {
-                    out.push_str(&input[i..tok_start]);
-                    out.push_str("[REDACTED]");
-                    i = tok_end;
-                    continue;
-                }
-            }
-        }
-        let ch = input[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+enum BearerOrBasicMatch {
+    SkipClean(usize),
+    Redact {
+        val_start: usize,
+        val_end: usize,
+        replacement: &'static str,
+    },
 }
 
+#[inline]
+fn try_match_bearer_or_basic(input: &str, bytes: &[u8], i: usize) -> Option<BearerOrBasicMatch> {
+    if i + 6 > bytes.len() || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
+        return None;
+    }
+    let b1 = bytes[i + 1] | 0x20;
+    let scheme_len = if b1 == b'e'
+        && i + 7 <= bytes.len()
+        && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+        && (bytes[i + 6] == b' ' || bytes[i + 6] == b'\t')
+    {
+        6
+    } else if b1 == b'a'
+        && bytes[i..i + 5].eq_ignore_ascii_case(b"basic")
+        && (bytes[i + 5] == b' ' || bytes[i + 5] == b'\t')
+    {
+        5
+    } else {
+        return None;
+    };
+
+    let mut tok_start = i + scheme_len + 1;
+    while tok_start < bytes.len() && (bytes[tok_start] == b' ' || bytes[tok_start] == b'\t') {
+        tok_start += 1;
+    }
+    // Keep scrubbing idempotent: never re-redact an existing `[REDACTED...]` placeholder.
+    if input[tok_start..].starts_with("[REDACTED")
+        && let Some(close_rel) = input[tok_start..].find(']')
+    {
+        return Some(BearerOrBasicMatch::SkipClean(tok_start + close_rel + 1));
+    }
+    let mut tok_end = tok_start;
+    while tok_end < bytes.len()
+        && !bytes[tok_end].is_ascii_whitespace()
+        && !matches!(bytes[tok_end], b'"' | b'\'' | b',' | b'}' | b']' | b')')
+    {
+        tok_end += 1;
+    }
+    if tok_end == tok_start {
+        return None;
+    }
+    let tok = &input[tok_start..tok_end];
+    if scheme_len == 6 {
+        // Always redact `Bearer <token>` fail-closed; preserve specific Wisp token placeholder
+        // when the Bearer token itself is a pure `wisp_at_*` / `wisp_rt_*` token.
+        let replacement = if tok.starts_with("wisp_at_")
+            && tok.as_bytes()[8..].iter().all(|&b| is_token_char(b))
+        {
+            "[REDACTED_WISP_ACCESS_TOKEN]"
+        } else if tok.starts_with("wisp_rt_")
+            && tok.as_bytes()[8..].iter().all(|&b| is_token_char(b))
+        {
+            "[REDACTED_WISP_REFRESH_TOKEN]"
+        } else {
+            "[REDACTED]"
+        };
+        return Some(BearerOrBasicMatch::Redact {
+            val_start: tok_start,
+            val_end: tok_end,
+            replacement,
+        });
+    }
+    // Redact `Basic <cred>` when under an explicit auth header or matching RFC 7617 Base64
+    // credential shape; preserve benign names like `Microsoft Basic Render Driver`.
+    if has_explicit_auth_header_prefix(&input[..i]) || looks_like_basic_auth_credential(tok) {
+        return Some(BearerOrBasicMatch::Redact {
+            val_start: tok_start,
+            val_end: tok_end,
+            replacement: "[REDACTED]",
+        });
+    }
+    None
+}
+
+#[inline]
 fn is_b64url_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
 }
 
-/// Redact 3-part compact JWS/JWT tokens (`eyJ<hdr>.eyJ<pay>.<sig>`).
-fn redact_compact_jws(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"eyJ") && (i == 0 || !is_b64url_char(bytes[i - 1])) {
-            let mut p1 = i;
-            while p1 < bytes.len() && is_b64url_char(bytes[p1]) {
-                p1 += 1;
-            }
-            if p1 > i + 6 && p1 < bytes.len() && bytes[p1] == b'.' {
-                let s2 = p1 + 1;
-                if bytes[s2..].starts_with(b"eyJ") {
-                    let mut p2 = s2;
-                    while p2 < bytes.len() && is_b64url_char(bytes[p2]) {
-                        p2 += 1;
-                    }
-                    if p2 > s2 + 6 && p2 < bytes.len() && bytes[p2] == b'.' {
-                        let s3 = p2 + 1;
-                        let mut p3 = s3;
-                        while p3 < bytes.len() && is_b64url_char(bytes[p3]) {
-                            p3 += 1;
-                        }
-                        if p3 > s3 + 8 {
-                            out.push_str("[REDACTED_JWS]");
-                            i = p3;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        let ch = input[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
+/// Match 3-part compact JWS/JWT tokens (`eyJ<hdr>.eyJ<pay>.<sig>`).
+#[inline]
+fn try_match_compact_jws(bytes: &[u8], i: usize) -> Option<usize> {
+    if i + 25 > bytes.len() || bytes[i + 1] != b'y' || bytes[i + 2] != b'J' {
+        return None;
     }
-    out
+    if i > 0 && is_b64url_char(bytes[i - 1]) {
+        return None;
+    }
+    let mut p1 = i + 3;
+    while p1 < bytes.len() && is_b64url_char(bytes[p1]) {
+        p1 += 1;
+    }
+    if p1 <= i + 6 || p1 >= bytes.len() || bytes[p1] != b'.' {
+        return None;
+    }
+    let s2 = p1 + 1;
+    if !bytes[s2..].starts_with(b"eyJ") {
+        return None;
+    }
+    let mut p2 = s2 + 3;
+    while p2 < bytes.len() && is_b64url_char(bytes[p2]) {
+        p2 += 1;
+    }
+    if p2 <= s2 + 6 || p2 >= bytes.len() || bytes[p2] != b'.' {
+        return None;
+    }
+    let s3 = p2 + 1;
+    let mut p3 = s3;
+    while p3 < bytes.len() && is_b64url_char(bytes[p3]) {
+        p3 += 1;
+    }
+    if p3 > s3 + 8 { Some(p3) } else { None }
 }
 
-/// Redact secret/credential/account key-value fields (`code_verifier`, `access_token`,
-/// `refresh_token`, `license_token`, `auth_token`, `x-wisp-token`, `password`, `account_id`, etc.)
-/// in JSON, TOML, HTTP headers, or query strings.
-fn redact_named_secret_fields(input: &str) -> String {
-    const KEYS: &[&str] = &[
-        "code_verifier",
-        "access_token",
-        "refresh_token",
-        "license_token",
-        "auth_token",
-        "x-wisp-token",
-        "x_wisp_token",
-        "session_token",
-        "client_secret",
-        "api_key",
-        "apikey",
-        "password",
-        "passwd",
-        "secret",
-        "cookie",
-        "set-cookie",
-        "account_id",
-        "user_id",
-        "puuid",
-        "steam_id",
-        "steamid",
-        "riot_id",
-        "token",
-    ];
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        let mut matched_key: Option<&str> = None;
-        for &key in KEYS {
-            let kb = key.as_bytes();
-            if i + kb.len() <= bytes.len()
-                && bytes[i..i + kb.len()].eq_ignore_ascii_case(kb)
-                && (i == 0
-                    || (!bytes[i - 1].is_ascii_alphanumeric()
-                        && bytes[i - 1] != b'_'
-                        && bytes[i - 1] != b'-'))
+/// Match one of the 23 named secret/credential/account keys using 2-byte ASCII dispatch.
+#[inline]
+fn match_named_secret_key_len(bytes: &[u8], i: usize) -> Option<usize> {
+    if i + 5 > bytes.len() {
+        return None;
+    }
+    if i > 0 {
+        let prev = bytes[i - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' {
+            return None;
+        }
+    }
+    let rest = &bytes[i..];
+    match (bytes[i] | 0x20, bytes[i + 1] | 0x20) {
+        (b'a', b'c') => {
+            if rest.len() >= 12 && rest[..12].eq_ignore_ascii_case(b"access_token") {
+                Some(12)
+            } else if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"account_id") {
+                Some(10)
+            } else {
+                None
+            }
+        }
+        (b'a', b'u') => {
+            (rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"auth_token")).then_some(10)
+        }
+        (b'a', b'p') => {
+            if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"api_key") {
+                Some(7)
+            } else if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"apikey") {
+                Some(6)
+            } else {
+                None
+            }
+        }
+        (b'c', b'o') => {
+            if rest.len() >= 13 && rest[..13].eq_ignore_ascii_case(b"code_verifier") {
+                Some(13)
+            } else if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"cookie") {
+                Some(6)
+            } else {
+                None
+            }
+        }
+        (b'c', b'l') => {
+            (rest.len() >= 13 && rest[..13].eq_ignore_ascii_case(b"client_secret")).then_some(13)
+        }
+        (b'l', b'i') => {
+            (rest.len() >= 13 && rest[..13].eq_ignore_ascii_case(b"license_token")).then_some(13)
+        }
+        (b'p', b'a') => {
+            if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"password") {
+                Some(8)
+            } else if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"passwd") {
+                Some(6)
+            } else {
+                None
+            }
+        }
+        (b'p', b'u') => rest[..5].eq_ignore_ascii_case(b"puuid").then_some(5),
+        (b'r', b'e') => {
+            (rest.len() >= 13 && rest[..13].eq_ignore_ascii_case(b"refresh_token")).then_some(13)
+        }
+        (b'r', b'i') => {
+            (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"riot_id")).then_some(7)
+        }
+        (b's', b'e') => {
+            if rest.len() >= 13 && rest[..13].eq_ignore_ascii_case(b"session_token") {
+                Some(13)
+            } else if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"set-cookie") {
+                Some(10)
+            } else if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"secret") {
+                Some(6)
+            } else {
+                None
+            }
+        }
+        (b's', b't') => {
+            if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"steam_id") {
+                Some(8)
+            } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"steamid") {
+                Some(7)
+            } else {
+                None
+            }
+        }
+        (b't', b'o') => rest[..5].eq_ignore_ascii_case(b"token").then_some(5),
+        (b'u', b's') => {
+            (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"user_id")).then_some(7)
+        }
+        (b'x', _) => {
+            if rest.len() >= 12
+                && (rest[..12].eq_ignore_ascii_case(b"x-wisp-token")
+                    || rest[..12].eq_ignore_ascii_case(b"x_wisp_token"))
             {
-                matched_key = Some(key);
-                break;
+                Some(12)
+            } else {
+                None
             }
         }
-        if let Some(key) = matched_key {
-            let mut j = i + key.len();
-            // Optional closing quote around JSON key
-            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                j += 1;
-            }
-            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                j += 1;
-            }
-            if j < bytes.len() && (bytes[j] == b':' || bytes[j] == b'=') {
-                j += 1;
-                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let quote = bytes[j];
-                    j += 1;
-                    let val_start = j;
-                    while j < bytes.len() && bytes[j] != quote && bytes[j] != b'\n' {
-                        j += 1;
-                    }
-                    if j > val_start {
-                        out.push_str(&input[i..val_start]);
-                        out.push_str("[REDACTED]");
-                        if j < bytes.len() && bytes[j] == quote {
-                            out.push(quote as char);
-                            j += 1;
-                        }
-                        i = j;
-                        continue;
-                    }
-                } else {
-                    let val_start = j;
-                    while j < bytes.len()
-                        && !bytes[j].is_ascii_whitespace()
-                        && !matches!(bytes[j], b'&' | b',' | b'}' | b']' | b';' | b')')
-                    {
-                        j += 1;
-                    }
-                    if j > val_start {
-                        out.push_str(&input[i..val_start]);
-                        out.push_str("[REDACTED]");
-                        i = j;
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = input[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
+        _ => None,
     }
-    out
 }
 
+enum NamedSecretMatch {
+    SkipClean(usize),
+    Redact {
+        val_start: usize,
+        val_end: usize,
+        advance_to: usize,
+    },
+}
+
+#[inline]
+fn try_match_named_secret_field(input: &str, bytes: &[u8], i: usize) -> Option<NamedSecretMatch> {
+    let key_len = match_named_secret_key_len(bytes, i)?;
+    let mut j = i + key_len;
+    // Optional closing quote around JSON key
+    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+        j += 1;
+    }
+    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+        j += 1;
+    }
+    if j >= bytes.len() || (bytes[j] != b':' && bytes[j] != b'=') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+        j += 1;
+    }
+    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+        let quote = bytes[j];
+        j += 1;
+        let val_start = j;
+        while j < bytes.len() && bytes[j] != quote && bytes[j] != b'\n' {
+            j += 1;
+        }
+        if j > val_start {
+            let advance_to = if j < bytes.len() && bytes[j] == quote {
+                j + 1
+            } else {
+                j
+            };
+            if &input[val_start..j] == "[REDACTED]" {
+                return Some(NamedSecretMatch::SkipClean(advance_to));
+            }
+            return Some(NamedSecretMatch::Redact {
+                val_start,
+                val_end: j,
+                advance_to,
+            });
+        }
+        return None;
+    }
+
+    let val_start = j;
+    if input[val_start..].starts_with("[REDACTED")
+        && let Some(close_rel) = input[val_start..].find(']')
+    {
+        return Some(NamedSecretMatch::SkipClean(val_start + close_rel + 1));
+    }
+    while j < bytes.len()
+        && !bytes[j].is_ascii_whitespace()
+        && !matches!(bytes[j], b'&' | b',' | b'}' | b']' | b';' | b')')
+    {
+        j += 1;
+    }
+    if j > val_start {
+        return Some(NamedSecretMatch::Redact {
+            val_start,
+            val_end: j,
+            advance_to: j,
+        });
+    }
+    None
+}
+
+#[inline]
 fn is_email_local(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
 }
 
+#[inline]
 fn is_email_domain(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
 }
 
-fn redact_emails(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0_usize;
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let mut local_start = i;
-            while local_start > cursor && is_email_local(bytes[local_start - 1]) {
-                local_start -= 1;
-            }
-            let mut dom_end = i + 1;
-            while dom_end < bytes.len() && is_email_domain(bytes[dom_end]) {
-                dom_end += 1;
-            }
-            while dom_end > i + 1 && bytes[dom_end - 1] == b'.' {
-                dom_end -= 1;
-            }
-            let local = &input[local_start..i];
-            let domain = &input[i + 1..dom_end];
-            let valid_domain = domain.rsplit_once('.').is_some_and(|(host, tld)| {
-                !host.is_empty()
-                    && tld.len() >= 2
-                    && tld.len() <= 16
-                    && tld.bytes().all(|b| b.is_ascii_alphabetic())
-            });
-            if !local.is_empty() && valid_domain {
-                out.push_str(&input[cursor..local_start]);
-                out.push_str("[REDACTED_EMAIL]");
-                cursor = dom_end;
-                i = dom_end;
-                continue;
-            }
-        }
-        i += 1;
+#[inline]
+fn has_valid_email_domain_after(input: &str, bytes: &[u8], at: usize) -> Option<usize> {
+    let mut dom_end = at + 1;
+    while dom_end < bytes.len() && is_email_domain(bytes[dom_end]) {
+        dom_end += 1;
     }
-    out.push_str(&input[cursor..]);
-    out
+    while dom_end > at + 1 && bytes[dom_end - 1] == b'.' {
+        dom_end -= 1;
+    }
+    let domain = &input[at + 1..dom_end];
+    let valid_domain = domain.rsplit_once('.').is_some_and(|(host, tld)| {
+        !host.is_empty()
+            && tld.len() >= 2
+            && tld.len() <= 16
+            && tld.bytes().all(|b| b.is_ascii_alphabetic())
+    });
+    valid_domain.then_some(dom_end)
 }
 
+#[inline]
+fn try_match_email_at(
+    input: &str,
+    bytes: &[u8],
+    at: usize,
+    last_copied: usize,
+) -> Option<(usize, usize)> {
+    let mut local_start = at;
+    while local_start > last_copied && is_email_local(bytes[local_start - 1]) {
+        local_start -= 1;
+    }
+    if local_start == at {
+        return None;
+    }
+    let dom_end = has_valid_email_domain_after(input, bytes, at)?;
+    Some((local_start, dom_end))
+}
+
+#[inline]
 fn is_uuid_at(bytes: &[u8], start: usize) -> bool {
     if start + 36 > bytes.len() {
         return false;
@@ -985,36 +1453,74 @@ fn is_uuid_at(bytes: &[u8], start: usize) -> bool {
     true
 }
 
-/// Redact 36-char RFC 4122 UUIDs (Riot PUUIDs / `BombPlayerState.Subject` & WASAPI device GUIDs).
-fn redact_uuids(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        if is_uuid_at(bytes, i) {
-            out.push_str("[REDACTED_PUUID]");
-            i += 36;
-        } else {
-            let ch = input[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+/// Match 36-char RFC 4122 UUIDs anchored at the first `-` byte (offset +8).
+#[inline]
+fn try_match_uuid_at_dash(
+    input: &str,
+    bytes: &[u8],
+    dash: usize,
+    last_copied: usize,
+) -> Option<(usize, usize)> {
+    if dash < last_copied + 8 || dash + 28 > bytes.len() {
+        return None;
     }
-    out
+    // Fast-reject non-UUID hyphens (dates, CLI flags, prose) before scanning hex digits.
+    if bytes[dash + 5] != b'-' || bytes[dash + 10] != b'-' || bytes[dash + 15] != b'-' {
+        return None;
+    }
+    let start = dash - 8;
+    if !is_uuid_at(bytes, start) {
+        return None;
+    }
+    // Preserve email-over-UUID precedence (e.g., `<uuid>@example.com` -> `[REDACTED_EMAIL]`).
+    let mut probe = start + 36;
+    while probe < bytes.len() && is_email_local(bytes[probe]) {
+        probe += 1;
+    }
+    if probe < bytes.len()
+        && bytes[probe] == b'@'
+        && has_valid_email_domain_after(input, bytes, probe).is_some()
+    {
+        return None;
+    }
+    Some((start, start + 36))
 }
 
 // ── Bounded Rotating Log File & Scrubbing Tee Writer for `tracing_subscriber` ───────────────
 
+fn open_shared_append_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .share_mode(LOG_FILE_SHARE_MODE)
+        .open(path)
+}
+
+fn query_handle_file_info(file: &File) -> io::Result<(u64, u32)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file.as_raw_handle()` is a valid open Win32 file handle for the duration of this call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|err| io::Error::other(format!("GetFileInformationByHandle failed: {err}")))?;
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    Ok((size, info.nNumberOfLinks))
+}
+
 /// Bounded append writer enforcing a strict per-file size cap across multiple Wisp processes
-/// (daemon, `--app-window`, overlay) using a Win32 named mutex (`Local\WispLogLock_*`).
+/// (daemon, `--app-window`, overlay) using a cached Win32 named mutex (`Local\WispLogLock_*`),
+/// a persistent shared append handle (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`),
+/// and an 8-byte pagefile-backed rotation generation counter (`Local\WispLogGen_*`).
 ///
-/// Opens, checks actual on-disk length, rotates `active_path -> prev_path` if needed, appends,
-/// flushes, and closes under the cross-process lock so sibling processes never hold stale handles
-/// pointing at `wisp.prev.log` or race during rotation.
+/// Queries live file size directly from the open handle via `GetFileInformationByHandle` (zero
+/// `CreateFileW` per line), immediately reopens on sibling rotation (`generation` change or
+/// `nNumberOfLinks == 0`), and emits zero disk I/O while idle.
 pub struct BoundedRotatingLogFile {
     active_path: PathBuf,
     prev_path: PathBuf,
     max_bytes: u64,
+    mutex: CachedCrossProcessMutex,
+    generation: Option<SharedLogGeneration>,
+    observed_gen: u64,
+    file: Option<File>,
 }
 
 impl BoundedRotatingLogFile {
@@ -1022,21 +1528,29 @@ impl BoundedRotatingLogFile {
         if let Some(parent) = active_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        {
-            let _xproc = CrossProcessLogLock::acquire_for_path(&active_path)?;
+        let mutex = CachedCrossProcessMutex::open_for_path(&active_path)?;
+        let generation = SharedLogGeneration::open_for_path(&active_path);
+        let (file, observed_gen) = {
+            let _xproc = mutex.lock(LOG_MUTEX_WAIT_MS)?;
             let current_bytes = fs::metadata(&active_path).map_or(0, |m| m.len());
             if current_bytes > max_bytes {
                 rotate_or_truncate(&active_path, &prev_path, max_bytes);
+                if let Some(ref g) = generation {
+                    let _ = g.bump();
+                }
             }
-            let _ = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&active_path)?;
-        }
+            let file = open_shared_append_file(&active_path)?;
+            let observed_gen = generation.as_ref().map_or(0, SharedLogGeneration::load);
+            (file, observed_gen)
+        };
         Ok(Self {
             active_path,
             prev_path,
             max_bytes,
+            mutex,
+            generation,
+            observed_gen,
+            file: Some(file),
         })
     }
 
@@ -1047,24 +1561,57 @@ impl BoundedRotatingLogFile {
         let cap = self.max_bytes as usize;
         let payload = utf8_tail_slice(data, cap);
 
-        let _xproc = CrossProcessLogLock::acquire_for_path(&self.active_path)?;
-        let current_bytes = fs::metadata(&self.active_path).map_or(0, |m| m.len());
+        let _xproc = self.mutex.lock(LOG_MUTEX_WAIT_MS)?;
+
+        let current_gen = self
+            .generation
+            .as_ref()
+            .map_or(0, SharedLogGeneration::load);
+        let mut need_reopen =
+            self.file.is_none() || self.generation.is_none() || current_gen != self.observed_gen;
+        let mut current_bytes = 0_u64;
+
+        if !need_reopen && let Some(ref f) = self.file {
+            match query_handle_file_info(f) {
+                Ok((size, links)) if links > 0 => {
+                    current_bytes = size;
+                }
+                _ => {
+                    need_reopen = true;
+                }
+            }
+        }
+
+        if need_reopen {
+            self.file = None;
+            let reopened = open_shared_append_file(&self.active_path)?;
+            current_bytes = query_handle_file_info(&reopened)
+                .map(|(size, _)| size)
+                .unwrap_or_else(|_| fs::metadata(&self.active_path).map_or(0, |m| m.len()));
+            self.file = Some(reopened);
+            self.observed_gen = current_gen;
+        }
+
         if current_bytes.saturating_add(payload.len() as u64) > self.max_bytes {
+            // Close our own handle before rotating so rename never contends with ourselves.
+            self.file = None;
             rotate_or_truncate(&self.active_path, &self.prev_path, self.max_bytes);
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&self.active_path)?;
-            f.write_all(payload)?;
-            f.flush()?;
+            let next_gen = self
+                .generation
+                .as_ref()
+                .map_or(self.observed_gen.wrapping_add(1), SharedLogGeneration::bump);
+            let mut fresh = open_shared_append_file(&self.active_path)?;
+            fresh.write_all(payload)?;
+            fresh.flush()?;
+            self.file = Some(fresh);
+            self.observed_gen = next_gen;
             return Ok(());
         }
 
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.active_path)?;
+        let f = self
+            .file
+            .as_mut()
+            .expect("persistent log handle initialized above");
         f.write_all(payload)?;
         f.flush()?;
         Ok(())
@@ -1076,7 +1623,11 @@ fn rotate_or_truncate(active_path: &Path, prev_path: &Path, max_bytes: u64) {
     // clamp what lands in `prev_path` to its last `max_bytes` UTF-8-safe tail.
     let active_len = fs::metadata(active_path).map_or(0, |m| m.len());
     if active_len > max_bytes {
-        if let Ok(mut src) = File::open(active_path) {
+        if let Ok(mut src) = OpenOptions::new()
+            .read(true)
+            .share_mode(LOG_FILE_SHARE_MODE)
+            .open(active_path)
+        {
             let start = active_len - max_bytes;
             if src.seek(SeekFrom::Start(start)).is_ok() {
                 let mut buf = vec![0_u8; max_bytes as usize];
@@ -1087,6 +1638,7 @@ fn rotate_or_truncate(active_path: &Path, prev_path: &Path, max_bytes: u64) {
                         .create(true)
                         .write(true)
                         .truncate(true)
+                        .share_mode(LOG_FILE_SHARE_MODE)
                         .open(prev_path)
                     {
                         let _ = dst.write_all(tail);
@@ -1099,16 +1651,23 @@ fn rotate_or_truncate(active_path: &Path, prev_path: &Path, max_bytes: u64) {
             .create(true)
             .write(true)
             .truncate(true)
+            .share_mode(LOG_FILE_SHARE_MODE)
             .open(active_path);
         return;
     }
 
+    // Prefer atomic POSIX-semantics rename directly over `prev_path` (works on Windows 10/11 NTFS
+    // even if a sibling process still holds a `FILE_SHARE_DELETE` handle to the prior `prev_path`).
+    if fs::rename(active_path, prev_path).is_ok() {
+        return;
+    }
     let _ = fs::remove_file(prev_path);
     if fs::rename(active_path, prev_path).is_err() {
         let _ = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
+            .share_mode(LOG_FILE_SHARE_MODE)
             .open(active_path);
     }
 }
@@ -1131,34 +1690,36 @@ impl TeeWriter {
         if self.buf.is_empty() {
             return;
         }
-        let raw = String::from_utf8_lossy(&self.buf);
-        let scrubbed = scrub_sensitive_text(&raw);
-        self.buf.clear();
-        if self.write_stderr {
-            let _ = io::stderr().write_all(scrubbed.as_bytes());
-        }
-        if let Some(ref f) = self.file {
-            match f.lock() {
-                Ok(mut guard) => {
-                    if let Err(err) = guard.write_bounded(scrubbed.as_bytes()) {
-                        let errs = LOG_TEE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
-                        LOG_DROPPED_FILE_WRITES.fetch_add(1, Ordering::Relaxed);
-                        if errs == 1 || errs.is_multiple_of(64) {
-                            let safe_err =
-                                scrub_sensitive_text(&cap_utf8_prefix(&err.to_string(), 256));
-                            let _ = writeln!(
-                                io::stderr(),
-                                "[wisp] wisp.log write skipped (fail-closed, errors={errs}): {safe_err}"
-                            );
+        {
+            let raw = String::from_utf8_lossy(&self.buf);
+            let scrubbed = scrub_sensitive_text_cow(&raw);
+            if self.write_stderr {
+                let _ = io::stderr().write_all(scrubbed.as_bytes());
+            }
+            if let Some(ref f) = self.file {
+                match f.lock() {
+                    Ok(mut guard) => {
+                        if let Err(err) = guard.write_bounded(scrubbed.as_bytes()) {
+                            let errs = LOG_TEE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+                            LOG_DROPPED_FILE_WRITES.fetch_add(1, Ordering::Relaxed);
+                            if errs == 1 || errs.is_multiple_of(64) {
+                                let safe_err =
+                                    scrub_sensitive_text(&cap_utf8_prefix(&err.to_string(), 256));
+                                let _ = writeln!(
+                                    io::stderr(),
+                                    "[wisp] wisp.log write skipped (fail-closed, errors={errs}): {safe_err}"
+                                );
+                            }
                         }
                     }
-                }
-                Err(_) => {
-                    LOG_TEE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
-                    LOG_DROPPED_FILE_WRITES.fetch_add(1, Ordering::Relaxed);
+                    Err(_) => {
+                        LOG_TEE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        LOG_DROPPED_FILE_WRITES.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
+        self.buf.clear();
     }
 }
 
@@ -1855,5 +2416,165 @@ mod tests {
         assert!(!report.contains("RoleUser"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn two_handle_sibling_log_rotation_separates_prev_and_active_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("wisp_sibling_rot_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let active = tmp.join("wisp.log");
+        let prev = tmp.join("wisp.prev.log");
+        let cap = 256_u64;
+
+        let mut handle_a = BoundedRotatingLogFile::open(active.clone(), prev.clone(), cap).unwrap();
+        let mut handle_b = BoundedRotatingLogFile::open(active.clone(), prev.clone(), cap).unwrap();
+
+        handle_a.write_bounded(b"INFO from_A_gen0\n").unwrap();
+
+        // Sibling B writes enough lines to trigger TWO full rotations while A remains idle with
+        // its persistent handle open.
+        for seq in 0..16_u32 {
+            let line = format!("INFO from_B_seq={seq:02} padding=xxxxxxxxxxxxxxxxxxxxxxxxxxxx\n");
+            handle_b.write_bounded(line.as_bytes()).unwrap();
+        }
+        assert!(prev.exists(), "sibling rotation must populate prev log");
+
+        // Now A writes again: it must detect the generation change, reopen active_path, and never
+        // append into the rotated prev_path.
+        handle_a
+            .write_bounded(b"INFO from_A_after_double_rotation\n")
+            .unwrap();
+
+        let active_txt = fs::read_to_string(&active).unwrap();
+        let prev_txt = fs::read_to_string(&prev).unwrap();
+        assert!(
+            active_txt.contains("INFO from_A_after_double_rotation"),
+            "handle A must reopen active_path after sibling rotation: {active_txt}"
+        );
+        assert!(
+            !prev_txt.contains("INFO from_A_after_double_rotation"),
+            "handle A must never write into rotated prev_path: {prev_txt}"
+        );
+        assert!(
+            !active_txt.contains("INFO from_A_gen0"),
+            "active_path must contain only post-rotation entries: {active_txt}"
+        );
+        assert!(fs::metadata(&active).unwrap().len() <= cap);
+        assert!(fs::metadata(&prev).unwrap().len() <= cap);
+
+        // External unlink recovery (`nNumberOfLinks == 0` fallback): remove active_path while A is
+        // still open, then write again and verify recreation.
+        let _ = fs::remove_file(&active);
+        handle_a
+            .write_bounded(b"INFO recovered_after_external_delete\n")
+            .unwrap();
+        let recreated = fs::read_to_string(&active).unwrap();
+        assert!(recreated.contains("INFO recovered_after_external_delete"));
+
+        drop(handle_a);
+        drop(handle_b);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn single_pass_scrub_zero_allocs_clean_and_matches_all_secret_cases() {
+        // 1. Clean & near-match lines must return Cow::Borrowed (zero heap allocations).
+        let clean_cases = [
+            "",
+            "2026-12-30T19:15:11.123Z  INFO wisp::engine: frame captured 1920x1080@160fps p99=124us vram=142MB\n",
+            "GPU: Microsoft Basic Render Driver · Microsoft Basic Display Adapter",
+            r"C:\Windows\System32\dxgi.dll C:\Users\Public\Documents\note.txt D:\Users\Default\cfg",
+            "token_count=128 tokenized=true passwordless=true secret_mode_off=1 my_secret=ignored",
+            "eyJshort.eyJshort.sig eyJnot_a_jws wisp_other_12345 at@localhost user@12345.123",
+            "12345678-1234-1234-1234-1234567890abX X12345678-1234-1234-1234-1234567890ab",
+            "Authorization: Bearer [REDACTED] Authorization: Basic [REDACTED] token=[REDACTED]",
+            r#"{"password":"[REDACTED]","access_token":"[REDACTED]"}"#,
+            "UTF-8 clean: 日本語 · café · RTX 4090 🚀",
+        ];
+        for case in clean_cases {
+            let cow = scrub_sensitive_text_cow(case);
+            assert!(
+                matches!(cow, Cow::Borrowed(_)),
+                "expected zero-alloc Cow::Borrowed for clean input `{case}`, got Owned(`{cow}`)"
+            );
+            assert_eq!(cow.as_ref(), case);
+        }
+
+        // 2. Comprehensive differential parity cases covering every secret/PII/path/URL/JSON class.
+        let cases: &[(&str, &str)] = &[
+            (
+                r"Path=C:\Users\AliceGamer\AppData\Local\Wisp\license.token",
+                r"Path=%USERPROFILE%\AppData\Local\Wisp\license.token",
+            ),
+            (
+                "Posix=d:/users/bob_smith/Videos/clip.mp4",
+                "Posix=%USERPROFILE%/Videos/clip.mp4",
+            ),
+            (
+                r#"{"path":"C:\\Users\\JsonUser\\Documents\\wisp.toml"}"#,
+                r#"{"path":"%USERPROFILE%\\Documents\\wisp.toml"}"#,
+            ),
+            (
+                "Access=wisp_at_abc123XYZ_secretToken99 Refresh=wisp_rt_987654321_secretRefresh",
+                "Access=[REDACTED_WISP_ACCESS_TOKEN] Refresh=[REDACTED_WISP_REFRESH_TOKEN]",
+            ),
+            (
+                "Authorization: Bearer super_secret_bearer_123456",
+                "Authorization: Bearer [REDACTED]",
+            ),
+            (
+                "Authorization: Bearer wisp_at_embeddedSecret99",
+                "Authorization: Bearer [REDACTED_WISP_ACCESS_TOKEN]",
+            ),
+            (
+                "Proxy-Authorization: Basic plain_word_under_header",
+                "Proxy-Authorization: Basic [REDACTED]",
+            ),
+            (
+                r#"hdr="Basic dXNlcjpwYXNz" pad=Basic YWJjZA== gpu=Microsoft Basic Render Driver"#,
+                r#"hdr="Basic [REDACTED]" pad=Basic [REDACTED] gpu=Microsoft Basic Render Driver"#,
+            ),
+            (
+                "JWS=eyJhbGciOiJFZERTQSIsImtpZCI6Indpc3AtZWQyNTUxOS12MSJ9.eyJzdWIiOiJ1c3JfMSIsInRpZXIiOiJwcm8ifQ.abcDEF1234567890_signature",
+                "JWS=[REDACTED_JWS]",
+            ),
+            (
+                "Email=tester.name+beta@wispreplay.com and mailto:foo@bar.co.uk.",
+                "Email=[REDACTED_EMAIL] and mailto:[REDACTED_EMAIL].",
+            ),
+            (
+                "UUID-email=a504de2a-5aac-5b1c-968a-be06b31dca02@wispreplay.com",
+                "UUID-email=[REDACTED_EMAIL]",
+            ),
+            (
+                "Subject=a504de2a-5aac-5b1c-968a-be06b31dca02",
+                "Subject=[REDACTED_PUUID]",
+            ),
+            (
+                "https://api.wispreplay.com/cb?token=qs_tok_99&api_key=k_123&code_verifier=pkce_xyz&ok=1",
+                "https://api.wispreplay.com/cb?token=[REDACTED]&api_key=[REDACTED]&code_verifier=[REDACTED]&ok=1",
+            ),
+            (
+                r#"{"access_token":"a1","refresh_token":"r1","license_token":"l1","auth_token":"au1","x-wisp-token":"xw1","x_wisp_token":"xw2","session_token":"st1","client_secret":"cs1","apikey":"ak1","password":"pw1","passwd":"pw2","secret":"s1","cookie":"ck1","set-cookie":"sc1","account_id":"ac1","user_id":"u1","puuid":"p1","steam_id":"sid1","steamid":"sid2","riot_id":"rid1"}"#,
+                r#"{"access_token":"[REDACTED]","refresh_token":"[REDACTED]","license_token":"[REDACTED]","auth_token":"[REDACTED]","x-wisp-token":"[REDACTED]","x_wisp_token":"[REDACTED]","session_token":"[REDACTED]","client_secret":"[REDACTED]","apikey":"[REDACTED]","password":"[REDACTED]","passwd":"[REDACTED]","secret":"[REDACTED]","cookie":"[REDACTED]","set-cookie":"[REDACTED]","account_id":"[REDACTED]","user_id":"[REDACTED]","puuid":"[REDACTED]","steam_id":"[REDACTED]","steamid":"[REDACTED]","riot_id":"[REDACTED]"}"#,
+            ),
+        ];
+
+        for &(input, expected) in cases {
+            let actual = scrub_sensitive_text(input);
+            assert_eq!(actual, expected, "scrub mismatch for `{input}`");
+            let second = scrub_sensitive_text_cow(&actual);
+            assert_eq!(
+                second.as_ref(),
+                actual,
+                "scrub must be idempotent for `{input}`"
+            );
+            assert!(
+                matches!(second, Cow::Borrowed(_)),
+                "second scrub pass must be zero-alloc Cow::Borrowed for `{actual}`"
+            );
+        }
     }
 }

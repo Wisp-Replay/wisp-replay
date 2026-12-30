@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed Clip Player and Audio Studio keyboard shortcuts (`F`, frame-step, `B`/`D`/`L`/`Del`, undo/redo, and `Space`) firing behind open modal overlays such as the Bug Report / Feedback and What's New modals.
 - Fixed window capture after the target app or Wisp restarts: Wisp now detects closed capture targets, re-attaches automatically when the app reopens, and remembers windows by executable name instead of only the window title.
 - Fixed a Direct NVENC crash when a game switches to a stretched resolution mid-recording.
 - Fixed in-place updates being blocked when an updater child process had already exited.

@@ -4238,5 +4238,46 @@ mod tests {
                 });
             });
         }
+
+        // Verify modal shortcut blocking suppresses Audio Studio hotkeys (B / Delete).
+        panel.config.master.bypass_original = false;
+        let regions_before = panel.config.tracks[0].regions.len();
+        let key_event = |key: Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let blocked_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 720.0))),
+            events: vec![key_event(Key::B), key_event(Key::Delete)],
+            ..Default::default()
+        };
+        let _ = ctx.run(blocked_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let act = render_audio_remix_editor(
+                    ui, &mut panel, 8.4, 30.0, &bookmarks, None, true, false, false, &meters,
+                );
+                assert!(!act.config_changed);
+            });
+        });
+        assert!(!panel.config.master.bypass_original);
+        assert_eq!(panel.config.tracks[0].regions.len(), regions_before);
+
+        let allowed_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 720.0))),
+            events: vec![key_event(Key::B)],
+            ..Default::default()
+        };
+        let _ = ctx.run(allowed_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let act = render_audio_remix_editor(
+                    ui, &mut panel, 8.4, 30.0, &bookmarks, None, true, false, true, &meters,
+                );
+                assert!(act.config_changed);
+            });
+        });
+        assert!(panel.config.master.bypass_original);
     }
 }

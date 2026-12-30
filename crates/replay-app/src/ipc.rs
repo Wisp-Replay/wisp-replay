@@ -39,7 +39,9 @@ const IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
 const IPC_READ_SLICE: Duration = Duration::from_millis(200);
 const IPC_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-const IPC_CLIENT_RECYCLE_IDLE: Duration = Duration::from_millis(1500);
+// Keep a small margin below the server's 2-second idle timeout without recycling on the
+// unfocused UI poll interval (1.5 seconds).
+const IPC_CLIENT_RECYCLE_IDLE: Duration = Duration::from_millis(1800);
 const IPC_FIRE_AND_FORGET_CAP: usize = 64;
 
 /// On-disk rendezvous file written by the background daemon so the on-demand Settings & Clips
@@ -1396,27 +1398,42 @@ impl IpcClientBridge {
             .name("ipc-ui-bridge".into())
             .spawn(move || {
                 let mut consecutive_errors = 0_u32;
-                let dispatch_cmd = |session: &mut IpcSession, cmd: EngineCommand| -> bool {
+                let dispatch_cmd = |session: &mut IpcSession, cmd: EngineCommand| -> (bool, bool) {
                     if matches!(cmd, EngineCommand::Shutdown) {
                         stop_bg.store(true, Ordering::SeqCst);
-                        return true;
+                        return (true, false);
                     }
-                    if let EngineCommand::ApplyConfig(ref boxed) = cmd {
-                        *config_bg
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = (**boxed).clone();
+                    let pending_config = match cmd {
+                        EngineCommand::ApplyConfig(ref boxed) => Some((**boxed).clone()),
+                        _ => None,
+                    };
+                    match session.send_command(cmd) {
+                        Ok(()) => {
+                            if let Some(cfg) = pending_config {
+                                *config_bg
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
+                            }
+                            (false, false)
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "IPC command send failed");
+                            // The daemon may have accepted or rejected the command while the
+                            // response was lost. Force the next delta to reconcile all state.
+                            (false, pending_config.is_some())
+                        }
                     }
-                    if let Err(err) = session.send_command(cmd) {
-                        warn!(error = %err, "IPC command send failed");
-                    }
-                    false
                 };
                 while !stop_bg.load(Ordering::SeqCst) {
                     // Drain any outgoing UI commands immediately.
                     let mut had_cmd = false;
                     while let Ok(cmd) = rx.try_recv() {
                         had_cmd = true;
-                        if dispatch_cmd(&mut session, cmd) {
+                        let (should_stop, config_failed) = dispatch_cmd(&mut session, cmd);
+                        if config_failed {
+                            config_rev = 0;
+                        }
+                        if should_stop {
                             break;
                         }
                     }
@@ -1531,11 +1548,14 @@ impl IpcClientBridge {
                     } else {
                         u64::from(poll_interval_ms.load(Ordering::Relaxed).clamp(100, 2000))
                     };
-                    if !had_cmd
-                        && let Ok(cmd) = rx.recv_timeout(Duration::from_millis(wait_ms))
-                        && dispatch_cmd(&mut session, cmd)
-                    {
-                        break;
+                    if !had_cmd && let Ok(cmd) = rx.recv_timeout(Duration::from_millis(wait_ms)) {
+                        let (should_stop, config_failed) = dispatch_cmd(&mut session, cmd);
+                        if config_failed {
+                            config_rev = 0;
+                        }
+                        if should_stop {
+                            break;
+                        }
                     }
                 }
             })

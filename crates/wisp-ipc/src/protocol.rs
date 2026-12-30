@@ -273,18 +273,28 @@ impl CompanionEvent {
     }
 }
 
-/// Write a 4-byte little-endian length-prefixed UTF-8 JSON frame.
-pub fn write_json_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), IpcError> {
-    let bytes = serde_json::to_vec(msg)?;
-    if bytes.is_empty() {
+/// Encode a value into a single 4-byte little-endian length-prefixed UTF-8 JSON frame.
+///
+/// Useful when broadcasting the same frame to multiple subscribers so serialization happens once.
+pub fn encode_json_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, IpcError> {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(&[0_u8; 4]);
+    serde_json::to_writer(&mut buf, msg)?;
+    let payload_len = buf.len() - 4;
+    if payload_len == 0 {
         return Err(IpcError::EmptyFrame);
     }
-    if bytes.len() > MAX_FRAME_BYTES {
-        return Err(IpcError::FrameTooLarge(bytes.len()));
+    if payload_len > MAX_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge(payload_len));
     }
-    let len_hdr = (bytes.len() as u32).to_le_bytes();
-    writer.write_all(&len_hdr)?;
-    writer.write_all(&bytes)?;
+    buf[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    Ok(buf)
+}
+
+/// Write a 4-byte little-endian length-prefixed UTF-8 JSON frame in a single write call.
+pub fn write_json_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), IpcError> {
+    let frame = encode_json_frame(msg)?;
+    writer.write_all(&frame)?;
     writer.flush()?;
     Ok(())
 }

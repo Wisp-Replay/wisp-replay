@@ -41,8 +41,6 @@ const HTTP_TOTAL_READ_DEADLINE: Duration = Duration::from_millis(1000);
 const HTTP_READ_SLICE_TIMEOUT: Duration = Duration::from_millis(100);
 /// Write timeout for short HTTP responses.
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
-/// Reader worker stack size (256 KiB is ample for HTTP header + JSON parsing).
-const READER_WORKER_STACK_BYTES: usize = 256 * 1024;
 /// Drop out-of-order packets whose `provider.timestamp` lags behind the latest applied timestamp
 /// within this window, while still re-anchoring if the local wall clock jumps backward by > 60s.
 const STALE_PROVIDER_TIMESTAMP_WINDOW_SECS: u64 = 60;
@@ -172,7 +170,6 @@ impl ReaderPool {
             let tx = payload_tx.clone();
             match thread::Builder::new()
                 .name(format!("cs2-gsi-reader-{id}"))
-                .stack_size(READER_WORKER_STACK_BYTES)
                 .spawn(move || run_reader_worker(pool, tx))
             {
                 Ok(handle) => {
@@ -593,6 +590,17 @@ fn reject_overloaded(mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_nonblocking(true);
     let _ = stream.write(HTTP_503_OVERLOADED);
+    // Drain already-buffered incoming request bytes (bounded, non-blocking) and send a clean
+    // write-side FIN before `closesocket()` so Windows Winsock does not emit a TCP RST that
+    // wipes the 503 response from the client's receive buffer.
+    let mut drain = [0_u8; 4096];
+    for _ in 0..4 {
+        match stream.read(&mut drain) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 fn run_listener_loop(

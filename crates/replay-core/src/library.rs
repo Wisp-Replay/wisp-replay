@@ -1247,6 +1247,53 @@ fn remove_file_benign_not_found(path: &Path) -> RemoveOutcome {
     }
 }
 
+#[cfg(windows)]
+fn encode_wide_nul(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide = Vec::with_capacity(path.as_os_str().len() + 1);
+    for unit in path.as_os_str().encode_wide() {
+        if unit == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains interior NUL byte",
+            ));
+        }
+        wide.push(unit);
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+fn move_file_no_overwrite_windows(src: &Path, dst: &Path) -> io::Result<()> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src_w = encode_wide_nul(src)?;
+    let dst_w = encode_wide_nul(dst)?;
+    // SAFETY: Both `src_w` and `dst_w` are valid NUL-terminated UTF-16 path buffers kept alive
+    // for the duration of the Win32 call. Flags = `0` explicitly omits `MOVEFILE_REPLACE_EXISTING`
+    // and `MOVEFILE_COPY_ALLOWED`, making same-volume moves kernel-atomic and non-overwriting
+    // across NTFS, FAT32, exFAT, and ReFS (including `FILE_ATTRIBUTE_READONLY` files).
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+    if ok != 0 {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
+}
+
+#[cfg(windows)]
+fn is_cross_device_error(err: &io::Error) -> bool {
+    const ERROR_NOT_SAME_DEVICE: i32 = 17;
+    err.kind() == io::ErrorKind::CrossesDevices || err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE)
+}
+
 fn write_bytes_create_new(dst: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = dst
         .parent()
@@ -1268,11 +1315,16 @@ fn write_bytes_create_new(dst: &Path, bytes: &[u8]) -> io::Result<()> {
             .open(&candidate)
         {
             Ok(mut file) => {
-                if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+                if let Err(err) = file
+                    .write_all(bytes)
+                    .and_then(|()| file.flush())
+                    .and_then(|()| file.sync_all())
+                {
                     drop(file);
                     let _ = fs::remove_file(&candidate);
                     return Err(err);
                 }
+                drop(file);
                 tmp_path = Some(candidate);
                 break;
             }
@@ -1280,89 +1332,99 @@ fn write_bytes_create_new(dst: &Path, bytes: &[u8]) -> io::Result<()> {
             Err(err) => return Err(err),
         }
     }
-    if let Some(tmp) = tmp_path {
+    let Some(tmp) = tmp_path else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temp file for atomic create-new write",
+        ));
+    };
+
+    #[cfg(windows)]
+    {
+        // Same-directory atomic no-overwrite rename works on NTFS, FAT32, exFAT, and ReFS without
+        // ever exposing a 0-byte or partially written file at `dst`.
+        if let Err(err) = move_file_no_overwrite_windows(&tmp, dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
         let link_res = fs::hard_link(&tmp, dst);
         let _ = fs::remove_file(&tmp);
         match link_res {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
             Err(_) => {
-                // Target filesystem does not support hard links (e.g. FAT32/exFAT); fall through
-                // to kernel-enforced `create_new(true)` so an existing `dst` is never overwritten.
+                // Target filesystem does not support hard links on Unix; fall back to
+                // kernel-enforced `create_new(true)` so an existing `dst` is never overwritten.
             }
         }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)?;
+        file.write_all(bytes).and_then(|()| file.flush())
     }
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
-        drop(file);
-        let _ = fs::remove_file(dst);
-        return Err(err);
-    }
-    Ok(())
 }
 
-fn move_file_preserving_dst_in_prepared_dir(src: &Path, dst: &Path) -> io::Result<()> {
+fn move_file_cross_volume_without_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
     if dst.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("refusing to overwrite existing {}", dst.display()),
         ));
     }
-
-    // Primary same-volume path: `hard_link` is kernel-atomic and refuses to overwrite an existing
-    // `dst` (unlike `fs::rename`, which passes `MOVEFILE_REPLACE_EXISTING` on Windows).
-    match fs::hard_link(src, dst) {
-        Ok(()) => {
-            let mut last_remove_err = None;
-            for attempt in 0..3 {
-                match fs::remove_file(src) {
-                    Ok(()) => return Ok(()),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-                    Err(err) => {
-                        let retryable =
-                            cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied;
-                        last_remove_err = Some(err);
-                        if retryable && attempt < 2 {
-                            std::thread::sleep(Duration::from_millis(10));
-                            continue;
-                        }
-                        break;
-                    }
-                }
-            }
-            // `src` could not be unlinked (e.g. exclusively locked by another process); roll back
-            // the new hard link so we do not leave duplicates or mark migration clean.
-            let _ = fs::remove_file(dst);
-            return Err(last_remove_err.unwrap_or_else(|| {
-                io::Error::other(format!(
-                    "failed to remove migrated source {}",
-                    src.display()
-                ))
-            }));
-        }
-        Err(err)
-            if err.kind() == io::ErrorKind::AlreadyExists
-                || err.kind() == io::ErrorKind::NotFound =>
-        {
-            return Err(err);
-        }
-        Err(_) => {
-            // Fallback for cross-volume `.wisp` junctions or filesystems without hard links.
-        }
-    }
-
     let bytes = fs::read(src)?;
     write_bytes_create_new(dst, &bytes)?;
     match fs::remove_file(src) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => {
-            let _ = fs::remove_file(dst);
+            // Intentionally do NOT unlink `dst`: a concurrent live UI/daemon write may already
+            // have updated `dst` after it was created, so blindly deleting `dst` could destroy
+            // newer user edits. Returning `Err` keeps `.layout-v1` unwritten so the next migration
+            // pass either cleans up the identical `src` duplicate or preserves newer edits in `dst`.
             Err(err)
         }
+    }
+}
+
+#[cfg(windows)]
+fn move_file_without_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
+    // Primary same-volume path: Win32 `MoveFileExW(src, dst, 0)` is a single kernel-atomic,
+    // non-overwriting rename across NTFS, FAT32, exFAT, and ReFS. It moves read-only files cleanly
+    // with zero two-link rollback window.
+    match move_file_no_overwrite_windows(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if is_cross_device_error(&err) => {
+            move_file_cross_volume_without_overwrite(src, dst)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(windows))]
+fn move_file_without_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::hard_link(src, dst) {
+        Ok(()) => match fs::remove_file(src) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => {
+                // Intentionally do NOT unlink `dst`: concurrent writers may have already updated
+                // `dst` after the link was created.
+                Err(err)
+            }
+        },
+        Err(err)
+            if err.kind() == io::ErrorKind::AlreadyExists
+                || err.kind() == io::ErrorKind::NotFound =>
+        {
+            Err(err)
+        }
+        Err(_) => move_file_cross_volume_without_overwrite(src, dst),
     }
 }
 
@@ -1480,6 +1542,42 @@ pub fn prune_orphaned_sidecars(clips_dir: &Path) -> io::Result<usize> {
     ))
 }
 
+fn clips_dir_has_pending_legacy_files(clips_dir: &Path) -> io::Result<bool> {
+    let mut active_stems: HashSet<String> = HashSet::new();
+    let mut generic_audio_stems: Vec<String> = Vec::new();
+
+    for entry in fs::read_dir(clips_dir)? {
+        let Ok(entry) = entry else {
+            return Ok(true);
+        };
+        let Ok(ft) = entry.file_type() else {
+            return Ok(true);
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = strip_suffix_ascii_ci(&name, ".mp4") {
+            active_stems.insert(stem.to_ascii_lowercase());
+        } else if let Some(stem) = strip_suffix_ascii_ci(&name, ".mp4.part") {
+            active_stems.insert(stem.to_ascii_lowercase());
+        } else if name.eq_ignore_ascii_case(LEGACY_WISP_LIBRARY_META_FILENAME)
+            || name.eq_ignore_ascii_case(LEGACY_REPLAY_LIBRARY_META_FILENAME)
+            || strip_suffix_ascii_ci(&name, ".bookmarks.toml").is_some()
+            || strip_suffix_ascii_ci(&name, ".wisp.json").is_some()
+            || strip_suffix_ascii_ci(&name, ".mp4.audio.json").is_some()
+        {
+            return Ok(true);
+        } else if let Some(stem) = strip_suffix_ascii_ci(&name, ".audio.json") {
+            generic_audio_stems.push(stem.to_ascii_lowercase());
+        }
+    }
+
+    Ok(generic_audio_stems
+        .iter()
+        .any(|stem| active_stems.contains(stem)))
+}
+
 fn organize_clips_directory(
     clips_dir: &Path,
     dry_run: bool,
@@ -1578,7 +1676,7 @@ fn organize_clips_directory_with_hook(
                     if created_wisp {
                         mutated_root = true;
                     }
-                    move_file_preserving_dst_in_prepared_dir(&legacy_path, &canonical_lib)
+                    move_file_without_overwrite(&legacy_path, &canonical_lib)
                 }) {
                     Ok(()) => {
                         mutated_root = true;
@@ -1705,7 +1803,7 @@ fn organize_clips_directory_with_hook(
                     if created_wisp {
                         mutated_root = true;
                     }
-                    move_file_preserving_dst_in_prepared_dir(&src_path, &dst_path)
+                    move_file_without_overwrite(&src_path, &dst_path)
                 }) {
                     Ok(()) => {
                         mutated_root = true;
@@ -1789,24 +1887,33 @@ fn organize_clips_directory_with_hook(
                     mutated_root = true;
                 }
                 let post_mtime = clips_dir_mtime_stamp(clips_dir);
-                let concurrent_root_change = !mutated_root && pre_mtime != post_mtime;
-                match post_mtime {
-                    Some(stamp) if !stamp.is_coarse() && !concurrent_root_change => {
-                        let already_current = fs::read_to_string(&marker)
-                            .ok()
-                            .and_then(|raw| parse_layout_marker_mtime(&raw))
-                            == Some(stamp);
-                        if !already_current {
-                            let payload = format_layout_marker(stamp);
-                            let _ =
-                                crate::write_bytes_atomic(&marker, "mkrtmp", payload.as_bytes());
+                let marker_safe = match post_mtime {
+                    Some(stamp) if !stamp.is_coarse() => {
+                        if mutated_root {
+                            // Verify no legacy root files were dropped into `<clips_dir>` after
+                            // the initial `read_dir` whose mtime bump would otherwise be absorbed
+                            // into `post_mtime`.
+                            matches!(clips_dir_has_pending_legacy_files(clips_dir), Ok(false))
+                                && clips_dir_mtime_stamp(clips_dir) == Some(stamp)
+                        } else {
+                            pre_mtime == Some(stamp)
                         }
                     }
-                    _ => {
-                        // Coarse/unavailable mtime or a concurrent root change during a read-only
-                        // scan: remove any stale marker so the next check safely rescans.
-                        let _ = fs::remove_file(&marker);
+                    _ => false,
+                };
+                if let (true, Some(stamp)) = (marker_safe, post_mtime) {
+                    let already_current = fs::read_to_string(&marker)
+                        .ok()
+                        .and_then(|raw| parse_layout_marker_mtime(&raw))
+                        == Some(stamp);
+                    if !already_current {
+                        let payload = format_layout_marker(stamp);
+                        let _ = crate::write_bytes_atomic(&marker, "mkrtmp", payload.as_bytes());
                     }
+                } else {
+                    // Coarse/unavailable mtime, concurrent root change, or newly dropped legacy
+                    // files detected: remove any stale marker so the next check safely rescans.
+                    let _ = fs::remove_file(&marker);
                 }
             }
         } else {
@@ -2511,7 +2618,7 @@ game = "CS2"
         assert!(wisp_bookmarks.join("dup.bookmarks.toml").is_file());
 
         // Direct helper check: missing source returns NotFound and leaves destination untouched.
-        let missing_err = move_file_preserving_dst_in_prepared_dir(
+        let missing_err = move_file_without_overwrite(
             &dir.join("does_not_exist.bookmarks.toml"),
             &wisp_bookmarks.join("does_not_exist.bookmarks.toml"),
         )
@@ -2608,10 +2715,9 @@ game = "CS2"
         assert!(legacy_au.is_file());
         assert!(!wisp_layout_marker_path(&dir).exists());
 
-        // Direct non-overwrite contract check on `move_file_preserving_dst_in_prepared_dir`.
-        let err =
-            move_file_preserving_dst_in_prepared_dir(&legacy_bm, &bookmarks_sidecar_path(&clip_a))
-                .expect_err("must refuse to overwrite existing canonical file");
+        // Direct non-overwrite contract check on `move_file_without_overwrite`.
+        let err = move_file_without_overwrite(&legacy_bm, &bookmarks_sidecar_path(&clip_a))
+            .expect_err("must refuse to overwrite existing canonical file");
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(
             fs::read_to_string(bookmarks_sidecar_path(&clip_a)).expect("read after refusal"),
@@ -2766,6 +2872,272 @@ game = "CS2"
             wisp_layout_marker_path(&dir).is_file(),
             "layout marker must be written once retry finishes with zero conflicts/failures"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn clear_readonly(path: &Path) {
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[cfg(windows)]
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    perms.set_mode(perms.mode() | 0o200);
+                }
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+    }
+
+    #[test]
+    fn readonly_legacy_files_migrate_cleanly_without_hardlink_leak() {
+        let dir = temp_dir("readonly_legacy_migrate");
+        let clip = dir.join("clip_ro.mp4");
+        fs::write(&clip, b"mp4-ro").expect("clip ro");
+
+        let legacy_lib = dir.join(LEGACY_WISP_LIBRARY_META_FILENAME);
+        let legacy_bm = dir.join("clip_ro.bookmarks.toml");
+        let legacy_sc = dir.join("clip_ro.wisp.json");
+        let legacy_au = dir.join("clip_ro.mp4.audio.json");
+
+        let lib_bytes = "favourites = [\"clip_ro.mp4\"]\nfolders = []\n";
+        let bm_bytes = "[[bookmark]]\noffset_secs = 3.5\nlabel = \"RO_CLUTCH\"\n";
+        let sc_bytes = r#"{"clip_id":"clip_ro"}"#;
+        let au_bytes = r#"{"categories":{}}"#;
+
+        fs::write(&legacy_lib, lib_bytes).expect("write legacy lib");
+        fs::write(&legacy_bm, bm_bytes).expect("write legacy bm");
+        fs::write(&legacy_sc, sc_bytes).expect("write legacy sc");
+        fs::write(&legacy_au, au_bytes).expect("write legacy au");
+
+        for path in [&legacy_lib, &legacy_bm, &legacy_sc, &legacy_au] {
+            let mut perms = fs::metadata(path).expect("meta").permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(path, perms).expect("set readonly");
+        }
+
+        let report =
+            organize_clips_directory_if_needed(&dir).expect("readonly migration must succeed");
+        assert!(report.migrated_library_meta);
+        assert_eq!(report.moved_bookmarks, 1);
+        assert_eq!(report.moved_sidecars, 1);
+        assert_eq!(report.moved_audio_manifests, 1);
+        assert_eq!(report.failed_ops, 0);
+        assert_eq!(report.skipped_conflicts, 0);
+
+        // Zero leaked read-only source files or duplicates at root.
+        assert!(!legacy_lib.exists(), "legacy library.toml must be moved");
+        assert!(!legacy_bm.exists(), "legacy bookmarks must be moved");
+        assert!(!legacy_sc.exists(), "legacy sidecar must be moved");
+        assert!(!legacy_au.exists(), "legacy audio manifest must be moved");
+
+        // Canonical destinations exist with exact original contents.
+        let dst_lib = library_meta_path(&dir);
+        let dst_bm = bookmarks_sidecar_path(&clip);
+        let dst_sc = wisp_ipc::clip_sidecar_path(&clip);
+        let dst_au = crate::audio_manifest_sidecar_path(&clip);
+        assert_eq!(fs::read_to_string(&dst_lib).expect("read lib"), lib_bytes);
+        assert_eq!(fs::read_to_string(&dst_bm).expect("read bm"), bm_bytes);
+        assert_eq!(fs::read_to_string(&dst_sc).expect("read sc"), sc_bytes);
+        assert_eq!(fs::read_to_string(&dst_au).expect("read au"), au_bytes);
+
+        // Layout marker must be written after clean read-only migration.
+        assert!(
+            wisp_layout_marker_path(&dir).is_file(),
+            ".wisp/.layout-v1 must be written once read-only legacy files migrate cleanly"
+        );
+        let second = organize_clips_directory_if_needed(&dir).expect("second pass");
+        assert!(second.is_clean());
+
+        for path in [&dst_lib, &dst_bm, &dst_sc, &dst_au] {
+            clear_readonly(path);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_file_without_overwrite_refuses_existing_dst_and_avoids_rollback_data_loss() {
+        let dir = temp_dir("move_no_overwrite");
+
+        // 1. Existing destination must never be overwritten.
+        let src = dir.join("src.toml");
+        let dst = dir.join("dst.toml");
+        fs::write(&src, b"source-old").expect("write src");
+        fs::write(&dst, b"dest-canonical-live-edit").expect("write dst");
+
+        let err = move_file_without_overwrite(&src, &dst)
+            .expect_err("must refuse to overwrite existing dst");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&dst).expect("read dst"),
+            b"dest-canonical-live-edit"
+        );
+        assert_eq!(fs::read(&src).expect("read src"), b"source-old");
+
+        // 2. Clean move succeeds when dst is absent (including read-only source).
+        let ro_src = dir.join("ro_src.toml");
+        let ro_dst = dir.join("ro_dst.toml");
+        fs::write(&ro_src, b"readonly-payload").expect("write ro_src");
+        let mut perms = fs::metadata(&ro_src).expect("ro meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_src, perms).expect("set ro_src readonly");
+
+        move_file_without_overwrite(&ro_src, &ro_dst).expect("move read-only file");
+        assert!(!ro_src.exists());
+        assert_eq!(fs::read(&ro_dst).expect("read ro_dst"), b"readonly-payload");
+        clear_readonly(&ro_dst);
+
+        // 3. Cross-volume fallback: refuses existing dst AND never blindly unlinks newly created
+        // `dst` if removing `src` fails (e.g. read-only / locked source on Windows).
+        let xvol_existing_err = move_file_cross_volume_without_overwrite(&src, &dst)
+            .expect_err("cross-volume fallback must refuse existing dst");
+        assert_eq!(xvol_existing_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&dst).expect("read dst after xvol refusal"),
+            b"dest-canonical-live-edit"
+        );
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+
+            let locked_src = dir.join("locked_xvol_src.toml");
+            let locked_dst = dir.join("locked_xvol_dst.toml");
+            fs::write(&locked_src, b"xvol-payload").expect("write locked_src");
+            // Open with `FILE_SHARE_READ` only (no `FILE_SHARE_DELETE`): `fs::read` succeeds,
+            // `write_bytes_create_new` publishes `locked_dst`, and `fs::remove_file` fails.
+            let reader_lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&locked_src)
+                .expect("open shared read lock");
+
+            let xvol_err = move_file_cross_volume_without_overwrite(&locked_src, &locked_dst)
+                .expect_err("remove_file on non-share-delete source must return Err");
+            assert_ne!(xvol_err.kind(), io::ErrorKind::AlreadyExists);
+            assert!(
+                locked_dst.is_file(),
+                "cross-volume fallback MUST NOT blindly unlink dst on remove_file(src) failure"
+            );
+            assert_eq!(
+                fs::read(&locked_dst).expect("read locked_dst"),
+                b"xvol-payload"
+            );
+            assert!(locked_src.is_file());
+            drop(reader_lock);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_bytes_create_new_is_atomic_and_refuses_existing_dst() {
+        let dir = temp_dir("write_create_new_atomic");
+        let target = dir.join("canonical.toml");
+        let initial = b"favourites = [\"clip_1.mp4\"]\n";
+
+        write_bytes_create_new(&target, initial).expect("initial create_new write");
+        assert_eq!(fs::read(&target).expect("read initial"), initial);
+
+        let err = write_bytes_create_new(&target, b"clobber-attempt")
+            .expect_err("write_bytes_create_new must refuse existing dst");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&target).expect("read after refusal"),
+            initial,
+            "existing destination must remain completely untouched"
+        );
+
+        // No temporary `.migtmp` files may leak on either success or AlreadyExists refusal.
+        let leftover_temps: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".migtmp"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "no .migtmp files should remain after write_bytes_create_new: {leftover_temps:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mutating_migration_skips_layout_marker_when_legacy_file_dropped_mid_flight() {
+        let dir = temp_dir("mutating_toctou_drop");
+        let clip_a = dir.join("clip_a.mp4");
+        fs::write(&clip_a, b"mp4-a").expect("clip a");
+        fs::write(
+            dir.join("clip_a.bookmarks.toml"),
+            "[[bookmark]]\noffset_secs = 1.0\nlabel = \"A\"\n",
+        )
+        .expect("bm a");
+        // Unrelated generic `.audio.json` without a matching `.mp4` must NOT block `.layout-v1`.
+        let unrelated_audio = dir.join("unrelated.audio.json");
+        fs::write(&unrelated_audio, "{}").expect("unrelated audio");
+
+        // Pre-seed a stale layout marker to verify it is removed when a mid-flight drop is detected.
+        let wisp_dir = wisp_metadata_dir(&dir);
+        fs::create_dir_all(&wisp_dir).expect("create wisp dir");
+        fs::write(
+            wisp_layout_marker_path(&dir),
+            "v1\ndir_mtime_secs=1\ndir_mtime_nanos=1\n",
+        )
+        .expect("seed stale marker");
+
+        let clip_b = dir.join("clip_b.mp4");
+        let legacy_bm_b = dir.join("clip_b.bookmarks.toml");
+        let clip_c = dir.join("clip_c.mp4");
+        let legacy_au_c = dir.join("clip_c.audio.json");
+
+        let first = organize_clips_directory_with_hook(&dir, false, || {
+            // Simulate legacy files dropped into `<clips_dir>` after the initial `read_dir` while
+            // a mutating migration is in progress (their mtime bump gets absorbed into post_mtime).
+            fs::write(&clip_b, b"mp4-b").expect("drop clip b");
+            fs::write(
+                &legacy_bm_b,
+                "[[bookmark]]\noffset_secs = 2.0\nlabel = \"B\"\n",
+            )
+            .expect("drop bm b");
+            fs::write(&clip_c, b"mp4-c").expect("drop clip c");
+            fs::write(&legacy_au_c, r#"{"categories":{}}"#).expect("drop generic audio c");
+        })
+        .expect("mutating migration with concurrent drop");
+
+        assert_eq!(first.moved_bookmarks, 1);
+        assert_eq!(first.failed_ops, 0);
+        assert_eq!(first.skipped_conflicts, 0);
+        assert!(bookmarks_sidecar_path(&clip_a).is_file());
+        assert!(
+            !wisp_layout_marker_path(&dir).exists(),
+            "layout marker MUST NOT be written when legacy files were dropped mid-migration"
+        );
+
+        // Next startup check must NOT skip: it migrates the mid-flight dropped legacy files and
+        // writes `.layout-v1` once zero migratable legacy files remain (ignoring unrelated files).
+        let second = organize_clips_directory_if_needed(&dir)
+            .expect("follow-up pass must pick up mid-flight dropped legacy files");
+        assert_eq!(second.moved_bookmarks, 1);
+        assert_eq!(second.moved_audio_manifests, 1);
+        assert_eq!(second.failed_ops, 0);
+        assert_eq!(second.skipped_conflicts, 0);
+        assert!(!legacy_bm_b.exists());
+        assert!(!legacy_au_c.exists());
+        assert!(bookmarks_sidecar_path(&clip_b).is_file());
+        assert!(crate::audio_manifest_sidecar_path(&clip_c).is_file());
+        assert!(unrelated_audio.is_file());
+        assert!(
+            wisp_layout_marker_path(&dir).is_file(),
+            "layout marker must be written once all legacy files are migrated"
+        );
+
+        let third = organize_clips_directory_if_needed(&dir).expect("fast-path skip");
+        assert!(third.is_clean());
 
         let _ = fs::remove_dir_all(&dir);
     }

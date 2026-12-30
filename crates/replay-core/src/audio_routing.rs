@@ -876,12 +876,62 @@ pub fn validate_selective_remix_plan(
     })
 }
 
-/// Canonical `<clip_stem>.audio.json` sidecar path storing a saved clip's [`CaptureManifest`].
+/// Canonical `<clips_dir>/.wisp/audio/<clip_stem>.audio.json` sidecar path storing a saved
+/// clip's [`CaptureManifest`].
 #[must_use]
 pub fn audio_manifest_sidecar_path(clip_path: &Path) -> PathBuf {
+    let parent = match clip_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = clip_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "clip".to_string());
+    parent
+        .join(crate::WISP_METADATA_DIR)
+        .join(crate::AUDIO_MANIFESTS_SUBDIR)
+        .join(format!("{stem}.audio.json"))
+}
+
+/// Legacy root `<clips_dir>/<clip_filename>.audio.json` sidecar path (e.g. `<stem>.mp4.audio.json`).
+#[must_use]
+pub fn legacy_audio_manifest_sidecar_path(clip_path: &Path) -> PathBuf {
     let mut os = clip_path.as_os_str().to_os_string();
     os.push(".audio.json");
     PathBuf::from(os)
+}
+
+/// Alternate legacy root `<clips_dir>/<clip_stem>.audio.json` sidecar path.
+#[must_use]
+pub fn legacy_stem_audio_manifest_sidecar_path(clip_path: &Path) -> PathBuf {
+    let parent = match clip_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = clip_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "clip".to_string());
+    parent.join(format!("{stem}.audio.json"))
+}
+
+/// Locate an existing audio manifest sidecar for `clip_path`, checking canonical
+/// `.wisp/audio/<stem>.audio.json` first and falling back to legacy root paths.
+#[must_use]
+pub fn find_audio_manifest_sidecar_path(clip_path: &Path) -> Option<PathBuf> {
+    let canonical = audio_manifest_sidecar_path(clip_path);
+    if canonical.is_file() {
+        return Some(canonical);
+    }
+    let legacy_full = legacy_audio_manifest_sidecar_path(clip_path);
+    if legacy_full.is_file() {
+        return Some(legacy_full);
+    }
+    let legacy_stem = legacy_stem_audio_manifest_sidecar_path(clip_path);
+    legacy_stem.is_file().then_some(legacy_stem)
 }
 
 /// Metadata for a single audio track probed from a saved MP4 clip for the Post-Save Remixer.

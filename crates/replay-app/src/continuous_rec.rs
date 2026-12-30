@@ -972,8 +972,20 @@ mod tests {
         let final_mp4 = dir.join("wisp_20261214_201500_rec.mp4");
         assert!(final_mp4.exists(), "finalized MP4 must exist on disk");
         assert!(
-            final_mp4.with_extension("bookmarks.toml").exists(),
-            "bookmarks sidecar must be exported"
+            replay_core::bookmarks_sidecar_path(&final_mp4).exists(),
+            "bookmarks sidecar must be exported under .wisp/bookmarks/"
+        );
+        assert!(
+            !replay_core::legacy_bookmarks_sidecar_path(&final_mp4).exists(),
+            "root directory must not contain legacy .bookmarks.toml"
+        );
+        assert!(
+            wisp_ipc::clip_sidecar_path(&final_mp4).exists(),
+            "open .wisp.json sidecar must be exported under .wisp/sidecars/"
+        );
+        assert!(
+            !wisp_ipc::legacy_clip_sidecar_path(&final_mp4).exists(),
+            "root directory must not contain legacy .wisp.json"
         );
         let dur = probe_mp4_duration_secs(&final_mp4).expect("probe finalized mp4");
         assert!((dur - 2.0).abs() < 0.08, "expected ~2.0s, got {dur:.3}s");

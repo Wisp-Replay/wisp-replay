@@ -36,8 +36,10 @@ pub use audio_routing::{
     ClipRemixRequest, ClipRemixSummary, EndpointMetadata, LifecycleTelemetry, LoopbackMode,
     ObservedInterval, OsEvidence, ProcessIdentity, ProcessKey, RemixPlanError, RemixTrackGain,
     RoutingPlan, SelectiveRemixAudit, SelectiveRemixRequest, SourceConfidence, StemFrame,
-    StemFrameFlags, audio_manifest_sidecar_path, is_valid_direct_parent, normalize_exe_name,
-    resolve_category_plan, validate_selective_remix_plan,
+    StemFrameFlags, audio_manifest_sidecar_path, find_audio_manifest_sidecar_path,
+    is_valid_direct_parent, legacy_audio_manifest_sidecar_path,
+    legacy_stem_audio_manifest_sidecar_path, normalize_exe_name, resolve_category_plan,
+    validate_selective_remix_plan,
 };
 pub use config::{
     AppConfig, AudioDeviceInfo, AudioMixParams, AudioTrackMode, AutoDuckConfig, AvailableCodecs,
@@ -69,9 +71,13 @@ pub use h264::{
     for_each_annex_b_nal, hevc_nal_unit_type, parse_annex_b_nals, parse_av1_seq_profile_level,
 };
 pub use library::{
-    ClipEventMeta, CustomFolder, LIBRARY_META_FILENAME, LibraryMetadata, RetentionReport,
-    compute_clips_folder_usage, preview_storage_retention, run_storage_retention,
-    unique_derived_clip_path,
+    AUDIO_MANIFESTS_SUBDIR, BOOKMARKS_SUBDIR, ClipEventMeta, ClipsLayoutMigrationReport,
+    CustomFolder, LEGACY_WISP_LIBRARY_META_FILENAME, LIBRARY_META_FILENAME, LibraryMetadata,
+    RetentionReport, WISP_METADATA_DIR, bookmarks_sidecar_path, compute_clips_folder_usage,
+    find_bookmarks_sidecar_path, legacy_bookmarks_sidecar_path, library_meta_path,
+    migrate_clips_directory, preview_clips_directory_migration, preview_storage_retention,
+    prune_orphaned_sidecars, remove_clip_sidecars, run_storage_retention, unique_derived_clip_path,
+    wisp_metadata_dir,
 };
 pub use pacer::{FramePacer, PaceDecision};
 pub use packet::{
@@ -132,6 +138,7 @@ pub fn write_bytes_atomic(target_path: &Path, tmp_ext: &str, bytes: &[u8]) -> io
     let parent = match target_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
             fs::create_dir_all(p)?;
+            wisp_ipc::hide_wisp_ancestor_dir(p);
             p
         }
         _ => Path::new("."),

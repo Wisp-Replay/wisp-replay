@@ -620,7 +620,7 @@ pub struct BookmarkEntry {
     pub created_label: String,
 }
 
-/// Clip-relative bookmark persisted into `<clip>.bookmarks.json` when a clip is saved.
+/// Clip-relative bookmark persisted into `.wisp/bookmarks/<clip>.bookmarks.toml` when a clip is saved.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ClipBookmark {
     /// Seconds from the start of the saved MP4 clip.

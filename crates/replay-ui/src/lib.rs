@@ -51,10 +51,10 @@ use replay_core::{
     SharedGpuTextureFrame, SmartBitrateQuality, SourceConfidence, SubmixBus, TelemetryLevel,
     ToastAction, ToastMessage, ToastTone, UiThemePreset, UiWakeFn, UpdateTrack, UpdaterPhase,
     UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
-    audio_manifest_sidecar_path, compute_clips_folder_usage, default_flat_eq_bands,
-    detect_game_from_executable, detect_game_from_text, discord_hard_cap_bytes, format_mm_ss,
-    parse_hotkey_spec, parse_ptt_key_vk, preview_storage_retention, run_storage_retention,
-    unique_derived_clip_path,
+    compute_clips_folder_usage, default_flat_eq_bands, detect_game_from_executable,
+    detect_game_from_text, discord_hard_cap_bytes, find_bookmarks_sidecar_path, format_mm_ss,
+    migrate_clips_directory, parse_hotkey_spec, parse_ptt_key_vk, preview_storage_retention,
+    remove_clip_sidecars, run_storage_retention, unique_derived_clip_path,
 };
 use serde::Deserialize;
 
@@ -758,9 +758,9 @@ struct ControlApp {
     // Active in-app native MP4 video & audio preview player (shared by Library preview & Trimmer)
     active_preview: Option<ActiveClipPreview>,
     ui_wake: UiWakeFn,
-    // Favourites & custom folders metadata persisted to `<clips_dir>/.wisp-library.toml`
+    // Favourites & custom folders metadata persisted to `<clips_dir>/.wisp/library.toml`
     library_meta: LibraryMetadata,
-    /// Non-`None` when `.wisp-library.toml` could not be loaded for the active clips folder;
+    /// Non-`None` when `.wisp/library.toml` could not be loaded for the active clips folder;
     /// prevents overwriting an unreadable/locked metadata file with empty defaults.
     library_meta_load_error: Option<String>,
     library_meta_rev: std::cell::Cell<u64>,
@@ -875,6 +875,7 @@ impl ControlApp {
         };
         let monitors = (callbacks.on_list_monitors)();
         let (playback_devices, mic_devices) = (callbacks.on_list_audio_devices)();
+        let _ = migrate_clips_directory(&draft.clips_dir);
         let clips = scan_clips_dir(&draft.clips_dir);
         let screenshots = scan_screenshots_dir(&draft.clips_dir);
         let (library_meta, library_meta_load_error) =
@@ -1490,6 +1491,9 @@ impl ControlApp {
 
     fn refresh_clips(&mut self) {
         let dir = self.handle.config().clips_dir;
+        if self.last_clips_scan_dir.as_ref() != Some(&dir) {
+            let _ = migrate_clips_directory(&dir);
+        }
         self.clips = scan_clips_dir(&dir);
         self.screenshots = scan_screenshots_dir(&dir);
         match LibraryMetadata::try_load(&dir) {
@@ -1616,7 +1620,7 @@ impl ControlApp {
         if let Some(ref reason) = self.library_meta_load_error {
             self.show_error_toast(
                 "Library Save Blocked",
-                &format!("Refusing to overwrite .wisp-library.toml after load error: {reason}"),
+                &format!("Refusing to overwrite library metadata after load error: {reason}"),
             );
             return;
         }
@@ -1647,8 +1651,7 @@ impl ControlApp {
             let bytes = fs::metadata(&path).map_or(0, |m| m.len());
             match fs::remove_file(&path) {
                 Ok(()) => {
-                    let _ = fs::remove_file(path.with_extension("bookmarks.toml"));
-                    let _ = fs::remove_file(audio_manifest_sidecar_path(&path));
+                    remove_clip_sidecars(&path);
                     self.library_meta.remove_clip(&name);
                     self.clip_audio_probe_cache.remove(&path);
                     self.clip_textures.remove(&path);
@@ -4496,7 +4499,9 @@ struct BookmarkSidecarRead {
 }
 
 fn load_clip_bookmarks(mp4_path: &Path) -> Vec<ClipBookmark> {
-    let sidecar = mp4_path.with_extension("bookmarks.toml");
+    let Some(sidecar) = find_bookmarks_sidecar_path(mp4_path) else {
+        return Vec::new();
+    };
     let Ok(text) = fs::read_to_string(&sidecar) else {
         return Vec::new();
     };
@@ -4544,21 +4549,22 @@ fn scan_installed_extensions() -> Vec<wisp_ipc::DiscoveredExtension> {
 }
 
 fn scan_clips_dir(dir: &Path) -> Vec<ClipEntry> {
-    scan_media_dir(
+    let mut clips = scan_media_dir(
         dir,
         "mp4",
-        |path, name, len, modified| {
-            let bookmarks = load_clip_bookmarks(&path);
-            ClipEntry {
-                path,
-                name,
-                size_mb: len as f64 / (1024.0 * 1024.0),
-                modified,
-                bookmarks,
-            }
+        |path, name, len, modified| ClipEntry {
+            path,
+            name,
+            size_mb: len as f64 / (1024.0 * 1024.0),
+            modified,
+            bookmarks: Vec::new(),
         },
         |c| c.modified,
-    )
+    );
+    for clip in &mut clips {
+        clip.bookmarks = load_clip_bookmarks(&clip.path);
+    }
+    clips
 }
 
 /// Backfill game metadata for older clips. New clips already write this information while saving,
@@ -4567,7 +4573,11 @@ fn hydrate_detected_game_metadata(clips: &[ClipEntry], meta: &mut LibraryMetadat
     let mut changed = false;
     for clip in clips {
         let existing = meta.clip_meta(&clip.name).cloned().unwrap_or_default();
-        let sidecar = wisp_ipc::read_sidecar(&wisp_ipc::clip_sidecar_path(&clip.path)).ok();
+        if existing.game.is_some() && existing.game_exe.is_some() {
+            continue;
+        }
+        let sidecar = wisp_ipc::find_clip_sidecar_path(&clip.path)
+            .and_then(|p| wisp_ipc::read_sidecar(&p).ok());
         let sidecar_exe = sidecar.as_ref().and_then(|s| s.game_exe.as_deref());
         let detected_exe = existing
             .game_exe
@@ -4813,6 +4823,41 @@ mod tests {
                 .and_then(|m| m.game.as_deref()),
             Some("Minecraft")
         );
+    }
+
+    #[test]
+    fn load_clip_bookmarks_reads_canonical_and_legacy_sidecars() {
+        let dir =
+            std::env::temp_dir().join(format!("wisp_ui_bookmarks_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let modern_mp4 = dir.join("clip_modern.mp4");
+        fs::write(&modern_mp4, b"mp4").expect("write modern mp4");
+        replay_core::write_bytes_atomic(
+            &replay_core::bookmarks_sidecar_path(&modern_mp4),
+            "tmp",
+            b"[[bookmark]]\noffset_secs = 2.5\nlabel = \"R1 KILL\"\ncreated_label = \"2026-12-30\"\n",
+        )
+        .expect("write canonical bookmarks");
+
+        let legacy_mp4 = dir.join("clip_legacy.mp4");
+        fs::write(&legacy_mp4, b"mp4").expect("write legacy mp4");
+        fs::write(
+            replay_core::legacy_bookmarks_sidecar_path(&legacy_mp4),
+            "[[bookmark]]\noffset_secs = 7.0\nlabel = \"CLUTCH\"\ncreated_label = \"2026-12-30\"\n",
+        )
+        .expect("write legacy bookmarks");
+
+        let modern_bms = load_clip_bookmarks(&modern_mp4);
+        assert_eq!(modern_bms.len(), 1);
+        assert_eq!(modern_bms[0].label, "R1 KILL");
+
+        let legacy_bms = load_clip_bookmarks(&legacy_mp4);
+        assert_eq!(legacy_bms.len(), 1);
+        assert_eq!(legacy_bms[0].label, "CLUTCH");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

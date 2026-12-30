@@ -330,6 +330,18 @@ enum Command {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Reorganize legacy root metadata & sidecar files inside a clips folder into hidden `.wisp/`.
+    OrganizeClips {
+        /// Clips directory to organize (defaults to `clips_dir` from `config.toml`).
+        #[arg(long)]
+        clips_dir: Option<PathBuf>,
+        /// Preview planned moves and orphan cleanups without modifying files on disk.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Output machine-readable JSON summary instead of plain text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Internal synthetic tone child worker for `audio-isolation-test --mode synthetic`.
     #[command(hide = true)]
     AudioEmitFixture {
@@ -662,6 +674,11 @@ fn main() -> ExitCode {
             out_dir,
             json,
         } => run_export_diagnostics_cli(scenario.as_deref(), out_dir.as_deref(), json),
+        Command::OrganizeClips {
+            clips_dir,
+            dry_run,
+            json,
+        } => run_organize_clips_cli(clips_dir.as_deref(), dry_run, json),
         Command::AudioEmitFixture {
             browser_parent,
             hz,
@@ -2799,6 +2816,54 @@ fn run_export_diagnostics_cli(
             zip_path.display(),
             scenario_id.as_deref().unwrap_or("none"),
             daemon_live,
+        );
+    }
+    Ok(())
+}
+
+fn run_organize_clips_cli(
+    explicit_clips_dir: Option<&std::path::Path>,
+    dry_run: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let clips_dir = match explicit_clips_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => load_or_default(&default_config_path()).clips_dir,
+    };
+    let report = if dry_run {
+        replay_core::preview_clips_directory_migration(&clips_dir)?
+    } else {
+        replay_core::migrate_clips_directory(&clips_dir)?
+    };
+    if json {
+        let payload = serde_json::json!({
+            "clips_dir": clips_dir.to_string_lossy(),
+            "dry_run": dry_run,
+            "migrated_library_meta": report.migrated_library_meta,
+            "moved_bookmarks": report.moved_bookmarks,
+            "moved_sidecars": report.moved_sidecars,
+            "moved_audio_manifests": report.moved_audio_manifests,
+            "removed_duplicate_legacy": report.removed_duplicate_legacy,
+            "removed_orphan_sidecars": report.removed_orphan_sidecars,
+            "skipped_conflicts": report.skipped_conflicts,
+            "failed_ops": report.failed_ops,
+            "total_changes": report.total_changes(),
+            "is_clean": report.is_clean(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        let mode = if dry_run { "dry-run" } else { "organized" };
+        println!(
+            "{mode}={} library_meta={} bookmarks={} sidecars={} audio_manifests={} duplicates_removed={} orphans_removed={} conflicts_skipped={} failed_ops={}",
+            clips_dir.display(),
+            report.migrated_library_meta,
+            report.moved_bookmarks,
+            report.moved_sidecars,
+            report.moved_audio_manifests,
+            report.removed_duplicate_legacy,
+            report.removed_orphan_sidecars,
+            report.skipped_conflicts,
+            report.failed_ops,
         );
     }
     Ok(())

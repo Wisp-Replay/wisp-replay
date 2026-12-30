@@ -1,10 +1,20 @@
-//! Clip library metadata (Favourites + Custom Folders) and automatic storage retention cleanup.
+//! Clip library metadata (Favourites + Custom Folders), hidden `.wisp/` sidecar layout,
+//! automatic legacy-folder migration, and storage retention cleanup.
 //!
-//! Persisted as `<clips_dir>/.wisp-library.toml` with atomic writes (automatically reading
-//! legacy `.replay-library.toml` if present). Clips starred as Favourites are always protected
-//! from automatic size/age retention deletion.
+//! Layout inside `<clips_dir>`:
+//! - `<clips_dir>/<clip>.mp4` — user-facing video clips
+//! - `<clips_dir>/Screenshots/shot_*.png` — user-facing screenshots
+//! - `<clips_dir>/.wisp/` — hidden metadata root (`FILE_ATTRIBUTE_HIDDEN` on Windows):
+//!   - `library.toml` — favourites, custom folders, and per-clip game/VRF metadata
+//!   - `bookmarks/<stem>.bookmarks.toml` — per-clip timeline bookmarks
+//!   - `sidecars/<stem>.wisp.json` — open `wisp-ipc` sidecars & QPC clock anchors
+//!   - `audio/<stem>.audio.json` — 7-track audio capture manifests for post-save remix
+//!
+//! Legacy root files (`.wisp-library.toml`, `.replay-library.toml`, `<stem>.bookmarks.toml`,
+//! `<stem>.wisp.json`, `<stem>.mp4.audio.json`) remain readable as transparent fallbacks and are
+//! migrated safely into `.wisp/` by [`migrate_clips_directory`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,9 +22,91 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-/// Sidecar metadata filename stored inside the configured clips directory.
-pub const LIBRARY_META_FILENAME: &str = ".wisp-library.toml";
-const LEGACY_LIBRARY_META_FILENAME: &str = ".replay-library.toml";
+/// Hidden metadata directory stored inside the configured clips directory.
+pub const WISP_METADATA_DIR: &str = wisp_ipc::WISP_METADATA_DIR_NAME;
+/// Library metadata filename stored inside `<clips_dir>/.wisp/`.
+pub const LIBRARY_META_FILENAME: &str = "library.toml";
+/// Previous root-level library metadata filename (transparently read and migrated).
+pub const LEGACY_WISP_LIBRARY_META_FILENAME: &str = ".wisp-library.toml";
+const LEGACY_REPLAY_LIBRARY_META_FILENAME: &str = ".replay-library.toml";
+/// Subdirectory inside `<clips_dir>/.wisp/` storing per-clip `.bookmarks.toml` files.
+pub const BOOKMARKS_SUBDIR: &str = "bookmarks";
+/// Subdirectory inside `<clips_dir>/.wisp/` storing per-clip `.audio.json` capture manifests.
+pub const AUDIO_MANIFESTS_SUBDIR: &str = "audio";
+
+fn clip_parent_dir(clip_path: &Path) -> &Path {
+    match clip_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+fn clip_stem(clip_path: &Path) -> String {
+    clip_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "clip".to_string())
+}
+
+/// Canonical `<clips_dir>/.wisp` metadata directory path.
+#[must_use]
+pub fn wisp_metadata_dir(clips_dir: &Path) -> PathBuf {
+    clips_dir.join(WISP_METADATA_DIR)
+}
+
+/// Canonical `<clips_dir>/.wisp/library.toml` path.
+#[must_use]
+pub fn library_meta_path(clips_dir: &Path) -> PathBuf {
+    wisp_metadata_dir(clips_dir).join(LIBRARY_META_FILENAME)
+}
+
+/// Canonical `<clips_dir>/.wisp/bookmarks/<stem>.bookmarks.toml` sidecar path for a clip.
+#[must_use]
+pub fn bookmarks_sidecar_path(clip_path: &Path) -> PathBuf {
+    let parent = clip_parent_dir(clip_path);
+    let stem = clip_stem(clip_path);
+    wisp_metadata_dir(parent)
+        .join(BOOKMARKS_SUBDIR)
+        .join(format!("{stem}.bookmarks.toml"))
+}
+
+/// Legacy root `<clips_dir>/<stem>.bookmarks.toml` sidecar path beside a clip `.mp4`.
+#[must_use]
+pub fn legacy_bookmarks_sidecar_path(clip_path: &Path) -> PathBuf {
+    let parent = clip_parent_dir(clip_path);
+    let stem = clip_stem(clip_path);
+    parent.join(format!("{stem}.bookmarks.toml"))
+}
+
+/// Locate an existing bookmarks sidecar for `clip_path`, checking canonical
+/// `.wisp/bookmarks/<stem>.bookmarks.toml` first and falling back to legacy `<stem>.bookmarks.toml`.
+#[must_use]
+pub fn find_bookmarks_sidecar_path(clip_path: &Path) -> Option<PathBuf> {
+    let canonical = bookmarks_sidecar_path(clip_path);
+    if canonical.is_file() {
+        return Some(canonical);
+    }
+    let legacy = legacy_bookmarks_sidecar_path(clip_path);
+    legacy.is_file().then_some(legacy)
+}
+
+/// Remove all canonical (`.wisp/...`) and legacy root sidecar files associated with `clip_path`
+/// (bookmarks, `.wisp.json` open sidecar, and `.audio.json` capture manifest).
+pub fn remove_clip_sidecars(clip_path: &Path) {
+    let candidates = [
+        bookmarks_sidecar_path(clip_path),
+        legacy_bookmarks_sidecar_path(clip_path),
+        crate::audio_manifest_sidecar_path(clip_path),
+        crate::legacy_audio_manifest_sidecar_path(clip_path),
+        crate::legacy_stem_audio_manifest_sidecar_path(clip_path),
+        wisp_ipc::clip_sidecar_path(clip_path),
+        wisp_ipc::legacy_clip_sidecar_path(clip_path),
+    ];
+    for candidate in candidates {
+        let _ = fs::remove_file(candidate);
+    }
+}
 
 /// Build a unique non-destructive `<stem>_<suffix>[<idx_sep><n>].mp4` path beside `src`.
 #[must_use]
@@ -49,7 +141,7 @@ pub struct CustomFolder {
 }
 
 /// Optional per-clip game-event tags and `.vrf` COPE synchronization calibration persisted
-/// inside `<clips_dir>/.wisp-library.toml`.
+/// inside `<clips_dir>/.wisp/library.toml`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct ClipEventMeta {
@@ -92,23 +184,29 @@ pub struct LibraryMetadata {
 }
 
 impl LibraryMetadata {
-    /// Load metadata from `<clips_dir>/.wisp-library.toml` (falling back to legacy
-    /// `.replay-library.toml` if present), returning `Ok(Self::default())` ONLY when absent
-    /// (`ErrorKind::NotFound`) and returning an `Err` on transient I/O or TOML parse failures
-    /// so callers do not silently overwrite favourites/folders with empty defaults.
+    /// Load metadata from `<clips_dir>/.wisp/library.toml` (falling back to legacy root
+    /// `.wisp-library.toml` and `.replay-library.toml` if present), returning `Ok(Self::default())`
+    /// ONLY when absent (`ErrorKind::NotFound`) and returning an `Err` on transient I/O or TOML
+    /// parse failures so callers do not silently overwrite favourites/folders with empty defaults.
     pub fn try_load(clips_dir: &Path) -> io::Result<Self> {
-        let primary = clips_dir.join(LIBRARY_META_FILENAME);
-        let text = match fs::read_to_string(&primary) {
-            Ok(t) => t,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let legacy = clips_dir.join(LEGACY_LIBRARY_META_FILENAME);
-                match fs::read_to_string(&legacy) {
-                    Ok(t) => t,
-                    Err(e2) if e2.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-                    Err(e2) => return Err(e2),
+        let candidates = [
+            library_meta_path(clips_dir),
+            clips_dir.join(LEGACY_WISP_LIBRARY_META_FILENAME),
+            clips_dir.join(LEGACY_REPLAY_LIBRARY_META_FILENAME),
+        ];
+        let mut text = None;
+        for candidate in candidates {
+            match fs::read_to_string(&candidate) {
+                Ok(t) => {
+                    text = Some(t);
+                    break;
                 }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
+        }
+        let Some(text) = text else {
+            return Ok(Self::default());
         };
         toml::from_str::<Self>(&text).map_err(|e| {
             io::Error::new(
@@ -118,19 +216,28 @@ impl LibraryMetadata {
         })
     }
 
-    /// Load metadata from `<clips_dir>/.wisp-library.toml`, returning empty defaults if absent
-    /// or unreadable. Prefer [`Self::try_load`] before mutating and calling [`Self::save`].
+    /// Load metadata from `<clips_dir>/.wisp/library.toml` (or legacy root metadata), returning
+    /// empty defaults if absent or unreadable. Prefer [`Self::try_load`] before mutating and
+    /// calling [`Self::save`].
     #[must_use]
     pub fn load(clips_dir: &Path) -> Self {
         Self::try_load(clips_dir).unwrap_or_default()
     }
 
-    /// Persist metadata atomically to `<clips_dir>/.wisp-library.toml`.
+    /// Persist metadata atomically to `<clips_dir>/.wisp/library.toml` (marking `.wisp` hidden on
+    /// Windows). When creating `.wisp/library.toml` for the first time, removes superseded legacy
+    /// root `.wisp-library.toml` / `.replay-library.toml` files without disturbing spared conflicts.
     pub fn save(&self, clips_dir: &Path) -> io::Result<()> {
         let text = toml::to_string_pretty(self)
             .map_err(|e| io::Error::other(format!("serialize library metadata: {e}")))?;
-        let target = clips_dir.join(LIBRARY_META_FILENAME);
-        crate::write_bytes_atomic(&target, "tmp", text.as_bytes())
+        let target = library_meta_path(clips_dir);
+        let existed_before = target.is_file();
+        crate::write_bytes_atomic(&target, "tmp", text.as_bytes())?;
+        if !existed_before {
+            let _ = fs::remove_file(clips_dir.join(LEGACY_WISP_LIBRARY_META_FILENAME));
+            let _ = fs::remove_file(clips_dir.join(LEGACY_REPLAY_LIBRARY_META_FILENAME));
+        }
+        Ok(())
     }
 
     /// True if `filename` is currently starred as a Favourite.
@@ -463,8 +570,8 @@ pub fn preview_storage_retention(
 }
 
 /// Execute automatic storage retention cleanup on `clips_dir`, deleting oldest non-favourite
-/// `.mp4` clips (and matching `.bookmarks.toml` / `.audio.json` sidecars) that exceed `max_days`
-/// or `max_gb`. Clips starred as Favourites in `meta` are **never** deleted.
+/// `.mp4` clips (and all matching `.bookmarks.toml` / `.wisp.json` / `.audio.json` sidecars) that
+/// exceed `max_days` or `max_gb`. Clips starred as Favourites in `meta` are **never** deleted.
 pub fn run_storage_retention(
     clips_dir: &Path,
     meta: &mut LibraryMetadata,
@@ -475,6 +582,7 @@ pub fn run_storage_retention(
     let clips = scan_clips_for_retention(clips_dir, meta);
     let (to_delete, mut report) = plan_retention(&clips, max_gb, max_days, now);
     if to_delete.is_empty() {
+        let _ = prune_orphaned_sidecars(clips_dir);
         return report;
     }
 
@@ -483,8 +591,7 @@ pub fn run_storage_retention(
     for idx in to_delete {
         let clip = &clips[idx];
         if fs::remove_file(&clip.path).is_ok() {
-            let _ = fs::remove_file(clip.path.with_extension("bookmarks.toml"));
-            let _ = fs::remove_file(crate::audio_manifest_sidecar_path(&clip.path));
+            remove_clip_sidecars(&clip.path);
             meta.remove_clip(&clip.filename);
             actual_freed += clip.size_bytes;
             any_removed = true;
@@ -494,7 +601,415 @@ pub fn run_storage_retention(
     if any_removed {
         let _ = meta.save(clips_dir);
     }
+    let _ = prune_orphaned_sidecars(clips_dir);
     report
+}
+
+/// Summary of reorganizing a clips directory's legacy root metadata into `<clips_dir>/.wisp/`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ClipsLayoutMigrationReport {
+    /// True if root `.wisp-library.toml` (or `.replay-library.toml`) moved to `.wisp/library.toml`.
+    pub migrated_library_meta: bool,
+    /// Number of root `<stem>.bookmarks.toml` files moved into `.wisp/bookmarks/`.
+    pub moved_bookmarks: usize,
+    /// Number of root `<stem>.wisp.json` sidecars moved into `.wisp/sidecars/`.
+    pub moved_sidecars: usize,
+    /// Number of root `<stem>.mp4.audio.json` / `<stem>.audio.json` files moved into `.wisp/audio/`.
+    pub moved_audio_manifests: usize,
+    /// Number of byte-identical legacy root duplicates removed because canonical `.wisp/` already matched.
+    pub removed_duplicate_legacy: usize,
+    /// Number of orphaned sidecar files removed (matching `.mp4` / `.mp4.part` no longer exists).
+    pub removed_orphan_sidecars: usize,
+    /// Number of legacy files left untouched because a differing canonical file already existed.
+    pub skipped_conflicts: usize,
+    /// Number of individual files that failed to move or delete (e.g. locked by another process)
+    /// while remaining files continued migrating.
+    pub failed_ops: usize,
+}
+
+impl ClipsLayoutMigrationReport {
+    /// Total number of metadata files moved or cleaned up.
+    #[must_use]
+    pub const fn total_changes(self) -> usize {
+        (self.migrated_library_meta as usize)
+            + self.moved_bookmarks
+            + self.moved_sidecars
+            + self.moved_audio_manifests
+            + self.removed_duplicate_legacy
+            + self.removed_orphan_sidecars
+    }
+
+    /// True if no files needed to be moved, deduplicated, pruned, or retried.
+    #[must_use]
+    pub const fn is_clean(self) -> bool {
+        self.total_changes() == 0 && self.skipped_conflicts == 0 && self.failed_ops == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LegacySidecarKind {
+    Bookmarks,
+    OpenSidecar,
+    AudioManifest { unambiguously_wisp: bool },
+}
+
+fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() <= suffix.len() {
+        return None;
+    }
+    let split = s.len() - suffix.len();
+    if !s.is_char_boundary(split) {
+        return None;
+    }
+    s[split..]
+        .eq_ignore_ascii_case(suffix)
+        .then_some(&s[..split])
+}
+
+fn same_file_bytes(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    match (fs::read(a), fs::read(b)) {
+        (Ok(ba), Ok(bb)) => ba == bb,
+        _ => false,
+    }
+}
+
+fn move_file_preserving_dst(src: &Path, dst: &Path) -> io::Result<()> {
+    if dst.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("refusing to overwrite existing {}", dst.display()),
+        ));
+    }
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+        wisp_ipc::hide_wisp_ancestor_dir(parent);
+    }
+    let mut last_rename_err = None;
+    for attempt in 0..3 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if dst.exists() {
+                    return Err(err);
+                }
+                let retryable = cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied;
+                last_rename_err = Some(err);
+                if retryable && attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    let _ = last_rename_err;
+    // Fallback for junctions / cross-volume `.wisp` mounts: atomic write to `dst`, then remove `src`.
+    let bytes = fs::read(src)?;
+    crate::write_bytes_atomic(dst, "migtmp", &bytes)?;
+    let _ = fs::remove_file(src);
+    Ok(())
+}
+
+fn collect_active_clip_stems(clips_dir: &Path) -> io::Result<HashSet<String>> {
+    let mut active_stems = HashSet::new();
+    for entry in fs::read_dir(clips_dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = strip_suffix_ascii_ci(&name, ".mp4") {
+            active_stems.insert(stem.to_ascii_lowercase());
+        } else if let Some(stem) = strip_suffix_ascii_ci(&name, ".mp4.part") {
+            active_stems.insert(stem.to_ascii_lowercase());
+        }
+    }
+    Ok(active_stems)
+}
+
+fn prune_orphaned_sidecars_in_wisp_dir(
+    clips_dir: &Path,
+    active_stems: &HashSet<String>,
+    dry_run: bool,
+) -> usize {
+    let wisp_dir = wisp_metadata_dir(clips_dir);
+    if !wisp_dir.is_dir() {
+        return 0;
+    }
+    let subdirs = [
+        (wisp_dir.join(BOOKMARKS_SUBDIR), ".bookmarks.toml"),
+        (wisp_dir.join(wisp_ipc::SIDECARS_SUBDIR_NAME), ".wisp.json"),
+        (wisp_dir.join(AUDIO_MANIFESTS_SUBDIR), ".audio.json"),
+    ];
+    let mut removed = 0_usize;
+    for (subdir, suffix) in subdirs {
+        let Ok(entries) = fs::read_dir(&subdir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(stem) = strip_suffix_ascii_ci(&name, suffix) else {
+                continue;
+            };
+            if !active_stems.contains(&stem.to_ascii_lowercase())
+                && (dry_run || fs::remove_file(entry.path()).is_ok())
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Remove orphaned sidecars inside `<clips_dir>/.wisp/{bookmarks,sidecars,audio}` whose matching
+/// `.mp4` (or active `.mp4.part`) no longer exists.
+pub fn prune_orphaned_sidecars(clips_dir: &Path) -> io::Result<usize> {
+    if !clips_dir.is_dir() {
+        return Ok(0);
+    }
+    let active_stems = collect_active_clip_stems(clips_dir)?;
+    Ok(prune_orphaned_sidecars_in_wisp_dir(
+        clips_dir,
+        &active_stems,
+        false,
+    ))
+}
+
+fn organize_clips_directory(
+    clips_dir: &Path,
+    dry_run: bool,
+) -> io::Result<ClipsLayoutMigrationReport> {
+    let mut report = ClipsLayoutMigrationReport::default();
+    if !clips_dir.is_dir() {
+        return Ok(report);
+    }
+
+    let mut active_stems: HashSet<String> = HashSet::new();
+    let mut legacy_wisp_lib: Option<PathBuf> = None;
+    let mut legacy_replay_lib: Option<PathBuf> = None;
+    let mut legacy_sidecars: Vec<(PathBuf, String, LegacySidecarKind)> = Vec::new();
+
+    for entry in fs::read_dir(clips_dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+
+        if let Some(stem) = strip_suffix_ascii_ci(&name, ".mp4") {
+            active_stems.insert(stem.to_ascii_lowercase());
+        } else if let Some(stem) = strip_suffix_ascii_ci(&name, ".mp4.part") {
+            active_stems.insert(stem.to_ascii_lowercase());
+        } else if name.eq_ignore_ascii_case(LEGACY_WISP_LIBRARY_META_FILENAME) {
+            legacy_wisp_lib = Some(path);
+        } else if name.eq_ignore_ascii_case(LEGACY_REPLAY_LIBRARY_META_FILENAME) {
+            legacy_replay_lib = Some(path);
+        } else if let Some(stem) = strip_suffix_ascii_ci(&name, ".bookmarks.toml") {
+            legacy_sidecars.push((path, stem.to_string(), LegacySidecarKind::Bookmarks));
+        } else if let Some(stem) = strip_suffix_ascii_ci(&name, ".wisp.json") {
+            legacy_sidecars.push((path, stem.to_string(), LegacySidecarKind::OpenSidecar));
+        } else if let Some(stem) = strip_suffix_ascii_ci(&name, ".mp4.audio.json") {
+            legacy_sidecars.push((
+                path,
+                stem.to_string(),
+                LegacySidecarKind::AudioManifest {
+                    unambiguously_wisp: true,
+                },
+            ));
+        } else if let Some(stem) = strip_suffix_ascii_ci(&name, ".audio.json") {
+            legacy_sidecars.push((
+                path,
+                stem.to_string(),
+                LegacySidecarKind::AudioManifest {
+                    unambiguously_wisp: false,
+                },
+            ));
+        }
+    }
+
+    // Ensure `.wisp/` carries the Windows hidden attribute whenever it already exists.
+    let wisp_dir = wisp_metadata_dir(clips_dir);
+    if !dry_run && wisp_dir.is_dir() {
+        wisp_ipc::mark_directory_hidden_on_windows(&wisp_dir);
+    }
+
+    // 1. Migrate legacy root library metadata (`library.toml`).
+    let canonical_lib = library_meta_path(clips_dir);
+    let mut canonical_lib_ref: Option<PathBuf> =
+        canonical_lib.is_file().then(|| canonical_lib.clone());
+    for legacy_path in [legacy_wisp_lib, legacy_replay_lib].into_iter().flatten() {
+        if canonical_lib_ref.is_none() {
+            if !dry_run {
+                match move_file_preserving_dst(&legacy_path, &canonical_lib) {
+                    Ok(()) => {
+                        canonical_lib_ref = Some(canonical_lib.clone());
+                        report.migrated_library_meta = true;
+                    }
+                    Err(_) => {
+                        report.failed_ops += 1;
+                    }
+                }
+            } else {
+                canonical_lib_ref = Some(legacy_path);
+                report.migrated_library_meta = true;
+            }
+        } else if let Some(ref existing) = canonical_lib_ref
+            && same_file_bytes(&legacy_path, existing)
+        {
+            if dry_run || fs::remove_file(&legacy_path).is_ok() {
+                report.removed_duplicate_legacy += 1;
+            } else {
+                report.failed_ops += 1;
+            }
+        } else {
+            report.skipped_conflicts += 1;
+        }
+    }
+
+    // 2. Migrate legacy root per-clip sidecars (and clean up orphaned Wisp sidecars).
+    // Process unambiguous Wisp sidecars (including `.mp4.audio.json`) ahead of generic
+    // `.audio.json` so canonical manifests always take priority.
+    legacy_sidecars.sort_by(|a, b| {
+        let rank = |k: LegacySidecarKind| match k {
+            LegacySidecarKind::Bookmarks => 0_u8,
+            LegacySidecarKind::OpenSidecar => 1_u8,
+            LegacySidecarKind::AudioManifest {
+                unambiguously_wisp: true,
+            } => 2_u8,
+            LegacySidecarKind::AudioManifest {
+                unambiguously_wisp: false,
+            } => 3_u8,
+        };
+        rank(a.2).cmp(&rank(b.2)).then_with(|| a.0.cmp(&b.0))
+    });
+    let mut planned_dsts: BTreeMap<(u8, String), PathBuf> = BTreeMap::new();
+    for (src_path, stem, kind) in legacy_sidecars {
+        let stem_lower = stem.to_ascii_lowercase();
+        let has_clip = active_stems.contains(&stem_lower);
+        if !has_clip {
+            let prune = match kind {
+                LegacySidecarKind::Bookmarks | LegacySidecarKind::OpenSidecar => true,
+                LegacySidecarKind::AudioManifest { unambiguously_wisp } => unambiguously_wisp,
+            };
+            if prune {
+                if dry_run || fs::remove_file(&src_path).is_ok() {
+                    report.removed_orphan_sidecars += 1;
+                } else {
+                    report.failed_ops += 1;
+                }
+            }
+            continue;
+        }
+
+        let (bucket, dst_path) = match kind {
+            LegacySidecarKind::Bookmarks => (
+                0_u8,
+                wisp_dir
+                    .join(BOOKMARKS_SUBDIR)
+                    .join(format!("{stem}.bookmarks.toml")),
+            ),
+            LegacySidecarKind::OpenSidecar => (
+                1_u8,
+                wisp_dir
+                    .join(wisp_ipc::SIDECARS_SUBDIR_NAME)
+                    .join(format!("{stem}.wisp.json")),
+            ),
+            LegacySidecarKind::AudioManifest { .. } => (
+                2_u8,
+                wisp_dir
+                    .join(AUDIO_MANIFESTS_SUBDIR)
+                    .join(format!("{stem}.audio.json")),
+            ),
+        };
+        let dst_key = (bucket, stem_lower);
+
+        let existing_target = if dst_path.is_file() {
+            Some(dst_path.clone())
+        } else {
+            planned_dsts.get(&dst_key).cloned()
+        };
+
+        if existing_target.is_none() {
+            let moved_ok = if !dry_run {
+                match move_file_preserving_dst(&src_path, &dst_path) {
+                    Ok(()) => {
+                        planned_dsts.insert(dst_key, dst_path);
+                        true
+                    }
+                    Err(_) => {
+                        report.failed_ops += 1;
+                        false
+                    }
+                }
+            } else {
+                planned_dsts.insert(dst_key, src_path);
+                true
+            };
+            if moved_ok {
+                match kind {
+                    LegacySidecarKind::Bookmarks => report.moved_bookmarks += 1,
+                    LegacySidecarKind::OpenSidecar => report.moved_sidecars += 1,
+                    LegacySidecarKind::AudioManifest { .. } => report.moved_audio_manifests += 1,
+                }
+            }
+        } else if let Some(ref existing) = existing_target
+            && same_file_bytes(&src_path, existing)
+        {
+            if dry_run || fs::remove_file(&src_path).is_ok() {
+                report.removed_duplicate_legacy += 1;
+            } else {
+                report.failed_ops += 1;
+            }
+        } else {
+            report.skipped_conflicts += 1;
+        }
+    }
+
+    // 3. Clean up any orphaned sidecars already inside `.wisp/` whose `.mp4` was deleted externally.
+    report.removed_orphan_sidecars +=
+        prune_orphaned_sidecars_in_wisp_dir(clips_dir, &active_stems, dry_run);
+
+    Ok(report)
+}
+
+/// Preview what [`migrate_clips_directory`] would move or clean up without modifying any files.
+pub fn preview_clips_directory_migration(
+    clips_dir: &Path,
+) -> io::Result<ClipsLayoutMigrationReport> {
+    organize_clips_directory(clips_dir, true)
+}
+
+/// Safely and idempotently reorganize legacy root Wisp metadata files inside `clips_dir` into the
+/// hidden `<clips_dir>/.wisp/` directory (`library.toml`, `bookmarks/`, `sidecars/`, `audio/`),
+/// never overwriting differing canonical files and removing orphaned sidecars whose `.mp4` no
+/// longer exists.
+pub fn migrate_clips_directory(clips_dir: &Path) -> io::Result<ClipsLayoutMigrationReport> {
+    organize_clips_directory(clips_dir, false)
 }
 
 #[cfg(test)]
@@ -526,6 +1041,14 @@ mod tests {
         assert_eq!(meta.folder_id_for_clip("clip_a.mp4"), Some(fid.as_str()));
 
         meta.save(&dir).expect("save library metadata");
+        assert!(
+            library_meta_path(&dir).is_file(),
+            "library metadata must persist under .wisp/library.toml"
+        );
+        assert!(
+            !dir.join(LEGACY_WISP_LIBRARY_META_FILENAME).exists(),
+            "root directory must not contain legacy .wisp-library.toml after save"
+        );
         let loaded = LibraryMetadata::load(&dir);
         assert_eq!(loaded, meta);
         assert!(loaded.is_favourite("clip_a.mp4"));
@@ -563,19 +1086,30 @@ mod tests {
     }
 
     #[test]
-    fn retention_deletes_oldest_non_favourites_and_protects_starred_clips() {
+    fn retention_deletes_oldest_non_favourites_and_all_sidecars_while_protecting_starred_clips() {
         let dir = temp_dir("retention");
         let fav_path = dir.join("01_old_fav.mp4");
         let old_path = dir.join("02_old_norm.mp4");
         let new_path = dir.join("03_new_norm.mp4");
 
         fs::write(&fav_path, vec![1_u8; 4096]).expect("write fav");
-        fs::write(fav_path.with_extension("bookmarks.toml"), "bookmark = []").expect("bm");
-        fs::write(crate::audio_manifest_sidecar_path(&fav_path), "{}").expect("audio meta");
+        crate::write_bytes_atomic(&bookmarks_sidecar_path(&fav_path), "tmp", b"bookmark = []")
+            .expect("fav bm");
+        crate::write_bytes_atomic(&crate::audio_manifest_sidecar_path(&fav_path), "tmp", b"{}")
+            .expect("fav audio meta");
+        crate::write_bytes_atomic(&wisp_ipc::clip_sidecar_path(&fav_path), "tmp", b"{}")
+            .expect("fav open sidecar");
         std::thread::sleep(Duration::from_millis(20));
+
         fs::write(&old_path, vec![2_u8; 4096]).expect("write old");
-        fs::write(old_path.with_extension("bookmarks.toml"), "bookmark = []").expect("bm");
-        fs::write(crate::audio_manifest_sidecar_path(&old_path), "{}").expect("audio meta");
+        crate::write_bytes_atomic(&bookmarks_sidecar_path(&old_path), "tmp", b"bookmark = []")
+            .expect("old bm");
+        crate::write_bytes_atomic(&crate::audio_manifest_sidecar_path(&old_path), "tmp", b"{}")
+            .expect("old audio meta");
+        crate::write_bytes_atomic(&wisp_ipc::clip_sidecar_path(&old_path), "tmp", b"{}")
+            .expect("old open sidecar");
+        // Also seed a legacy root sidecar to verify unified cleanup removes both generations.
+        fs::write(legacy_bookmarks_sidecar_path(&old_path), "bookmark = []").expect("legacy bm");
         std::thread::sleep(Duration::from_millis(20));
         fs::write(&new_path, vec![3_u8; 4096]).expect("write new");
 
@@ -599,14 +1133,197 @@ mod tests {
         assert_eq!(report.freed_bytes, 8192);
         assert!(fav_path.exists(), "favourited clip MUST survive retention");
         assert!(
+            bookmarks_sidecar_path(&fav_path).exists(),
+            "favourited clip bookmarks sidecar MUST survive retention"
+        );
+        assert!(
             crate::audio_manifest_sidecar_path(&fav_path).exists(),
             "favourited clip audio manifest sidecar MUST survive retention"
         );
+        assert!(
+            wisp_ipc::clip_sidecar_path(&fav_path).exists(),
+            "favourited clip open .wisp.json sidecar MUST survive retention"
+        );
         assert!(!old_path.exists(), "old non-favourite must be removed");
-        assert!(!old_path.with_extension("bookmarks.toml").exists());
+        assert!(!bookmarks_sidecar_path(&old_path).exists());
+        assert!(!legacy_bookmarks_sidecar_path(&old_path).exists());
         assert!(!crate::audio_manifest_sidecar_path(&old_path).exists());
+        assert!(!wisp_ipc::clip_sidecar_path(&old_path).exists());
         assert!(!new_path.exists());
         assert!(!meta.clip_in_folder(&fid, "02_old_norm.mp4"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_clips_directory_organizes_legacy_files_prunes_orphans_and_preserves_conflicts() {
+        let dir = temp_dir("migrate_layout");
+
+        // Active clip with all 3 legacy root sidecars.
+        let clip_a = dir.join("wisp_20261229_clip_a.mp4");
+        fs::write(&clip_a, b"mp4-a").expect("clip a");
+        fs::write(
+            dir.join("wisp_20261229_clip_a.bookmarks.toml"),
+            "[[bookmark]]\noffset_secs = 1.5\nlabel = \"KILL\"\n",
+        )
+        .expect("bm a");
+        fs::write(
+            dir.join("wisp_20261229_clip_a.wisp.json"),
+            r#"{"clip_id":"wisp_20261229_clip_a"}"#,
+        )
+        .expect("wisp json a");
+        fs::write(
+            dir.join("wisp_20261229_clip_a.mp4.audio.json"),
+            r#"{"categories":{}}"#,
+        )
+        .expect("audio json a");
+
+        // Active in-progress continuous recording (.mp4.part) must protect its sidecar.
+        let active_part = dir.join("wisp_live_rec.mp4.part");
+        fs::write(&active_part, b"partial").expect("part");
+        fs::write(
+            dir.join("wisp_live_rec.bookmarks.toml"),
+            "[[bookmark]]\noffset_secs = 4.0\nlabel = \"LIVE\"\n",
+        )
+        .expect("part bm");
+
+        // Legacy library metadata at root.
+        let legacy_lib_text = "favourites = [\"wisp_20261229_clip_a.mp4\"]\nfolders = []\n";
+        fs::write(dir.join(LEGACY_WISP_LIBRARY_META_FILENAME), legacy_lib_text)
+            .expect("legacy lib");
+
+        // Orphan Wisp sidecars (matching .mp4 no longer exists).
+        fs::write(dir.join("deleted_clip.bookmarks.toml"), "bookmark = []").expect("orphan bm");
+        fs::write(dir.join("deleted_clip.wisp.json"), "{}").expect("orphan wisp.json");
+        fs::write(dir.join("deleted_clip.mp4.audio.json"), "{}").expect("orphan audio.json");
+
+        // Unrelated user files must NEVER be moved or deleted.
+        let user_notes = dir.join("my_notes.json");
+        let user_toml = dir.join("custom.toml");
+        let user_audio_json = dir.join("unrelated.audio.json");
+        fs::write(&user_notes, r#"{"hello":"world"}"#).expect("user json");
+        fs::write(&user_toml, "key = 1\n").expect("user toml");
+        fs::write(&user_audio_json, "{}").expect("user audio json");
+
+        // Dry-run preview must report exact counts without mutating disk.
+        let preview = preview_clips_directory_migration(&dir).expect("preview");
+        assert!(preview.migrated_library_meta);
+        assert_eq!(preview.moved_bookmarks, 2);
+        assert_eq!(preview.moved_sidecars, 1);
+        assert_eq!(preview.moved_audio_manifests, 1);
+        assert_eq!(preview.removed_orphan_sidecars, 3);
+        assert_eq!(preview.skipped_conflicts, 0);
+        assert!(
+            dir.join(LEGACY_WISP_LIBRARY_META_FILENAME).is_file(),
+            "dry-run must not modify files"
+        );
+        assert!(!wisp_metadata_dir(&dir).exists());
+
+        // Real migration moves active metadata into `.wisp/` and prunes orphans.
+        let report = migrate_clips_directory(&dir).expect("migrate");
+        assert_eq!(report, preview);
+        assert!(library_meta_path(&dir).is_file());
+        assert!(!dir.join(LEGACY_WISP_LIBRARY_META_FILENAME).exists());
+        assert!(bookmarks_sidecar_path(&clip_a).is_file());
+        assert!(wisp_ipc::clip_sidecar_path(&clip_a).is_file());
+        assert!(crate::audio_manifest_sidecar_path(&clip_a).is_file());
+        assert!(bookmarks_sidecar_path(&dir.join("wisp_live_rec.mp4")).is_file());
+        assert!(!dir.join("deleted_clip.bookmarks.toml").exists());
+        assert!(!dir.join("deleted_clip.wisp.json").exists());
+        assert!(!dir.join("deleted_clip.mp4.audio.json").exists());
+
+        // Unrelated user files untouched.
+        assert!(user_notes.is_file());
+        assert!(user_toml.is_file());
+        assert!(user_audio_json.is_file());
+
+        // Library metadata remains readable with identical favourites.
+        let loaded = LibraryMetadata::try_load(&dir).expect("load migrated library");
+        assert!(loaded.is_favourite("wisp_20261229_clip_a.mp4"));
+
+        // Second run is a clean no-op.
+        let second = migrate_clips_directory(&dir).expect("second migrate");
+        assert!(second.is_clean(), "second migration pass must be clean");
+
+        // Conflict safety: differing legacy copy is preserved, identical legacy duplicate is removed.
+        fs::write(
+            dir.join("wisp_20261229_clip_a.bookmarks.toml"),
+            "[[bookmark]]\noffset_secs = 99.0\nlabel = \"DIFFERENT\"\n",
+        )
+        .expect("conflicting legacy bm");
+        fs::write(
+            dir.join("wisp_20261229_clip_a.wisp.json"),
+            r#"{"clip_id":"wisp_20261229_clip_a"}"#,
+        )
+        .expect("identical legacy wisp json");
+        // Conflicting legacy library metadata must also survive subsequent saves to `.wisp/library.toml`.
+        fs::write(
+            dir.join(LEGACY_WISP_LIBRARY_META_FILENAME),
+            "favourites = [\"spared_conflict.mp4\"]\nfolders = []\n",
+        )
+        .expect("conflicting legacy lib");
+        let conflict_report = migrate_clips_directory(&dir).expect("conflict migrate");
+        assert_eq!(conflict_report.skipped_conflicts, 2);
+        assert_eq!(conflict_report.removed_duplicate_legacy, 1);
+        assert!(dir.join("wisp_20261229_clip_a.bookmarks.toml").is_file());
+        assert!(!dir.join("wisp_20261229_clip_a.wisp.json").exists());
+        assert!(dir.join(LEGACY_WISP_LIBRARY_META_FILENAME).is_file());
+        loaded
+            .save(&dir)
+            .expect("save canonical library without clobbering spared legacy conflict");
+        assert!(
+            dir.join(LEGACY_WISP_LIBRARY_META_FILENAME).is_file(),
+            "saving canonical library must preserve spared conflicting legacy root file"
+        );
+
+        // When both `.mp4.audio.json` and generic `.audio.json` exist for a clip, `.mp4.audio.json`
+        // takes precedence and dry-run matches real migration.
+        let clip_b = dir.join("clip_b.mp4");
+        fs::write(&clip_b, b"mp4-b").expect("clip b");
+        fs::write(
+            dir.join("clip_b.mp4.audio.json"),
+            r#"{"source":"mp4_audio"}"#,
+        )
+        .expect("mp4 audio");
+        fs::write(
+            dir.join("clip_b.audio.json"),
+            r#"{"source":"generic_audio"}"#,
+        )
+        .expect("generic audio");
+        let both_preview = preview_clips_directory_migration(&dir).expect("preview both audio");
+        assert_eq!(both_preview.moved_audio_manifests, 1);
+        let both_report = migrate_clips_directory(&dir).expect("migrate both audio");
+        assert_eq!(both_report.moved_audio_manifests, 1);
+        assert_eq!(
+            fs::read_to_string(crate::audio_manifest_sidecar_path(&clip_b)).expect("read dst"),
+            r#"{"source":"mp4_audio"}"#
+        );
+        assert!(
+            dir.join("clip_b.audio.json").is_file(),
+            "differing generic .audio.json must be preserved as conflict"
+        );
+
+        // Removing the clip externally causes `.wisp/` orphan pruning on the next pass.
+        fs::remove_file(&clip_a).expect("remove clip a");
+        let prune_report = migrate_clips_directory(&dir).expect("prune after external delete");
+        assert!(prune_report.removed_orphan_sidecars >= 3);
+        assert!(!bookmarks_sidecar_path(&clip_a).exists());
+        assert!(!wisp_ipc::clip_sidecar_path(&clip_a).exists());
+        assert!(!crate::audio_manifest_sidecar_path(&clip_a).exists());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+            let attrs = fs::metadata(wisp_metadata_dir(&dir))
+                .expect("wisp dir metadata")
+                .file_attributes();
+            assert_ne!(
+                attrs & FILE_ATTRIBUTE_HIDDEN,
+                0,
+                ".wisp directory must have FILE_ATTRIBUTE_HIDDEN on Windows"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

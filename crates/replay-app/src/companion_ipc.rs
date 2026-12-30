@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 use wisp_ipc::{
     ClipClockMeta, ClipSidecar, ClipSummary, CompanionAction, CompanionEnvelopeReq, CompanionEvent,
     CompanionRequest, CompanionResponse, ErrorCode, InstallFlavor, PROTOCOL_VERSION,
-    clip_sidecar_path, constant_time_eq, discover_extensions, read_json_frame, read_sidecar,
+    constant_time_eq, discover_extensions, find_clip_sidecar_path, read_json_frame, read_sidecar,
     write_json_frame,
 };
 
@@ -562,11 +562,8 @@ fn scan_clips_for_ipc(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64);
 
-        let sidecar_path = clip_sidecar_path(&path);
-        let sidecar = sidecar_path
-            .is_file()
-            .then(|| read_sidecar(&sidecar_path).ok())
-            .flatten();
+        let sidecar_path = find_clip_sidecar_path(&path);
+        let sidecar = sidecar_path.as_deref().and_then(|sp| read_sidecar(sp).ok());
         let lib_clip = lib_meta.clips.get(&filename);
 
         let recorded_utc_ms = sidecar
@@ -592,7 +589,7 @@ fn scan_clips_for_ipc(
                 clip_id,
                 filename,
                 clip_path: path,
-                sidecar_path: sidecar.as_ref().map(|_| sidecar_path),
+                sidecar_path: sidecar.as_ref().and(sidecar_path),
                 game,
                 recorded_utc_ms,
                 duration_ms,
@@ -646,8 +643,7 @@ fn resolve_clip_meta(
         }
     };
 
-    let sidecar_path = clip_sidecar_path(&clip_path);
-    if sidecar_path.is_file()
+    if let Some(sidecar_path) = find_clip_sidecar_path(&clip_path)
         && let Ok(sidecar) = read_sidecar(&sidecar_path)
     {
         return Ok((clip_path, sidecar));
@@ -741,7 +737,7 @@ mod tests {
             },
             ..ClipSidecar::default()
         };
-        write_sidecar_atomic(&clip_sidecar_path(&clip_path), &sidecar).unwrap();
+        write_sidecar_atomic(&wisp_ipc::clip_sidecar_path(&clip_path), &sidecar).unwrap();
 
         let bus = CompanionEventBus::new();
         let handle = test_handle(dir.clone());

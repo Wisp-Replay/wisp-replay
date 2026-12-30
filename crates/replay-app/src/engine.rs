@@ -32,8 +32,8 @@ use replay_core::{
     RemoteControlEffect, RemoteControlStatus, ReplayTrigger, RuntimeBackendCapabilities,
     RuntimePerformanceCounters, SUBMIX_BUS_COUNT, SavedClipInfo, SavedScreenshotInfo,
     SourceConfidence, ToastAction, ToastMessage, ToastTone, VideoCodec,
-    apply_remote_control_action_with_runtime, audio_manifest_sidecar_path,
-    cleanup_stale_ring_cache, run_storage_retention,
+    apply_remote_control_action_with_runtime, audio_manifest_sidecar_path, bookmarks_sidecar_path,
+    cleanup_stale_ring_cache, migrate_clips_directory, run_storage_retention, write_bytes_atomic,
 };
 use replay_encode::{
     HardwareVideoEncoder, NativeAacEncoder, VideoEncoder, probe_hardware_video_codecs,
@@ -1809,7 +1809,9 @@ impl ActivePipeline {
                         let sidecar = audio_manifest_sidecar_path(&out_path);
                         match serde_json::to_string_pretty(manifest) {
                             Ok(json) => {
-                                if let Err(err) = fs::write(&sidecar, json) {
+                                if let Err(err) =
+                                    write_bytes_atomic(&sidecar, "tmp", json.as_bytes())
+                                {
                                     warn!(
                                         error = %err,
                                         path = %sidecar.display(),
@@ -1966,7 +1968,7 @@ impl ActivePipeline {
     }
 }
 
-/// Persist optional [`ClipEventMeta`] into `.wisp-library.toml` and run auto-cleanup retention
+/// Persist optional [`ClipEventMeta`] into `.wisp/library.toml` and run auto-cleanup retention
 /// without clobbering existing favourites if the library metadata file cannot be parsed.
 pub(crate) fn persist_clip_meta_and_run_retention(
     clips_dir: &Path,
@@ -1983,7 +1985,7 @@ pub(crate) fn persist_clip_meta_and_run_retention(
             if let Some(meta) = clip_meta {
                 lib_meta.set_clip_meta(filename, meta);
                 if let Err(err) = lib_meta.save(clips_dir) {
-                    warn!(error = %err, "failed to save clip event metadata to .wisp-library.toml");
+                    warn!(error = %err, "failed to save clip event metadata to .wisp/library.toml");
                 }
             }
             if let Some((max_gb, max_days)) = retention
@@ -2011,7 +2013,7 @@ pub(crate) fn persist_clip_meta_and_run_retention(
         Err(err) => {
             warn!(
                 error = %err,
-                "skipping library metadata save & retention because .wisp-library.toml failed to load (preserving existing favourites)"
+                "skipping library metadata save & retention because library metadata failed to load (preserving existing favourites)"
             );
         }
     }
@@ -3305,6 +3307,10 @@ fn run_engine_supervisor(
         st.clips_saved_session = st.clips_saved_session.saturating_add(1);
     }
 
+    // Reorganize any legacy root metadata/sidecars into `<clips_dir>/.wisp/` after crash recovery
+    // so recovered MP4s are already present before orphan sidecar pruning runs.
+    log_clips_dir_migration(&cfg.clips_dir);
+
     let mut want_replay = auto_start;
     let mut want_recording = false;
     let mut maintenance_locked = false;
@@ -3981,10 +3987,14 @@ fn run_engine_supervisor(
                         );
                     }
 
+                    let clips_dir_changed = new_cfg.clips_dir != cfg.clips_dir;
                     cfg = new_cfg.clone();
                     *shared_config
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = new_cfg.clone();
+                    if clips_dir_changed {
+                        log_clips_dir_migration(&cfg.clips_dir);
+                    }
 
                     if tray_cfg_changed && let Some(ref cb) = on_tray_config_update {
                         cb(&cfg);
@@ -5355,6 +5365,33 @@ pub(crate) fn build_clip_filename(label: &str) -> (String, String) {
     (format!("wisp_{stamp}_{safe_label}.mp4"), human)
 }
 
+fn log_clips_dir_migration(clips_dir: &Path) {
+    match migrate_clips_directory(clips_dir) {
+        Ok(report) if !report.is_clean() => {
+            info!(
+                clips_dir = %clips_dir.display(),
+                library_meta = report.migrated_library_meta,
+                bookmarks = report.moved_bookmarks,
+                sidecars = report.moved_sidecars,
+                audio_manifests = report.moved_audio_manifests,
+                removed_duplicates = report.removed_duplicate_legacy,
+                removed_orphans = report.removed_orphan_sidecars,
+                skipped_conflicts = report.skipped_conflicts,
+                failed_ops = report.failed_ops,
+                "organized legacy clip metadata into .wisp/"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(
+                error = %err,
+                clips_dir = %clips_dir.display(),
+                "failed to migrate legacy clip metadata into .wisp/"
+            );
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct BookmarkSidecar<'a> {
     bookmark: &'a [ClipBookmark],
@@ -5364,12 +5401,12 @@ pub(crate) fn write_bookmarks_sidecar(
     mp4_path: &Path,
     bookmarks: &[ClipBookmark],
 ) -> Result<(), String> {
-    let sidecar_path = mp4_path.with_extension("bookmarks.toml");
+    let sidecar_path = bookmarks_sidecar_path(mp4_path);
     let text = toml::to_string_pretty(&BookmarkSidecar {
         bookmark: bookmarks,
     })
     .map_err(|e| e.to_string())?;
-    fs::write(&sidecar_path, text).map_err(|e| e.to_string())
+    write_bytes_atomic(&sidecar_path, "tmp", text.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn build_screenshot_filename() -> String {
@@ -5988,9 +6025,10 @@ mod tests {
             })
             .collect();
         write_video_av_mp4_tracks_file(&clip_path, &vcfg, &v_pkts, &audio_inputs).unwrap();
-        fs::write(
-            audio_manifest_sidecar_path(&clip_path),
-            serde_json::to_string_pretty(&manifest).unwrap(),
+        write_bytes_atomic(
+            &audio_manifest_sidecar_path(&clip_path),
+            "tmp",
+            serde_json::to_string_pretty(&manifest).unwrap().as_bytes(),
         )
         .unwrap();
 

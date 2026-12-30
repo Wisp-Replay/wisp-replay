@@ -1,15 +1,95 @@
-//! Open `<clip>.wisp.json` clip sidecar format including sub-frame QPC clock anchors.
+//! Open `<clips_dir>/.wisp/sidecars/<clip>.wisp.json` clip sidecar format including sub-frame
+//! QPC clock anchors (with transparent read fallback to legacy root `<clip>.wisp.json`).
 
+use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{IpcError, SIDECAR_SCHEMA_VERSION};
 
+/// Hidden per-clips-folder directory storing Wisp library metadata, bookmarks, audio manifests,
+/// and open `.wisp.json` sidecars so the clips root contains only user-facing media.
+pub const WISP_METADATA_DIR_NAME: &str = ".wisp";
+
+/// Subdirectory inside `.wisp/` storing open `<stem>.wisp.json` companion sidecars.
+pub const SIDECARS_SUBDIR_NAME: &str = "sidecars";
+
 const fn default_sidecar_schema_version() -> u32 {
     SIDECAR_SCHEMA_VERSION
+}
+
+/// Mark `path` with the Windows `FILE_ATTRIBUTE_HIDDEN` flag while preserving existing attributes.
+///
+/// No-op on non-Windows platforms where dot-prefixed paths (`.wisp`) are hidden by convention.
+pub fn mark_directory_hidden_on_windows(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+            fn SetFileAttributesW(lp_file_name: *const u16, dw_file_attributes: u32) -> i32;
+        }
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path buffer kept alive for both Win32 calls.
+        unsafe {
+            let attrs = GetFileAttributesW(wide.as_ptr());
+            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_HIDDEN) == 0 {
+                let _ = SetFileAttributesW(wide.as_ptr(), attrs | FILE_ATTRIBUTE_HIDDEN);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+/// Ensure `<clips_dir>/.wisp` exists and is marked hidden on Windows.
+pub fn ensure_wisp_metadata_dir(clips_dir: &Path) -> io::Result<PathBuf> {
+    let dir = clips_dir.join(WISP_METADATA_DIR_NAME);
+    fs::create_dir_all(&dir)?;
+    mark_directory_hidden_on_windows(&dir);
+    Ok(dir)
+}
+
+/// If `path` is `.wisp` or resides inside a `.wisp` ancestor directory, ensure that `.wisp`
+/// directory carries the Windows hidden attribute.
+pub fn hide_wisp_ancestor_dir(path: &Path) {
+    let wisp_name = OsStr::new(WISP_METADATA_DIR_NAME);
+    for ancestor in path.ancestors() {
+        if ancestor.file_name() == Some(wisp_name) {
+            mark_directory_hidden_on_windows(ancestor);
+            break;
+        }
+    }
+}
+
+fn clip_parent_dir(clip_path: &Path) -> &Path {
+    match clip_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+fn clip_stem(clip_path: &Path) -> String {
+    clip_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "clip".to_string())
 }
 
 /// Optional QPC & frame-timing metadata (~40 bytes JSON) enabling sub-frame (`<= 8.33 ms`)
@@ -139,16 +219,35 @@ pub struct ClipSummary {
     pub tags: Vec<String>,
 }
 
-/// Derive the canonical `<stem>.wisp.json` sidecar path beside a clip `.mp4`.
+/// Derive the canonical `<clips_dir>/.wisp/sidecars/<stem>.wisp.json` sidecar path for a clip.
 #[must_use]
 pub fn clip_sidecar_path(clip_path: &Path) -> PathBuf {
-    let parent = clip_path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = clip_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "clip".to_string());
+    let parent = clip_parent_dir(clip_path);
+    let stem = clip_stem(clip_path);
+    parent
+        .join(WISP_METADATA_DIR_NAME)
+        .join(SIDECARS_SUBDIR_NAME)
+        .join(format!("{stem}.wisp.json"))
+}
+
+/// Derive the legacy root `<clips_dir>/<stem>.wisp.json` sidecar path beside a clip `.mp4`.
+#[must_use]
+pub fn legacy_clip_sidecar_path(clip_path: &Path) -> PathBuf {
+    let parent = clip_parent_dir(clip_path);
+    let stem = clip_stem(clip_path);
     parent.join(format!("{stem}.wisp.json"))
+}
+
+/// Locate an existing `.wisp.json` sidecar for `clip_path`, preferring the canonical
+/// `.wisp/sidecars/<stem>.wisp.json` location and falling back to legacy `<stem>.wisp.json`.
+#[must_use]
+pub fn find_clip_sidecar_path(clip_path: &Path) -> Option<PathBuf> {
+    let canonical = clip_sidecar_path(clip_path);
+    if canonical.is_file() {
+        return Some(canonical);
+    }
+    let legacy = legacy_clip_sidecar_path(clip_path);
+    legacy.is_file().then_some(legacy)
 }
 
 /// Load a `<stem>.wisp.json` clip sidecar from disk.
@@ -163,6 +262,7 @@ pub fn write_sidecar_atomic(sidecar_path: &Path, sidecar: &ClipSidecar) -> Resul
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
+        hide_wisp_ancestor_dir(parent);
     }
     let json = serde_json::to_string_pretty(sidecar)?;
     let tmp_name = format!(

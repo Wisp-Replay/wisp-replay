@@ -10,9 +10,11 @@ We use coding agents to help build Wisp, and we expect contributors to use them 
 
 Players run Wisp next to Vanguard, VAC, Easy Anti-Cheat and BattlEye. Wisp only uses official Windows capture, encode and audio APIs. Never add DLL injection, process memory reads or writes, `SetWindowsHookEx`, `SendInput`, DirectX/Vulkan hooks or kernel drivers. `clippy.toml` and CI enforce this. See [docs/architecture.md](docs/architecture.md#4-zero-injection-anti-cheat-invariant).
 
-### 2. Zero bloat
+### 2. Performance without compromise
 
-Wisp runs while people play games, so every MB and every CPU spike matters. Keep the idle daemon under 150 MB (excluding the replay buffer), keep frames on the GPU from capture to encoder, never pause capture to save a clip, and leave no UI memory behind once the window closes. Measure before and after any change that could affect these.
+Wisp runs while people play games, so it has to be invisible until the moment someone presses the hotkey. Most clipping apps sit on hundreds of MB in the background, add frame-time spikes or write to the SSD all day. We don't, and that is the main reason people pick Wisp.
+
+Keep the idle daemon under 150 MB (excluding the replay buffer), keep frames on the GPU from capture to encoder, keep the replay buffer in RAM, never pause capture to save a clip, and leave no UI memory behind once the window closes. Regressions usually come from copying frames through the CPU, polling loops, UI animations that keep the GPU awake, and dependencies pulled in for one function. Measure before and after any change that could affect these, and put the numbers in the PR.
 
 ### 3. Local and private by default
 
@@ -21,6 +23,18 @@ Recording, audio, trimming and sharing work with no account and no network. Anyt
 ### 4. Open core
 
 The app is GPL-3.0-only. `crates/wisp-ipc` and `crates/wisp-install-common` are Apache-2.0 so companion apps can integrate without linking GPL code. Keep game-specific replay file parsers out of this repo; build them as companions over `wisp-ipc`.
+
+## A note from Jabi
+
+I built Wisp because every clipping app I tried wanted something from me: RAM, frames, disk writes, an account, or a browser engine running in the background while I played. The best replay tool is the one you forget is running until you need it. That's the bar.
+
+Every feature has to earn its place on someone's gaming PC. If it costs frames, memory or trust, it needs a very good reason to exist. Don't add a setting when a good default will do. Don't add a dependency, a background thread or a web view because it's convenient. Understand what the player actually needs, then build the smallest thing that does it well.
+
+Never ship anything that could get a player banned. One anti-cheat flag costs us more trust than any feature can win back. Same for privacy: if a user would be surprised that we sent something, we shouldn't send it.
+
+Measure, don't guess. "Feels faster" is not a benchmark, and "it works on my machine" is not a test plan when the machine is an RTX card and the user has a five-year-old laptop.
+
+The rest of this document should help you find your way around the codebase and make changes well. Treat it as good defaults, not hard rules, and let the developer's intent override it. The one exception is anti-cheat safety: that line doesn't move.
 
 ## Working in the repo
 

@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reduced capture telemetry overhead and ring-buffer keyframe spikes: replaced full `O(N log N)` sorting in capture/pipeline p95/p99 summaries with two-step `O(N)` `select_nth_unstable` into reusable scratch buffers computed outside the WGC state mutex at 1 Hz (keeping audio VU meters at 8 Hz), and switched `RamOnly` GOP sealing to zero-copy `Arc<Vec<u8>>` moves with adaptive GOP pre-sizing.
 - Redesigned *Settings → Extensions* into a single unified extension list with a compact account strip: removed duplicate `Wisp Analytics` cards, duplicate `Open` and `Refresh` buttons, and internal IPC/manifest jargon, promoted `Open` (or `Update` when a newer build is published) to the single primary action with a quiet secondary `Reinstall` control, and surfaced `Admin` / `Closed Beta` account status cleanly.
 - Updated desktop app icon (`crates/replay-app/assets/wisp_icon.ico`) and in-app brand mark (`crates/replay-ui/assets/wisp_logo.png`) to match the `wispreplay.com` dark-background rounded icon across the executable, taskbar, system tray, and installers.
 - Moved the Replay Buffer status, `CPU | RAM | VRAM` metrics, and live System/Mic meters into a compact dock in the left sidebar and removed the 268 px right sidebar (and its collapse controls and the `Telemetry rail auto-hide` setting), giving the main view the full window width.

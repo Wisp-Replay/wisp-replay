@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use replay_core::{
-    AdapterSelectionError, CaptureStats, CaptureSummary, FrameMeta, FramePacer, PaceDecision,
-    QpcTimestamp,
+    AdapterSelectionError, CaptureStats, CaptureSummary, FrameMeta, FramePacer,
+    MAX_RETAINED_INTERVALS, PaceDecision, QpcTimestamp,
 };
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -131,24 +131,37 @@ impl<T: GpuFrameTap> CaptureSessionGuard<T> {
         }
     }
 
-    /// Snapshot the full bounded pacing summary without stopping capture.
+    /// Snapshot the full bounded pacing summary without stopping capture, computing percentiles
+    /// outside the WGC state mutex.
     #[must_use]
     pub fn live_summary(&self) -> CaptureSummary {
+        let mut scratch = Vec::with_capacity(MAX_RETAINED_INTERVALS);
+        self.live_summary_with_scratch(&mut scratch)
+    }
+
+    /// Snapshot the full bounded pacing summary without stopping capture, reusing `scratch` and
+    /// computing percentiles outside the WGC state mutex.
+    #[must_use]
+    pub fn live_summary_with_scratch(&self, scratch: &mut Vec<f64>) -> CaptureSummary {
         let elapsed_secs = self.started_at.elapsed().as_secs_f64();
-        match self.state.lock() {
-            Ok(guard) => guard.stats.summarize(elapsed_secs),
-            Err(poisoned) => poisoned.into_inner().stats.summarize(elapsed_secs),
+        scratch.clear();
+        if scratch.capacity() < MAX_RETAINED_INTERVALS {
+            scratch.reserve(MAX_RETAINED_INTERVALS);
         }
+        let counters = {
+            let guard = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.stats.snapshot_into(scratch)
+        };
+        counters.summarize(elapsed_secs, scratch)
     }
 
     /// Stop capture cleanly, close WinRT handles, and return the aggregated summary.
     pub fn stop(mut self) -> CaptureSummary {
         self.close_handles();
-        let elapsed_secs = self.started_at.elapsed().as_secs_f64();
-        match self.state.lock() {
-            Ok(guard) => guard.stats.summarize(elapsed_secs),
-            Err(poisoned) => poisoned.into_inner().stats.summarize(elapsed_secs),
-        }
+        self.live_summary()
     }
 
     fn close_handles(&mut self) {

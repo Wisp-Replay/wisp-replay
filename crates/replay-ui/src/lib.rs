@@ -14,10 +14,12 @@ use views::audio_remix_editor::*;
 use views::capture_settings::{AutoClipGame, KeybindSlot};
 use views::clip_player::*;
 use views::clips_library::*;
+use views::feedback::{FeedbackModalState, PassiveFeedbackBanner};
 
 use icons::{
     WispIcon, icon_button_styled, icon_only_button, icon_primary_button, icon_sharp_button,
-    icon_tinted_button, icon_widget, paint_game_icon, paint_icon_centered,
+    icon_tinted_button, icon_white_primary_button, icon_widget, paint_game_icon,
+    paint_icon_centered,
 };
 use theme::palette::*;
 use theme::{IconFill, UiTheme, active_theme, set_active_theme};
@@ -44,20 +46,24 @@ use replay_core::{
     CaptureTarget, ClipAudioTrackInfo, ClipAudioWaveforms, ClipBookmark, ClipEventMeta,
     ClipPlayerSession, ClipRemixProbe, ClipRemixRequest, ClipRemixSummary, Cs2GsiStatus,
     CustomFolder, DEFAULT_TOAST_DURATION_MS, DISCORD_SHARE_PRESETS_MB, EngineCommand, EngineHandle,
-    EngineState, EngineStatus, LibraryMetadata, LiveMixMeterSnapshot, MAX_LOOKBACK_SECS,
-    MAX_SHORT_CLIP_SECS, MAX_TARGET_FPS, MAX_VST3_SLOTS, MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT,
-    MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS, MIN_SHORT_CLIP_SECS, MicChannelMode, MicDspPreset,
-    MicInputMode, MixerChannelId, NoiseSuppressionMode, NotificationPosition, OutputResolution,
-    PreviewImage, QualityPreset, ReleaseSummaryEntry, RemixMasterSettings, RemixMixConfig,
-    RemixMuteRegion, RemixNormalizeMode, RemixTrackGain, RemoteControlStatus, RunningAudioApp,
-    SharedGpuTextureFrame, SmartBitrateQuality, SourceConfidence, SubmixBus, TelemetryLevel,
-    ToastAction, ToastMessage, ToastTone, TrackWaveformData, UiThemePreset, UiWakeFn, UpdateTrack,
-    UpdaterPhase, UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
+    EngineState, EngineStatus, FEEDBACK_ACTUAL_MAX_CHARS, FEEDBACK_ACTUAL_MIN_CHARS,
+    FEEDBACK_CONTACT_MAX_CHARS, FEEDBACK_EXPECTED_MAX_CHARS, FEEDBACK_REDACTION_MARKER,
+    FEEDBACK_WORKAROUND_MAX_CHARS, FeedbackCategory, FeedbackDraftContext, FeedbackDraftInput,
+    FeedbackKind, FeedbackPreviewSummary, FeedbackReportSubmitResponseV1, FeedbackTriggerSource,
+    LibraryMetadata, LiveMixMeterSnapshot, MAX_LOOKBACK_SECS, MAX_SHORT_CLIP_SECS, MAX_TARGET_FPS,
+    MAX_VST3_SLOTS, MIN_CONTROL_API_PORT, MIN_CS2_GSI_PORT, MIN_LONG_CLIP_SECS, MIN_LOOKBACK_SECS,
+    MIN_SHORT_CLIP_SECS, MicChannelMode, MicDspPreset, MicInputMode, MixerChannelId,
+    NoiseSuppressionMode, NotificationPosition, OutputResolution, PreviewImage, QualityPreset,
+    ReleaseSummaryEntry, RemixMasterSettings, RemixMixConfig, RemixMuteRegion, RemixNormalizeMode,
+    RemixTrackGain, RemoteControlStatus, RunningAudioApp, SharedGpuTextureFrame,
+    SmartBitrateQuality, SourceConfidence, SubmixBus, TelemetryLevel, ToastAction, ToastMessage,
+    ToastTone, TrackWaveformData, UiThemePreset, UiWakeFn, UpdateTrack, UpdaterPhase,
+    UpdaterStatusSnapshot, VideoCodec, Vst3PluginInfo, Vst3SlotConfig, Vst3SlotState,
     compute_clips_folder_usage, compute_remix_normalize_gain, default_flat_eq_bands,
     detect_game_from_executable, detect_game_from_text, discord_hard_cap_bytes,
     find_bookmarks_sidecar_path, format_mm_ss, migrate_clips_directory, parse_hotkey_spec,
     parse_ptt_key_vk, preview_storage_retention, remove_clip_sidecars, run_storage_retention,
-    unique_derived_clip_path, unique_derived_path_with_ext,
+    unique_derived_clip_path, unique_derived_path_with_ext, validate_feedback_draft,
 };
 use serde::Deserialize;
 
@@ -170,6 +176,16 @@ pub type AccountSnapshotFn = Arc<dyn Fn() -> AccountAddonSnapshot + Send + Sync>
 pub type AccountActionFn = Arc<dyn Fn() + Send + Sync>;
 /// Callback triggering verified download + silent install of the Closed Beta analytics add-on.
 pub type InstallBetaAddonFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+/// Callback building an inspectable `wisp-scrub-v1` JSON preview for the bug report dialog (zero network).
+pub type BuildFeedbackPreviewFn =
+    Arc<dyn Fn(FeedbackDraftInput) -> FeedbackPreviewSummary + Send + Sync>;
+/// Callback submitting one explicit manual bug report to `POST /v1/feedback`.
+pub type SubmitFeedbackFn =
+    Arc<dyn Fn(FeedbackDraftInput) -> Result<FeedbackReportSubmitResponseV1, String> + Send + Sync>;
+/// Passive startup check for an undismissed recent `crash.log` (never auto-sends).
+pub type CheckCrashPromptFn = Arc<dyn Fn() -> Option<FeedbackDraftContext> + Send + Sync>;
+/// Persists dismissal of a passive `crash.log` prompt so it does not reappear.
+pub type DismissCrashPromptFn = Arc<dyn Fn() + Send + Sync>;
 
 /// Exact title of the standalone Settings & Clips desktop app window (used for single-window focus).
 pub const APP_WINDOW_TITLE: &str = "Wisp";
@@ -216,6 +232,10 @@ pub struct UiCallbacks {
     pub on_account_refresh: AccountActionFn,
     pub on_account_sign_out: AccountActionFn,
     pub on_install_beta_addon: InstallBetaAddonFn,
+    pub on_build_feedback_preview: BuildFeedbackPreviewFn,
+    pub on_submit_feedback: SubmitFeedbackFn,
+    pub on_check_crash_prompt: CheckCrashPromptFn,
+    pub on_dismiss_crash_prompt: DismissCrashPromptFn,
     pub log_file_path: PathBuf,
     /// Shared hint controlling the IPC bridge polling period (ms) so idle/minimized UI stays near 0% CPU.
     pub ipc_poll_interval_ms: Option<Arc<AtomicU32>>,
@@ -259,6 +279,7 @@ pub enum InitialTab {
     Storage,
     AppSettings,
     Diagnostics,
+    Feedback,
 }
 
 impl InitialTab {
@@ -276,6 +297,7 @@ impl InitialTab {
             "storage" => Self::Storage,
             "app" | "general" => Self::AppSettings,
             "diagnostics" | "logs" => Self::Diagnostics,
+            "feedback" | "bug" | "report" => Self::Feedback,
             _ => Self::Quality,
         }
     }
@@ -766,7 +788,6 @@ struct ControlApp {
     // Diagnostics log tail cache & non-blocking single-flight background workers
     diag_log_tail: String,
     diag_log_loaded: bool,
-    diag_scenario_input: String,
     diag_export_job: SingleFlightJob<Result<PathBuf, String>>,
     diag_summary_job: SingleFlightJob<String>,
     diag_log_job: SingleFlightJob<String>,
@@ -824,6 +845,14 @@ struct ControlApp {
     extensions_last_scan: Instant,
     /// Ensures signed-in users trigger one automatic Closed Beta access check when opening Settings -> Extensions.
     account_auto_refresh_triggered: bool,
+    /// Open In-App Bug Report & Feedback modal state (never auto-submitted).
+    feedback_modal: Option<FeedbackModalState>,
+    /// Deferred launch trigger when opened directly via tray `"Report Bug / Send Feedback..."`.
+    pending_open_feedback: Option<FeedbackDraftContext>,
+    /// Passive, never-auto-sent banner offered after crashes, encoder init failures, or clip-save errors.
+    passive_feedback_banner: Option<PassiveFeedbackBanner>,
+    /// Banner keys dismissed during this session.
+    dismissed_feedback_banners: HashSet<String>,
 }
 
 /// Poll an active background worker slot (`discord_share_job`, `cope_export_job`, or
@@ -901,8 +930,29 @@ impl ControlApp {
 
         let (main_tab, settings_tab) = map_initial_tab(initial_tab);
         let initial_media_sub = MediaSubTab::Clips;
-
-        let diag_scenario_input = handle.diag_scenario_id().unwrap_or_default();
+        let pending_open_feedback = if initial_tab == InitialTab::Feedback {
+            Some(FeedbackDraftContext {
+                kind: FeedbackKind::Bug,
+                category: FeedbackCategory::Capture,
+                trigger_source: FeedbackTriggerSource::ManualTray,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        let passive_feedback_banner = (callbacks.on_check_crash_prompt)().map(|ctx| {
+            let detail = ctx
+                .banner_headline
+                .clone()
+                .unwrap_or_else(|| "Recent crash log detected on disk.".to_string());
+            PassiveFeedbackBanner {
+                key: "crash_log_recent".to_string(),
+                title: "Wisp recovered from a recent crash".to_string(),
+                detail,
+                is_crash_log: true,
+                context: ctx,
+            }
+        });
 
         Self {
             handle,
@@ -953,7 +1003,6 @@ impl ControlApp {
             renaming_folder: None,
             diag_log_tail,
             diag_log_loaded: false,
-            diag_scenario_input,
             diag_export_job: SingleFlightJob::new(),
             diag_summary_job: SingleFlightJob::new(),
             diag_log_job: SingleFlightJob::new(),
@@ -988,6 +1037,10 @@ impl ControlApp {
             cached_extensions: scan_installed_extensions(),
             extensions_last_scan: Instant::now(),
             account_auto_refresh_triggered: false,
+            feedback_modal: None,
+            pending_open_feedback,
+            passive_feedback_banner,
+            dismissed_feedback_banners: HashSet::new(),
         }
     }
 
@@ -1171,6 +1224,21 @@ impl ControlApp {
             }
             Err(err) => {
                 self.show_error_toast("Audio Remix Failed", &err);
+                self.offer_passive_feedback_banner(
+                    format!("remix_err:{err}"),
+                    "Clip audio remix failed",
+                    err.clone(),
+                    false,
+                    FeedbackDraftContext {
+                        kind: FeedbackKind::Audio,
+                        category: FeedbackCategory::ClipExport,
+                        trigger_source: FeedbackTriggerSource::ClipSaveErrorBanner,
+                        error_code: Some("CLIP_REMIX_FAILED".into()),
+                        subsystem: Some("clip_remix".into()),
+                        banner_headline: Some(format!("Clip remix error: {err}")),
+                        actual_hint: Some(format!("Audio remix export failed: {err}")),
+                    },
+                );
             }
         }
     }
@@ -1320,6 +1388,21 @@ impl ControlApp {
             }
             Err(err) => {
                 self.show_error_toast("Copy for Discord Failed", &err);
+                self.offer_passive_feedback_banner(
+                    format!("discord_err:{err}"),
+                    "Clip export for Discord failed",
+                    err.clone(),
+                    false,
+                    FeedbackDraftContext {
+                        kind: FeedbackKind::Bug,
+                        category: FeedbackCategory::ClipExport,
+                        trigger_source: FeedbackTriggerSource::ClipSaveErrorBanner,
+                        error_code: Some("CLIP_EXPORT_FAILED".into()),
+                        subsystem: Some("discord_export".into()),
+                        banner_headline: Some(format!("Clip export error: {err}")),
+                        actual_hint: Some(format!("Copy for Discord clip export failed: {err}")),
+                    },
+                );
             }
         }
     }
@@ -1783,6 +1866,11 @@ impl D3d11EguiApp for ControlApp {
             return;
         }
         self.poll_diagnostics_jobs(ctx);
+        self.poll_feedback_jobs(ctx);
+
+        if let Some(pending_ctx) = self.pending_open_feedback.take() {
+            self.open_feedback_modal(ctx, pending_ctx);
+        }
 
         // Switch tab on demand if the Minimal HUD or tray requested e.g. LIBRARY or QUALITY.
         let req_tab = self
@@ -1795,6 +1883,17 @@ impl D3d11EguiApp for ControlApp {
             let (m, s) = map_initial_tab(parsed);
             self.main_tab = m;
             self.settings_tab = s;
+            if parsed == InitialTab::Feedback {
+                self.open_feedback_modal(
+                    ctx,
+                    FeedbackDraftContext {
+                        kind: FeedbackKind::Bug,
+                        category: FeedbackCategory::Capture,
+                        trigger_source: FeedbackTriggerSource::ManualTray,
+                        ..Default::default()
+                    },
+                );
+            }
             if self.main_tab == MainTab::Library {
                 self.refresh_clips();
             } else if self.main_tab == MainTab::Settings
@@ -1813,6 +1912,8 @@ impl D3d11EguiApp for ControlApp {
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.recording_keybind.is_some() {
                 self.recording_keybind = None;
+            } else if self.feedback_modal.is_some() {
+                self.feedback_modal = None;
             } else if self.changelog_modal_open {
                 self.changelog_modal_open = false;
             } else if self.discord_share_modal.is_some() {
@@ -1852,6 +1953,7 @@ impl D3d11EguiApp for ControlApp {
         // clicked button cannot also fire and double-toggle playback!).
         if !ctx.wants_keyboard_input()
             && !self.changelog_modal_open
+            && self.feedback_modal.is_none()
             && self.discord_share_modal.is_none()
             && self.main_tab == MainTab::Library
             && self.media_sub_tab == MediaSubTab::Clips
@@ -3094,10 +3196,12 @@ impl ControlApp {
 
                 // Keep Library → Clips pinned (In-App Player stays fixed on top while clips
                 // scroll independently underneath); other tabs use the standard full-page scroll.
+                self.sync_passive_feedback_banner(status);
                 if self.main_tab == MainTab::Library && self.media_sub_tab == MediaSubTab::Clips {
                     Frame::NONE
                         .inner_margin(Margin::symmetric(18, 14))
                         .show(ui, |ui| {
+                            self.render_passive_feedback_banner(ctx, ui);
                             self.render_clips_tab(ui);
                         });
                 } else {
@@ -3108,6 +3212,7 @@ impl ControlApp {
                             Frame::NONE
                                 .inner_margin(Margin::symmetric(18, 14))
                                 .show(ui, |ui| {
+                                    self.render_passive_feedback_banner(ctx, ui);
                                     match self.main_tab {
                                         MainTab::Home => self.render_home_tab(ui, status),
                                         MainTab::Library => self.render_clips_tab(ui),
@@ -3144,6 +3249,7 @@ impl ControlApp {
             });
 
         self.render_discord_share_modal(ctx);
+        self.render_feedback_modal(ctx);
 
         // In-app What's New & Patch Notes modal overlay
         if self.changelog_modal_open {
@@ -3764,41 +3870,6 @@ fn kpi_mini_cell(ui: &mut egui::Ui, label: &str, value: &str, bar_frac: f32) {
         });
 }
 
-fn render_spec_row(
-    ui: &mut egui::Ui,
-    key: &str,
-    val: &str,
-    val_color: Color32,
-    bold_key: bool,
-    max_chars: Option<usize>,
-    bottom_gap: f32,
-) {
-    ui.horizontal(|ui| {
-        let mut key_rt = RichText::new(key)
-            .font(FontId::monospace(10.0))
-            .color(TEXT_LABEL);
-        if bold_key {
-            key_rt = key_rt.strong();
-        }
-        ui.label(key_rt);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let val_text =
-                max_chars.map_or_else(|| val.to_string(), |limit| truncate_label(val, limit));
-            ui.label(
-                RichText::new(val_text)
-                    .font(FontId::monospace(10.5))
-                    .color(val_color),
-            );
-        });
-    });
-    ui.add_space(bottom_gap);
-}
-
-/// Full-width Settings key/value row without narrow truncation.
-fn wide_spec_row(ui: &mut egui::Ui, key: &str, val: &str, val_color: Color32) {
-    render_spec_row(ui, key, val, val_color, true, None, 5.0);
-}
-
 fn truncate_label(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -4260,7 +4331,9 @@ fn map_initial_tab(tab: InitialTab) -> (MainTab, SettingsTab) {
         InitialTab::AutoClips => (MainTab::Settings, SettingsTab::AutoClips),
         InitialTab::Storage => (MainTab::Settings, SettingsTab::Storage),
         InitialTab::AppSettings => (MainTab::Settings, SettingsTab::AppSettings),
-        InitialTab::Diagnostics => (MainTab::Settings, SettingsTab::Diagnostics),
+        InitialTab::Diagnostics | InitialTab::Feedback => {
+            (MainTab::Settings, SettingsTab::Diagnostics)
+        }
     }
 }
 
@@ -5303,7 +5376,9 @@ mod tests {
             on_probe_duration: Arc::new(|_| Err("unused in test".to_string())),
             on_trim_clip: Arc::new(|_, _, _, _| Err("unused in test".to_string())),
             on_probe_clip_audio: Arc::new(|_| Err("unused in test".to_string())),
+            on_scan_clip_waveforms: Arc::new(|_, _| Err("unused in test".to_string())),
             on_export_clip_remix: Arc::new(|_| Err("unused in test".to_string())),
+            on_export_clip_wav: Arc::new(|_| Err("unused in test".to_string())),
             on_copy_for_discord: Arc::new(|_, _, _| Err("unused in test".to_string())),
             on_set_capture_excluded: Arc::new(|_| {}),
             on_show_overlay: Arc::new(|| {}),
@@ -5324,6 +5399,21 @@ mod tests {
             on_account_refresh: Arc::new(|| {}),
             on_account_sign_out: Arc::new(|| {}),
             on_install_beta_addon: Arc::new(|| Ok(())),
+            on_build_feedback_preview: Arc::new(|_| FeedbackPreviewSummary {
+                payload_json: "{}".to_string(),
+                snapshot_bytes: 2,
+                attachment_bytes: 0,
+                total_bytes: 2,
+                cluster_key_preview: "capture::bug::general".to_string(),
+                redaction_marker: FEEDBACK_REDACTION_MARKER.to_string(),
+                install_hash_included: false,
+                has_log_tail: false,
+                has_crash_log: false,
+                has_config_toml: false,
+            }),
+            on_submit_feedback: Arc::new(|_| Err("unused in test".to_string())),
+            on_check_crash_prompt: Arc::new(|| None),
+            on_dismiss_crash_prompt: Arc::new(|| {}),
             log_file_path: PathBuf::new(),
             ipc_poll_interval_ms: None,
         }

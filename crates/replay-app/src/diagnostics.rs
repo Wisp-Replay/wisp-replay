@@ -1937,6 +1937,31 @@ fn read_capped_redacted_file_with_limit(path: &Path, max_bytes: usize) -> Option
     Some(scrubbed.as_bytes()[start..].to_vec())
 }
 
+/// Public helper for manual bug reports: reads up to `max_bytes` from the tail of `path`,
+/// running `wisp-scrub-v1` overlap-aware redaction before capping on a valid UTF-8 boundary.
+#[must_use]
+pub fn read_scrubbed_file_tail_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    let bytes = read_capped_redacted_file_with_limit(path, max_bytes)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Public helper for manual bug reports: builds a scrubbed, valid TOML copy of `config.toml`
+/// capped strictly at `max_bytes` using the exact same redaction rules as diagnostics `.zip`.
+#[must_use]
+pub fn build_scrubbed_config_toml_bounded(cfg: &AppConfig, max_bytes: usize) -> String {
+    let cfg_text = read_bounded_file_head(&default_config_path(), max_bytes.saturating_add(4096))
+        .or_else(|| toml::to_string_pretty(cfg).ok())
+        .unwrap_or_default();
+    let cfg_scrubbed = scrub_sensitive_text(&cfg_text);
+    let bounded = truncate_config_toml_utf8_bounded(&cfg_scrubbed, max_bytes);
+    String::from_utf8_lossy(&bounded).into_owned()
+}
+
 const CONFIG_TRUNCATION_MARKER: &str = "\n# [TRUNCATED: config exceeded diagnostics size limit]\n";
 
 /// Truncate scrubbed TOML config text to `<= max_bytes` on a valid UTF-8 boundary and verify via

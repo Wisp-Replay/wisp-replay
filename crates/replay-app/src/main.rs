@@ -10,6 +10,7 @@ mod control_api;
 mod dcomp_presenter;
 mod diagnostics;
 mod engine;
+mod feedback;
 mod hud;
 mod instance;
 mod ipc;
@@ -1573,6 +1574,13 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
     let acct_refresh = Arc::clone(&account_mgr);
     let acct_signout = Arc::clone(&account_mgr);
     let acct_install = Arc::clone(&account_mgr);
+    let feedback_client = Arc::new(feedback::FeedbackClient::new());
+    let fb_preview_client = Arc::clone(&feedback_client);
+    let fb_preview_handle = handle.clone();
+    let fb_submit_client = Arc::clone(&feedback_client);
+    let fb_submit_handle = handle.clone();
+    let fb_crash_check_client = Arc::clone(&feedback_client);
+    let fb_crash_dismiss_client = Arc::clone(&feedback_client);
 
     let ui_res = run_control_ui(
         handle,
@@ -1739,6 +1747,24 @@ fn run_app_window(initial_tab: &str) -> Result<(), Box<dyn std::error::Error>> {
             on_account_refresh: Arc::new(move || acct_refresh.refresh_status_async()),
             on_account_sign_out: Arc::new(move || acct_signout.sign_out_async()),
             on_install_beta_addon: Arc::new(move || acct_install.install_beta_addon_async()),
+            on_build_feedback_preview: Arc::new(move |draft| {
+                let st = fb_preview_handle.status();
+                let cfg = fb_preview_handle.config();
+                let scenario = fb_preview_handle.diag_scenario_id();
+                fb_preview_client.build_preview(&st, &cfg, scenario.as_deref(), &draft)
+            }),
+            on_submit_feedback: Arc::new(move |draft| {
+                let st = fb_submit_handle.status();
+                let cfg = fb_submit_handle.config();
+                let scenario = fb_submit_handle.diag_scenario_id();
+                fb_submit_client.submit_report(&st, &cfg, scenario.as_deref(), &draft)
+            }),
+            on_check_crash_prompt: Arc::new(move || {
+                fb_crash_check_client.detect_recent_crash_prompt()
+            }),
+            on_dismiss_crash_prompt: Arc::new(move || {
+                fb_crash_dismiss_client.dismiss_recent_crash_prompt();
+            }),
             log_file_path: default_log_file_path(),
             ipc_poll_interval_ms: Some(ipc_poll_interval_ms),
         },

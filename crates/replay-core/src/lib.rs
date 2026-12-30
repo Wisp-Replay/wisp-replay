@@ -112,7 +112,9 @@ pub use routing_matrix::{
     RoutingMatrixConfig, RoutingMatrixLive, RunningAudioApp, SUBMIX_BUS_COUNT, SubmixBus,
     SubmixBusConfig, mix_submix_bus_block, soft_limit_sample,
 };
-pub use stats::{CaptureStats, CaptureSummary, FrameMeta};
+pub use stats::{
+    CaptureStats, CaptureStatsCounters, CaptureSummary, FrameMeta, MAX_RETAINED_INTERVALS,
+};
 pub use telemetry::{
     ResolvedTelemetryLevel, TELEMETRY_MAX_EVENTS_PER_BATCH, TELEMETRY_SCHEMA_VERSION,
     TelemetryAppContextV1, TelemetryBatchV1, TelemetryCodec, TelemetryCpuArch,

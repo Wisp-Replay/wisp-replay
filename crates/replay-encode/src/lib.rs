@@ -187,6 +187,15 @@ impl HardwareVideoEncoder {
         matches!(self, Self::DirectNvenc(_))
     }
 
+    /// True when the encoder has compressed packets or async output events waiting to drain.
+    #[must_use]
+    pub fn has_pending_output(&self) -> bool {
+        match self {
+            Self::DirectNvenc(enc) => enc.has_pending_output(),
+            Self::MediaFoundation(enc) => enc.has_pending_output(),
+        }
+    }
+
     /// Return hardware codecs probed during encoder startup (when available without a second probe).
     #[must_use]
     pub fn available_codecs(&self) -> Option<AvailableCodecs> {

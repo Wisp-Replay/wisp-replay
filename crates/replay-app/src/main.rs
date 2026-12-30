@@ -2070,6 +2070,25 @@ fn run_replay_test(args: ReplayTestArgs<'_>) -> Result<(), Box<dyn std::error::E
     println!("vram_slope_mb:      {vram_slope_mb:+.1}");
     println!("dropped_frames:     {}", pre_flush_status.dropped_frames);
     println!("dropped_frame_pct:  {dropped_frame_pct:.4}");
+    let perf = &pre_flush_status.runtime_telemetry.performance;
+    println!("direct_bgra:        {}", perf.direct_bgra_active);
+    println!("capture_arrived:    {}", perf.capture_arrived_frames);
+    println!("capture_accepted:   {}", perf.capture_accepted_frames);
+    println!("capture_skipped:    {}", perf.capture_paced_skipped_frames);
+    println!("capture_non_mono:   {}", perf.capture_non_monotonic_frames);
+    println!("capture_avg_fps:    {:.2}", perf.capture_avg_fps);
+    println!("conv_avg_us:        {}", perf.conversion_avg_us);
+    println!("conv_p95_us:        {}", perf.conversion_p95_us);
+    println!("conv_p99_us:        {}", perf.conversion_p99_us);
+    println!("conv_max_us:        {}", perf.conversion_max_us);
+    println!("enc_avg_us:         {}", perf.encoder_avg_us);
+    println!("enc_p95_us:         {}", perf.encoder_p95_us);
+    println!("enc_p99_us:         {}", perf.encoder_p99_us);
+    println!("enc_max_us:         {}", perf.encoder_max_us);
+    println!("step_avg_us:        {}", perf.frame_step_avg_us);
+    println!("step_p95_us:        {}", perf.frame_step_p95_us);
+    println!("step_p99_us:        {}", perf.frame_step_p99_us);
+    println!("step_max_us:        {}", perf.frame_step_max_us);
 
     Ok(())
 }

@@ -159,10 +159,12 @@ fn evaluate_manual_save_policy(
 }
 
 /// Threshold below `-75 dBFS` (`max_abs < 1e-4`, ~`-80 dBFS`) treated as digital silence for
-/// isolated per-app stem AAC silence-skipping.
+/// isolated per-app stem and main-track AAC silence-skipping.
 const STEM_SILENCE_THRESHOLD: f32 = 1e-4;
+/// Equivalent 16-bit PCM sample magnitude threshold (`3 / 32768 = 9.16e-5 < 1e-4`, ~`-80.8 dBFS`).
+const STEM_SILENCE_I16_THRESHOLD: i16 = 3;
 /// Consecutive silent 10 ms ticks (`100 ms`) before bypassing `rusty_aac` and emitting cached
-/// zero-copy `silent_aac_frame` packets on idle Discord/Browser/Music sessions.
+/// zero-copy `silent_aac_frame` packets on idle audio streams.
 const STEM_SILENCE_SKIP_TICKS: u32 = 10;
 
 #[derive(Default)]
@@ -173,20 +175,43 @@ struct StemSilenceTracker {
 }
 
 impl StemSilenceTracker {
-    /// Inspect one 10 ms (480-frame) stereo stem block. Returns `Some(pts_list)` when silence has
-    /// lasted `> 100 ms` (caller emits cached `silent_aac_frame` packets and skips `rusty_aac`),
-    /// or `None` when real AAC encoding should run.
+    /// Inspect one 10 ms (480-frame) stereo `f32` stem block. Returns `Some(pts_list)` when
+    /// silence has lasted `> 100 ms` (caller emits cached `silent_aac_frame` packets and skips
+    /// `rusty_aac`), or `None` when real AAC encoding should run.
     fn observe_10ms(&mut self, frames: &[[f32; 2]], pts_hns: i64) -> Option<Vec<i64>> {
         let max_abs = frames
             .iter()
             .fold(0.0_f32, |acc, &[l, r]| acc.max(l.abs()).max(r.abs()));
-        if max_abs < STEM_SILENCE_THRESHOLD {
+        self.record_silence_block(max_abs < STEM_SILENCE_THRESHOLD, frames.len(), pts_hns)
+    }
+
+    /// Inspect one 10 ms stereo interleaved 16-bit little-endian PCM chunk (`4 bytes/frame`).
+    fn observe_i16_le_10ms(&mut self, pcm_bytes: &[u8], pts_hns: i64) -> Option<Vec<i64>> {
+        let frames = pcm_bytes.len() / 4;
+        if frames == 0 {
+            return None;
+        }
+        let is_silent = pcm_bytes[..frames * 4]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|&b| i16::from_le_bytes(b).saturating_abs() <= STEM_SILENCE_I16_THRESHOLD);
+        self.record_silence_block(is_silent, frames, pts_hns)
+    }
+
+    fn record_silence_block(
+        &mut self,
+        is_silent: bool,
+        sample_frames: usize,
+        pts_hns: i64,
+    ) -> Option<Vec<i64>> {
+        if is_silent {
             self.silent_ticks = self.silent_ticks.saturating_add(1);
             if self.silent_ticks > STEM_SILENCE_SKIP_TICKS {
                 if self.skipped_samples == 0 {
                     self.next_silent_pts_hns = pts_hns;
                 }
-                self.skipped_samples += frames.len();
+                self.skipped_samples += sample_frames;
                 let mut emit_pts = Vec::new();
                 while self.skipped_samples >= 1024 {
                     self.skipped_samples -= 1024;
@@ -590,7 +615,9 @@ struct ActivePipeline {
     d3d11: D3d11Context,
     latest_slot: LatestFrameSlot,
     capture_session: CaptureSessionGuard<LatestFrameTap>,
-    converter: GpuColorConverter,
+    /// Present only in direct-BGRA mode (for dynamic resize fallback). In non-direct-BGRA mode
+    /// (AMD AMF, Intel QSV, scaled, HDR), conversion runs single-pass directly inside `latest_slot`.
+    converter: Option<GpuColorConverter>,
     encoder: HardwareVideoEncoder,
     available_codecs: AvailableCodecs,
     active_codec: VideoCodec,
@@ -638,6 +665,15 @@ struct ActivePipeline {
     last_telemetry_update: Instant,
     last_os_telemetry_update: Instant,
     last_manual_save: Option<(String, QpcTimestamp)>,
+    wake_clear_handle: Option<EngineHandle>,
+}
+
+impl Drop for ActivePipeline {
+    fn drop(&mut self) {
+        if let Some(ref handle) = self.wake_clear_handle {
+            handle.set_engine_wake(None);
+        }
+    }
 }
 
 enum PipelineStartError {
@@ -784,29 +820,56 @@ impl ActivePipeline {
         let available_codecs = encoder
             .available_codecs()
             .unwrap_or_else(|| probe_hardware_video_codecs(d3d11.adapter_info().luid));
-        let nv12_ring_size = if encoder.prefers_single_nv12_slot() {
-            1
-        } else if cfg.replay.fps > 60 {
-            6
-        } else {
-            4
-        };
+        let direct_bgra_active = encoder.accepts_bgra_directly()
+            && capture_fmt == CapturePixelFormat::Bgra8
+            && (cap_w, cap_h) == (enc_w, enc_h);
         let yuv_fmt = if hdr_active {
             YuvOutputFormat::P010
         } else {
             YuvOutputFormat::Nv12
         };
-        let converter = GpuColorConverter::new_scaled_with_format(
-            &d3d11,
-            cap_w,
-            cap_h,
-            enc_w,
-            enc_h,
-            cfg.replay.fps,
-            nv12_ring_size,
-            yuv_fmt,
-        )
-        .map_err(|e| PipelineStartError::Failed(e.to_string()))?;
+        let (converter, nv12_ring_size, direct_yuv_handoff) = if direct_bgra_active {
+            // Direct NVENC native SDR: keep a single-slot fallback converter only for dynamic resizes.
+            let conv = GpuColorConverter::new_scaled_with_format(
+                &d3d11,
+                cap_w,
+                cap_h,
+                enc_w,
+                enc_h,
+                cfg.replay.fps,
+                1,
+                yuv_fmt,
+            )
+            .map_err(|e| PipelineStartError::Failed(e.to_string()))?;
+            (Some(conv), 1, false)
+        } else {
+            // AMD AMF / Intel QSV / scaled / 10-bit HDR: run single-pass WGC -> NV12/P010
+            // conversion directly inside `latest_slot`, dropping all 3 BGRA handoff textures
+            // (-24.9 MB VRAM at 1080p, -59% GPU bandwidth, ~3x faster GPU pass on iGPUs).
+            let protected_depth = if encoder.prefers_single_nv12_slot() {
+                0
+            } else if cfg.replay.fps > 60 {
+                5
+            } else {
+                3
+            };
+            let ring_size = protected_depth + 3;
+            let conv = GpuColorConverter::new_scaled_with_format(
+                &d3d11,
+                cap_w,
+                cap_h,
+                enc_w,
+                enc_h,
+                cfg.replay.fps,
+                ring_size,
+                yuv_fmt,
+            )
+            .map_err(|e| PipelineStartError::Failed(e.to_string()))?;
+            latest_slot
+                .enable_direct_yuv_handoff(conv, protected_depth)
+                .map_err(|e| PipelineStartError::Failed(e.to_string()))?;
+            (None, ring_size, true)
+        };
         let high_res_timer = HighResTimerGuard::acquire_if(cfg.replay.fps > 60);
         info!(
             capture = %format!("{cap_w}x{cap_h}"),
@@ -817,6 +880,7 @@ impl ActivePipeline {
             display_hdr = display_hdr_capable,
             encoder = encoder.encoder_name(),
             yuv_slots = nv12_ring_size,
+            direct_yuv_handoff,
             hw_h264 = available_codecs.h264,
             hw_hevc = available_codecs.hevc,
             hw_av1 = available_codecs.av1,
@@ -869,9 +933,6 @@ impl ActivePipeline {
             ProcessTelemetry::start().map_err(|e| PipelineStartError::Failed(e.to_string()))?;
         let fps = cfg.replay.fps.max(1);
         let now = Instant::now();
-        let direct_bgra_active = encoder.accepts_bgra_directly()
-            && capture_fmt == CapturePixelFormat::Bgra8
-            && (cap_w, cap_h) == (enc_w, enc_h);
         let adapter_info = d3d11.adapter_info();
         let backend_capabilities = RuntimeBackendCapabilities {
             platform: "windows".into(),
@@ -954,6 +1015,7 @@ impl ActivePipeline {
             last_telemetry_update: now,
             last_os_telemetry_update: now - Duration::from_secs(5),
             last_manual_save: None,
+            wake_clear_handle: None,
         };
         active.restart_audio(cfg);
         Ok(active)
@@ -1412,59 +1474,97 @@ impl ActivePipeline {
                 self.last_idr_qpc_hns = Some(pts_hns.as_hns());
             }
 
-            // Validate the actual `ID3D11Texture2D` dimensions via `GetDesc` instead of trusting
-            // `FrameMeta` alone: during dynamic display/game resolution switches (e.g. stretched
-            // `1280x880` <-> `1920x1080`), WGC's `ContentSize` can lead or lag the pooled surface
-            // by one frame. Whenever either actual texture size or content size differs from
-            // `self.enc_size`, route seamlessly through the GPU VideoProcessor scaler instead of
-            // feeding a mismatched texture to Direct NVENC (preventing encoder errors & 500 ms restarts).
-            let conversion_started = Instant::now();
-            let tex_size = replay_capture::texture_dimensions(pinned.texture());
-            let meta_size = (meta.width, meta.height);
-            let content_size = (
-                meta_size.0.min(tex_size.0).max(1),
-                meta_size.1.min(tex_size.1).max(1),
-            );
-            let direct_input = self.encoder.accepts_bgra_directly()
-                && tex_size == self.enc_size
-                && meta_size == self.enc_size;
-            if tex_size != self.last_observed_tex_size || meta_size != self.last_observed_meta_size
-            {
-                let old_tex = self.last_observed_tex_size;
-                let old_meta = self.last_observed_meta_size;
-                self.last_observed_tex_size = tex_size;
-                self.last_observed_meta_size = meta_size;
-                self.capture_size = content_size;
-                self.backend_capabilities.direct_texture_input = direct_input;
-                if self.backend_capabilities.encode_format != "p010" {
-                    self.backend_capabilities.encode_format =
-                        if direct_input { "bgra8" } else { "nv12" }.into();
-                }
-                info!(
-                    old_tex = %format!("{}x{}", old_tex.0, old_tex.1),
-                    new_tex = %format!("{}x{}", tex_size.0, tex_size.1),
-                    old_meta = %format!("{}x{}", old_meta.0, old_meta.1),
-                    new_meta = %format!("{}x{}", meta_size.0, meta_size.1),
-                    encoder_size = %format!("{}x{}", self.enc_size.0, self.enc_size.1),
-                    direct_input,
-                    "WGC capture dimensions changed; adapting input path without restarting encoder"
+            let input_texture = if pinned.is_preconverted_yuv() {
+                let tex_size = pinned.source_texture_size();
+                let meta_size = (meta.width, meta.height);
+                let content_size = (
+                    meta_size.0.min(tex_size.0).max(1),
+                    meta_size.1.min(tex_size.1).max(1),
                 );
-            }
-            let input_texture = if direct_input {
+                if tex_size != self.last_observed_tex_size
+                    || meta_size != self.last_observed_meta_size
+                {
+                    let old_tex = self.last_observed_tex_size;
+                    let old_meta = self.last_observed_meta_size;
+                    self.last_observed_tex_size = tex_size;
+                    self.last_observed_meta_size = meta_size;
+                    self.capture_size = content_size;
+                    info!(
+                        old_tex = %format!("{}x{}", old_tex.0, old_tex.1),
+                        new_tex = %format!("{}x{}", tex_size.0, tex_size.1),
+                        old_meta = %format!("{}x{}", old_meta.0, old_meta.1),
+                        new_meta = %format!("{}x{}", meta_size.0, meta_size.1),
+                        encoder_size = %format!("{}x{}", self.enc_size.0, self.enc_size.1),
+                        direct_input = false,
+                        direct_yuv_handoff = true,
+                        "WGC capture dimensions changed; adapting input path without restarting encoder"
+                    );
+                }
+                if frame_changed {
+                    self.performance
+                        .conversion
+                        .observe(pinned.conversion_duration());
+                }
+                self.latest_slot.mark_yuv_slot_encoded(pinned.slot_idx());
                 pinned.texture().clone()
             } else {
-                let texture = self
-                    .converter
-                    .convert_bgra_to_nv12_for_frame_with_source_rect(
-                        pinned.texture(),
-                        meta.frame_index,
-                        Some(content_size),
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.performance
-                    .conversion
-                    .observe(conversion_started.elapsed());
-                texture
+                // Validate the actual `ID3D11Texture2D` dimensions via `GetDesc` instead of trusting
+                // `FrameMeta` alone: during dynamic display/game resolution switches (e.g. stretched
+                // `1280x880` <-> `1920x1080`), WGC's `ContentSize` can lead or lag the pooled surface
+                // by one frame. Whenever either actual texture size or content size differs from
+                // `self.enc_size`, route seamlessly through the GPU VideoProcessor scaler instead of
+                // feeding a mismatched texture to Direct NVENC (preventing encoder errors & 500 ms restarts).
+                let conversion_started = Instant::now();
+                let tex_size = replay_capture::texture_dimensions(pinned.texture());
+                let meta_size = (meta.width, meta.height);
+                let content_size = (
+                    meta_size.0.min(tex_size.0).max(1),
+                    meta_size.1.min(tex_size.1).max(1),
+                );
+                let direct_input = self.encoder.accepts_bgra_directly()
+                    && tex_size == self.enc_size
+                    && meta_size == self.enc_size;
+                if tex_size != self.last_observed_tex_size
+                    || meta_size != self.last_observed_meta_size
+                {
+                    let old_tex = self.last_observed_tex_size;
+                    let old_meta = self.last_observed_meta_size;
+                    self.last_observed_tex_size = tex_size;
+                    self.last_observed_meta_size = meta_size;
+                    self.capture_size = content_size;
+                    self.backend_capabilities.direct_texture_input = direct_input;
+                    if self.backend_capabilities.encode_format != "p010" {
+                        self.backend_capabilities.encode_format =
+                            if direct_input { "bgra8" } else { "nv12" }.into();
+                    }
+                    info!(
+                        old_tex = %format!("{}x{}", old_tex.0, old_tex.1),
+                        new_tex = %format!("{}x{}", tex_size.0, tex_size.1),
+                        old_meta = %format!("{}x{}", old_meta.0, old_meta.1),
+                        new_meta = %format!("{}x{}", meta_size.0, meta_size.1),
+                        encoder_size = %format!("{}x{}", self.enc_size.0, self.enc_size.1),
+                        direct_input,
+                        "WGC capture dimensions changed; adapting input path without restarting encoder"
+                    );
+                }
+                if direct_input {
+                    pinned.texture().clone()
+                } else {
+                    let texture = self
+                        .converter
+                        .as_mut()
+                        .ok_or_else(|| "missing GPU color converter".to_string())?
+                        .convert_bgra_to_nv12_for_frame_with_source_rect(
+                            pinned.texture(),
+                            meta.frame_index,
+                            Some(content_size),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.performance
+                        .conversion
+                        .observe(conversion_started.elapsed());
+                    texture
+                }
             };
             let encoder_started = Instant::now();
             self.encoder
@@ -2865,11 +2965,16 @@ fn start_audio_pipeline(
         vst3_bridge: Some(vst3_bridge),
     };
 
-    // Encode 10 ms PCM -> AAC-LC directly in pure Rust on the WASAPI mixer thread (zero MF/COM).
+    let silent_aac_for_cb = silent_aac_frame.clone();
+    // Encode 10 ms PCM -> AAC-LC directly in pure Rust on the WASAPI mixer thread (zero MF/COM),
+    // skipping MDCT encoding during sustained digital silence (`< -80 dBFS` for `> 100 ms`).
     let guard = WasapiCaptureGuard::start(capture_cfg, live_mix, move || {
         let mut encoder_opt: Option<NativeAacEncoder> = None;
         let mut desktop_encoder_opt: Option<NativeAacEncoder> = None;
         let mut mic_encoder_opt: Option<NativeAacEncoder> = None;
+        let mut master_silence = StemSilenceTracker::default();
+        let mut desktop_silence = StemSilenceTracker::default();
+        let mut mic_silence = StemSilenceTracker::default();
         let mut master_pcm_scratch: Vec<u8> = Vec::with_capacity(1920);
         let mut prev_master_sys_gain = 1.0_f32;
         let mut aac_scratch: Vec<EncodedAudioPacket> = Vec::with_capacity(16);
@@ -2885,19 +2990,6 @@ fn start_audio_pipeline(
                 chunk.mixer_channel_db,
                 chunk.mixer_submix_db,
             );
-
-            if encoder_opt.is_none() {
-                match NativeAacEncoder::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, bitrate_kbps) {
-                    Ok(enc) => encoder_opt = Some(enc),
-                    Err(err) => {
-                        if !encode_err_logged {
-                            warn!(error = %err, "pure-Rust AAC encoder init failed on audio thread");
-                            encode_err_logged = true;
-                        }
-                        return;
-                    }
-                }
-            }
 
             if seven_track_mode {
                 let push_replay = replay_buffering_flag.load(Ordering::Relaxed);
@@ -2931,168 +3023,17 @@ fn start_audio_pipeline(
                         prev_master_sys_gain = chunk.system_duck_gain;
                         master_pcm_scratch.as_slice()
                     };
-                    if let Some(ref mut enc) = encoder_opt {
-                        aac_scratch.clear();
-                        if enc
-                            .encode_pcm(
-                                master_pcm,
-                                chunk.pts_hns,
-                                chunk.duration_hns,
-                                &mut aac_scratch,
-                            )
-                            .is_ok()
-                            && !aac_scratch.is_empty()
-                        {
-                            dispatch_aac_packets(
-                                &mut aac_scratch,
-                                push_replay,
-                                rec_tx_opt.as_ref(),
-                                &ring_for_cb,
-                                0,
-                            );
-                        }
-                    }
-                    if push_replay {
-                        encode_desktop_ring(
-                            &mut desktop_encoder_opt,
-                            desktop_ring_for_cb.as_ref(),
-                            bitrate_kbps,
-                            chunk,
-                            &mut aac_scratch,
-                        );
-                    }
-                    if let Some(ref m_ring) = mic_ring_for_cb {
-                        if mic_encoder_opt.is_none()
-                            && let Ok(enc) = NativeAacEncoder::new(
-                                AUDIO_SAMPLE_RATE,
-                                AUDIO_CHANNELS,
-                                mic_bitrate_kbps,
-                            )
-                        {
-                            mic_encoder_opt = Some(enc);
-                        }
-                        if let Some(ref mut m_enc) = mic_encoder_opt {
-                            aac_scratch.clear();
-                            if m_enc
-                                .encode_pcm(
-                                    mic_pcm,
-                                    chunk.pts_hns,
-                                    chunk.duration_hns,
-                                    &mut aac_scratch,
-                                )
-                                .is_ok()
-                                && !aac_scratch.is_empty()
-                            {
-                                dispatch_aac_packets(
-                                    &mut aac_scratch,
-                                    push_replay,
-                                    rec_tx_opt.as_ref(),
-                                    m_ring,
-                                    1,
-                                );
-                            }
-                        }
-                    }
-                } else if let Some(ref mut enc) = encoder_opt {
-                    if let Some(ref ov) = chunk.master_mix_override_pcm {
-                        // Desktop-only 7-track mode with active routing matrix: encode routed
-                        // `ClipMix` (`ov`) into `MasterMix` and preserve raw `DesktopAll` separately.
-                        aac_scratch.clear();
-                        if enc
-                            .encode_pcm(ov, chunk.pts_hns, chunk.duration_hns, &mut aac_scratch)
-                            .is_ok()
-                            && !aac_scratch.is_empty()
-                        {
-                            dispatch_aac_packets(
-                                &mut aac_scratch,
-                                push_replay,
-                                rec_tx_opt.as_ref(),
-                                &ring_for_cb,
-                                0,
-                            );
-                        }
-                        if push_replay {
-                            encode_desktop_ring(
-                                &mut desktop_encoder_opt,
-                                desktop_ring_for_cb.as_ref(),
-                                bitrate_kbps,
-                                chunk,
-                                &mut aac_scratch,
-                            );
-                        }
-                    } else {
-                        // Single active source in 7-track mode (Desktop-only or Mic-only): encode once
-                        // and share the `Arc<[u8]>` packet zero-copy between MasterMix and that source.
-                        aac_scratch.clear();
-                        if enc
-                            .encode_pcm(
-                                &chunk.pcm_bytes,
-                                chunk.pts_hns,
-                                chunk.duration_hns,
-                                &mut aac_scratch,
-                            )
-                            .is_ok()
-                            && !aac_scratch.is_empty()
-                        {
-                            if let Some(ref rec_tx) = rec_tx_opt {
-                                for pkt in &aac_scratch {
-                                    let _ = rec_tx.push_audio(0, pkt.clone());
-                                    if !capture_desktop && capture_mic {
-                                        let _ = rec_tx.push_audio(1, pkt.clone());
-                                    }
-                                }
-                            }
-                            if push_replay {
-                                {
-                                    let mut ring = ring_for_cb
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    for pkt in &aac_scratch {
-                                        ring.push(pkt.clone());
-                                    }
-                                }
-                                let secondary = if capture_desktop {
-                                    desktop_ring_for_cb.as_ref()
-                                } else {
-                                    mic_ring_for_cb.as_ref()
-                                };
-                                if let Some(sec_ring) = secondary {
-                                    let mut ring = sec_ring
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    for pkt in aac_scratch.drain(..) {
-                                        ring.push(pkt);
-                                    }
-                                } else {
-                                    aac_scratch.clear();
-                                }
-                            } else {
-                                aac_scratch.clear();
-                            }
-                        }
-                    }
-                }
-                return;
-            }
-
-            if let Some(ref mut enc) = encoder_opt {
-                aac_scratch.clear();
-                match enc.encode_pcm(
-                    &chunk.pcm_bytes,
-                    chunk.pts_hns,
-                    chunk.duration_hns,
-                    &mut aac_scratch,
-                ) {
-                    Ok(()) if !aac_scratch.is_empty() => {
-                        let push_replay = replay_buffering_flag.load(Ordering::Relaxed);
-                        let rec_tx_opt = if audio_rec_active.load(Ordering::Acquire) {
-                            audio_rec_tx
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clone()
-                        } else {
-                            None
-                        };
+                    if encode_i16_with_silence_skip(
+                        &mut encoder_opt,
+                        &mut master_silence,
+                        silent_aac_for_cb.as_ref(),
+                        bitrate_kbps,
+                        master_pcm,
+                        chunk.pts_hns,
+                        chunk.duration_hns,
+                        &mut aac_scratch,
+                        &mut encode_err_logged,
+                    ) {
                         dispatch_aac_packets(
                             &mut aac_scratch,
                             push_replay,
@@ -3101,48 +3042,181 @@ fn start_audio_pipeline(
                             0,
                         );
                     }
-                    Ok(()) => {}
-                    Err(err) => {
-                        if !encode_err_logged {
-                            warn!(error = %err, "pure-Rust AAC encode_pcm failed on audio thread");
-                            encode_err_logged = true;
-                        }
+                    if push_replay {
+                        encode_desktop_ring(
+                            &mut desktop_encoder_opt,
+                            &mut desktop_silence,
+                            silent_aac_for_cb.as_ref(),
+                            desktop_ring_for_cb.as_ref(),
+                            bitrate_kbps,
+                            chunk,
+                            &mut aac_scratch,
+                        );
                     }
-                }
-            }
-
-            if let (Some(mic_pcm), Some(mic_ring)) = (&chunk.mic_pcm_bytes, &mic_ring_for_cb) {
-                if mic_encoder_opt.is_none()
-                    && let Ok(enc) =
-                        NativeAacEncoder::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, mic_bitrate_kbps)
-                {
-                    mic_encoder_opt = Some(enc);
-                }
-                if let Some(ref mut mic_enc) = mic_encoder_opt {
-                    aac_scratch.clear();
-                    if mic_enc
-                        .encode_pcm(mic_pcm, chunk.pts_hns, chunk.duration_hns, &mut aac_scratch)
-                        .is_ok()
-                        && !aac_scratch.is_empty()
+                    if let Some(ref m_ring) = mic_ring_for_cb
+                        && encode_i16_with_silence_skip(
+                            &mut mic_encoder_opt,
+                            &mut mic_silence,
+                            silent_aac_for_cb.as_ref(),
+                            mic_bitrate_kbps,
+                            mic_pcm,
+                            chunk.pts_hns,
+                            chunk.duration_hns,
+                            &mut aac_scratch,
+                            &mut encode_err_logged,
+                        )
                     {
-                        let push_replay = replay_buffering_flag.load(Ordering::Relaxed);
-                        let rec_tx_opt = if audio_rec_active.load(Ordering::Acquire) {
-                            audio_rec_tx
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clone()
-                        } else {
-                            None
-                        };
                         dispatch_aac_packets(
                             &mut aac_scratch,
                             push_replay,
                             rec_tx_opt.as_ref(),
-                            mic_ring,
+                            m_ring,
                             1,
                         );
                     }
+                } else if let Some(ref ov) = chunk.master_mix_override_pcm {
+                    // Desktop-only 7-track mode with active routing matrix: encode routed
+                    // `ClipMix` (`ov`) into `MasterMix` and preserve raw `DesktopAll` separately.
+                    if encode_i16_with_silence_skip(
+                        &mut encoder_opt,
+                        &mut master_silence,
+                        silent_aac_for_cb.as_ref(),
+                        bitrate_kbps,
+                        ov,
+                        chunk.pts_hns,
+                        chunk.duration_hns,
+                        &mut aac_scratch,
+                        &mut encode_err_logged,
+                    ) {
+                        dispatch_aac_packets(
+                            &mut aac_scratch,
+                            push_replay,
+                            rec_tx_opt.as_ref(),
+                            &ring_for_cb,
+                            0,
+                        );
+                    }
+                    if push_replay {
+                        encode_desktop_ring(
+                            &mut desktop_encoder_opt,
+                            &mut desktop_silence,
+                            silent_aac_for_cb.as_ref(),
+                            desktop_ring_for_cb.as_ref(),
+                            bitrate_kbps,
+                            chunk,
+                            &mut aac_scratch,
+                        );
+                    }
+                } else if encode_i16_with_silence_skip(
+                    &mut encoder_opt,
+                    &mut master_silence,
+                    silent_aac_for_cb.as_ref(),
+                    bitrate_kbps,
+                    &chunk.pcm_bytes,
+                    chunk.pts_hns,
+                    chunk.duration_hns,
+                    &mut aac_scratch,
+                    &mut encode_err_logged,
+                ) {
+                    // Single active source in 7-track mode (Desktop-only or Mic-only): encode once
+                    // and share the `Arc<[u8]>` packet zero-copy between MasterMix and that source.
+                    if let Some(ref rec_tx) = rec_tx_opt {
+                        for pkt in &aac_scratch {
+                            let _ = rec_tx.push_audio(0, pkt.clone());
+                            if !capture_desktop && capture_mic {
+                                let _ = rec_tx.push_audio(1, pkt.clone());
+                            }
+                        }
+                    }
+                    if push_replay {
+                        {
+                            let mut ring = ring_for_cb
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            for pkt in &aac_scratch {
+                                ring.push(pkt.clone());
+                            }
+                        }
+                        let secondary = if capture_desktop {
+                            desktop_ring_for_cb.as_ref()
+                        } else {
+                            mic_ring_for_cb.as_ref()
+                        };
+                        if let Some(sec_ring) = secondary {
+                            let mut ring = sec_ring
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            for pkt in aac_scratch.drain(..) {
+                                ring.push(pkt);
+                            }
+                        } else {
+                            aac_scratch.clear();
+                        }
+                    } else {
+                        aac_scratch.clear();
+                    }
                 }
+                return;
+            }
+
+            if encode_i16_with_silence_skip(
+                &mut encoder_opt,
+                &mut master_silence,
+                silent_aac_for_cb.as_ref(),
+                bitrate_kbps,
+                &chunk.pcm_bytes,
+                chunk.pts_hns,
+                chunk.duration_hns,
+                &mut aac_scratch,
+                &mut encode_err_logged,
+            ) {
+                let push_replay = replay_buffering_flag.load(Ordering::Relaxed);
+                let rec_tx_opt = if audio_rec_active.load(Ordering::Acquire) {
+                    audio_rec_tx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                } else {
+                    None
+                };
+                dispatch_aac_packets(
+                    &mut aac_scratch,
+                    push_replay,
+                    rec_tx_opt.as_ref(),
+                    &ring_for_cb,
+                    0,
+                );
+            }
+
+            if let (Some(mic_pcm), Some(mic_ring)) = (&chunk.mic_pcm_bytes, &mic_ring_for_cb)
+                && encode_i16_with_silence_skip(
+                    &mut mic_encoder_opt,
+                    &mut mic_silence,
+                    silent_aac_for_cb.as_ref(),
+                    mic_bitrate_kbps,
+                    mic_pcm,
+                    chunk.pts_hns,
+                    chunk.duration_hns,
+                    &mut aac_scratch,
+                    &mut encode_err_logged,
+                )
+            {
+                let push_replay = replay_buffering_flag.load(Ordering::Relaxed);
+                let rec_tx_opt = if audio_rec_active.load(Ordering::Acquire) {
+                    audio_rec_tx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                } else {
+                    None
+                };
+                dispatch_aac_packets(
+                    &mut aac_scratch,
+                    push_replay,
+                    rec_tx_opt.as_ref(),
+                    mic_ring,
+                    1,
+                );
             }
         }
     })
@@ -3200,8 +3274,67 @@ fn dispatch_aac_packets(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_i16_with_silence_skip(
+    encoder_opt: &mut Option<NativeAacEncoder>,
+    silence_tracker: &mut StemSilenceTracker,
+    silent_aac_frame: Option<&Arc<[u8]>>,
+    bitrate_kbps: u32,
+    pcm_bytes: &[u8],
+    pts_hns: QpcTimestamp,
+    duration_hns: i64,
+    aac_scratch: &mut Vec<EncodedAudioPacket>,
+    encode_err_logged: &mut bool,
+) -> bool {
+    aac_scratch.clear();
+    if let Some(silent_pkt) = silent_aac_frame
+        && let Some(silent_pts_list) =
+            silence_tracker.observe_i16_le_10ms(pcm_bytes, pts_hns.as_hns())
+    {
+        // Drop active encoder so stale partial PCM cannot flush out of order when audio resumes.
+        *encoder_opt = None;
+        for pts in silent_pts_list {
+            aac_scratch.push(EncodedAudioPacket {
+                pts_hns: QpcTimestamp::from_hns(pts),
+                duration_hns: AAC_FRAME_DURATION_HNS,
+                data: Arc::clone(silent_pkt),
+            });
+        }
+        return !aac_scratch.is_empty();
+    }
+    if encoder_opt.is_none() {
+        match NativeAacEncoder::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, bitrate_kbps) {
+            Ok(enc) => *encoder_opt = Some(enc),
+            Err(err) => {
+                if !*encode_err_logged {
+                    warn!(error = %err, "pure-Rust AAC encoder init failed on audio thread");
+                    *encode_err_logged = true;
+                }
+                return false;
+            }
+        }
+    }
+    if let Some(enc) = encoder_opt.as_mut() {
+        match enc.encode_pcm(pcm_bytes, pts_hns, duration_hns, aac_scratch) {
+            Ok(()) => !aac_scratch.is_empty(),
+            Err(err) => {
+                if !*encode_err_logged {
+                    warn!(error = %err, "pure-Rust AAC encode_pcm failed on audio thread");
+                    *encode_err_logged = true;
+                }
+                false
+            }
+        }
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_desktop_ring(
     desktop_encoder_opt: &mut Option<NativeAacEncoder>,
+    desktop_silence: &mut StemSilenceTracker,
+    silent_aac_frame: Option<&Arc<[u8]>>,
     desktop_ring: Option<&Arc<Mutex<AudioRingBuffer>>>,
     bitrate_kbps: u32,
     chunk: &PcmAudioChunk,
@@ -3210,29 +3343,23 @@ fn encode_desktop_ring(
     let Some(d_ring) = desktop_ring else {
         return;
     };
-    if desktop_encoder_opt.is_none()
-        && let Ok(enc) = NativeAacEncoder::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, bitrate_kbps)
-    {
-        *desktop_encoder_opt = Some(enc);
-    }
-    if let Some(d_enc) = desktop_encoder_opt.as_mut() {
-        aac_scratch.clear();
-        if d_enc
-            .encode_pcm(
-                &chunk.pcm_bytes,
-                chunk.pts_hns,
-                chunk.duration_hns,
-                aac_scratch,
-            )
-            .is_ok()
-            && !aac_scratch.is_empty()
-        {
-            let mut ring = d_ring
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for pkt in aac_scratch.drain(..) {
-                ring.push(pkt);
-            }
+    let mut dummy_logged = true;
+    if encode_i16_with_silence_skip(
+        desktop_encoder_opt,
+        desktop_silence,
+        silent_aac_frame,
+        bitrate_kbps,
+        &chunk.pcm_bytes,
+        chunk.pts_hns,
+        chunk.duration_hns,
+        aac_scratch,
+        &mut dummy_logged,
+    ) {
+        let mut ring = d_ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for pkt in aac_scratch.drain(..) {
+            ring.push(pkt);
         }
     }
 }
@@ -4374,6 +4501,9 @@ fn run_engine_supervisor(
                                 ),
                             );
                         }
+                        let wake_slot = active.latest_slot.clone();
+                        handle.set_engine_wake(Some(Arc::new(move || wake_slot.wake_waiter())));
+                        active.wake_clear_handle = Some(handle.clone());
                         pipeline = Some(active);
                         next_retry_at = None;
                         control_api.notify_state_changed();
@@ -4458,9 +4588,10 @@ fn run_engine_supervisor(
         }
 
         if let Some(ref mut active) = pipeline {
-            // Event-driven WGC wakeup: block until WGC delivers a fresh paced frame (zero polling
-            // phase-beating and zero duplicate frames), waking periodically (<= 10 ms) when static
-            // to service commands, idle 4 FPS heartbeats, and telemetry smoothly.
+            // Event-driven WGC + command wakeup: `EngineHandle::try_send` wakes `latest_slot`
+            // immediately, so static desktop ticks sleep up to the exact next due deadline
+            // (telemetry 125 ms / static heartbeat 250 ms / pending trigger 25 ms) instead of
+            // waking at 100 Hz (10 ms) to poll empty queues and COM event loops.
             let waiting_rec_kf = matches!(
                 active.continuous_rec,
                 Some(ActiveContinuousRec::WaitingForKeyframe { .. })
@@ -4470,9 +4601,15 @@ fn run_engine_supervisor(
             } else {
                 let until_heartbeat =
                     Duration::from_millis(250).saturating_sub(active.last_encoded_at.elapsed());
-                until_heartbeat.min(Duration::from_millis(10))
+                let until_telemetry = Duration::from_millis(125)
+                    .saturating_sub(active.last_telemetry_update.elapsed());
+                let mut timeout = until_heartbeat.min(until_telemetry);
+                if !trigger_queue.is_empty() {
+                    timeout = timeout.min(Duration::from_millis(25));
+                }
+                timeout
             };
-            let _ = active
+            let got_new_frame = active
                 .latest_slot
                 .wait_for_new_frame(active.last_encoded_frame_index, wait_timeout);
             match rx.try_recv() {
@@ -4508,12 +4645,22 @@ fn run_engine_supervisor(
                 continue;
             }
 
-            let step_started = Instant::now();
-            let step_result = active.step_one_frame(&mut video_scratch, want_replay);
-            active
-                .performance
-                .frame_step
-                .observe(step_started.elapsed());
+            let heartbeat_due = active.last_encoded_at.elapsed() >= Duration::from_millis(250);
+            let should_step_frame = got_new_frame
+                || waiting_rec_kf
+                || heartbeat_due
+                || active.encoder.has_pending_output();
+            let step_result = if should_step_frame {
+                let step_started = Instant::now();
+                let res = active.step_one_frame(&mut video_scratch, want_replay);
+                active
+                    .performance
+                    .frame_step
+                    .observe(step_started.elapsed());
+                res
+            } else {
+                query_qpc_timestamp().map_err(|e| e.to_string())
+            };
             match step_result {
                 Ok(now_qpc) => {
                     // Detect background continuous recording writer failures (e.g. disk full or
@@ -4586,7 +4733,10 @@ fn run_engine_supervisor(
                         }
                         let log_state = valorant_log.state();
                         valorant_tracker.set_buffer_lookback_secs(cfg.replay.lookback_secs);
-                        if val_fg && log_state.in_live_match && !log_state.in_replay {
+                        let need_val_bgra =
+                            val_fg && log_state.in_live_match && !log_state.in_replay;
+                        active.latest_slot.set_bgra_tap_needed(need_val_bgra);
+                        if need_val_bgra {
                             if let Ok(Some((tex, _frame_qpc))) = active.latest_slot.latest()
                                 && let Some(kf_view) =
                                     valorant_tap.sample_killfeed(&active.d3d11, &tex)
@@ -5967,6 +6117,61 @@ mod tests {
             "expected ~141 frames for 3.0 s clip, got {}",
             aligned.len()
         );
+    }
+
+    #[test]
+    fn main_track_i16_silence_skip_drops_encoder_and_resumes_cleanly() {
+        let mut tracker = StemSilenceTracker::default();
+        let mut encoder: Option<NativeAacEncoder> = None;
+        let silent_pkt: Arc<[u8]> = Arc::from(vec![0x21_u8; 8]);
+        let mut scratch = Vec::with_capacity(8);
+        let mut err_logged = false;
+
+        let silent_pcm = vec![0_u8; 480 * 4];
+        let mut loud_pcm = Vec::with_capacity(480 * 4);
+        for _ in 0..480 {
+            loud_pcm.extend_from_slice(&8000_i16.to_le_bytes());
+            loud_pcm.extend_from_slice(&(-8000_i16).to_le_bytes());
+        }
+
+        let mut all_pkts = Vec::new();
+        for tick in 0..120_i64 {
+            let pts = QpcTimestamp::from_hns(tick * STEM_FRAME_HNS);
+            let pcm = if (20..90).contains(&tick) {
+                &silent_pcm
+            } else {
+                &loud_pcm
+            };
+            if encode_i16_with_silence_skip(
+                &mut encoder,
+                &mut tracker,
+                Some(&silent_pkt),
+                192,
+                pcm,
+                pts,
+                STEM_FRAME_HNS,
+                &mut scratch,
+                &mut err_logged,
+            ) {
+                all_pkts.append(&mut scratch);
+            }
+            if tick == 45 {
+                assert!(
+                    encoder.is_none(),
+                    "main-track AAC encoder should drop after >100 ms silence"
+                );
+            }
+            if tick == 100 {
+                assert!(
+                    encoder.is_some(),
+                    "main-track AAC encoder should lazily resume when audio returns"
+                );
+            }
+        }
+        assert!(all_pkts.len() >= 45);
+        for w in all_pkts.windows(2) {
+            assert!(w[1].pts_hns >= w[0].pts_hns);
+        }
     }
 
     #[test]

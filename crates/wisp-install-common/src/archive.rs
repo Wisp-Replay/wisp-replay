@@ -43,15 +43,9 @@ pub struct ExtractedPayloadFile {
 
 #[must_use]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    crc.sum()
 }
 
 fn err_integrity(msg: impl Into<String>) -> InstallError {
@@ -628,6 +622,33 @@ pub fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::manifest::minimal_pe_x64_test_stub;
+
+    #[test]
+    fn crc32_ieee_matches_standard_and_large_vectors() {
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(
+            crc32_ieee(b"The quick brown fox jumps over the lazy dog"),
+            0x414F_A339
+        );
+        // Verify SIMD chunk boundaries and unaligned tail lengths match bit-by-bit reference.
+        let mut buf = Vec::with_capacity(4099);
+        for i in 0..4099_usize {
+            buf.push(((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8);
+        }
+        for &len in &[1_usize, 7, 8, 15, 16, 63, 64, 65, 255, 1024, 4099] {
+            let slice = &buf[..len];
+            let mut expected = 0xFFFF_FFFF_u32;
+            for &b in slice {
+                expected ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (expected & 1).wrapping_neg();
+                    expected = (expected >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            assert_eq!(crc32_ieee(slice), !expected, "mismatch at len={len}");
+        }
+    }
 
     #[test]
     fn strict_zip_validator_accepts_valid_bundle_and_rejects_malformed_variants() {

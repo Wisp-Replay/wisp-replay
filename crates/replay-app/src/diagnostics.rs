@@ -522,13 +522,23 @@ fn format_monitor_line_with_privacy(m: &MonitorDiagInfo, include_raw: bool) -> S
 
 /// Build the complete hardware, OS, GPU driver, display topology, audio format, and hardware
 /// encoder startup environment banner (pre-capping and scrubbing every field before formatting).
+#[cfg(test)]
 #[must_use]
 pub fn build_startup_env_banner(role: &str) -> String {
     let os = query_windows_os_info();
     let cpu = query_cpu_memory_info();
     let adapters = list_dxgi_adapters();
+    build_startup_env_banner_with_snapshot(role, &os, &cpu, &adapters)
+}
+
+fn build_startup_env_banner_with_snapshot(
+    role: &str,
+    os: &WindowsOsInfo,
+    cpu: &CpuMemoryInfo,
+    adapters: &[AdapterInfo],
+) -> String {
     let monitors = list_monitors_diag_info();
-    let codecs = probe_all_hw_codecs(&adapters);
+    let codecs = probe_all_hw_codecs(adapters);
     let def_render = replay_audio::default_audio_endpoint_diag(false);
     let def_capture = replay_audio::default_audio_endpoint_diag(true);
 
@@ -688,7 +698,7 @@ pub fn log_startup_environment(role: &str) {
     );
     set_crash_env_header(crash_hdr);
 
-    let banner = build_startup_env_banner(role);
+    let banner = build_startup_env_banner_with_snapshot(role, &os, &cpu, &adapters);
     for line in banner.lines() {
         info!(target: "wisp::env", "{line}");
     }
@@ -1502,13 +1512,33 @@ pub fn build_runtime_telemetry_json(
     let cpu = query_cpu_memory_info();
     let adapters = list_dxgi_adapters();
     let host_env = query_host_environment(&cpu, &adapters);
-    let report = build_runtime_telemetry_report_from_snapshot(
+    build_runtime_telemetry_json_with_snapshot(
         status,
         cfg,
         scenario_id,
         &os,
         &cpu,
         &adapters,
+        host_env,
+    )
+}
+
+fn build_runtime_telemetry_json_with_snapshot(
+    status: &EngineStatus,
+    cfg: &AppConfig,
+    scenario_id: Option<&str>,
+    os: &WindowsOsInfo,
+    cpu: &CpuMemoryInfo,
+    adapters: &[AdapterInfo],
+    host_env: HostEnvironmentKind,
+) -> String {
+    let report = build_runtime_telemetry_report_from_snapshot(
+        status,
+        cfg,
+        scenario_id,
+        os,
+        cpu,
+        adapters,
         host_env,
     );
     serialize_runtime_telemetry_bounded(report)
@@ -1525,6 +1555,18 @@ pub fn build_compact_summary_with_scenario(
     let cpu = query_cpu_memory_info();
     let adapters = list_dxgi_adapters();
     let host_env = query_host_environment(&cpu, &adapters);
+    build_compact_summary_with_snapshot(status, cfg, scenario_id, &os, &cpu, &adapters, host_env)
+}
+
+fn build_compact_summary_with_snapshot(
+    status: &EngineStatus,
+    cfg: &AppConfig,
+    scenario_id: Option<&str>,
+    os: &WindowsOsInfo,
+    cpu: &CpuMemoryInfo,
+    adapters: &[AdapterInfo],
+    host_env: HostEnvironmentKind,
+) -> String {
     let resolved_scenario = resolve_diag_scenario_id(scenario_id);
     let primary_umd = adapters
         .iter()
@@ -1704,15 +1746,46 @@ pub fn build_compact_summary_with_scenario(
 }
 
 /// Build `system_report.txt` with an optional sanitized scenario/run ID.
+#[cfg(test)]
 #[must_use]
 pub fn collect_full_system_report_with_scenario(
     status: &EngineStatus,
     cfg: &AppConfig,
     scenario_id: Option<&str>,
 ) -> String {
-    let mut out = build_compact_summary_with_scenario(status, cfg, scenario_id);
+    let os = query_windows_os_info();
+    let cpu = query_cpu_memory_info();
+    let adapters = list_dxgi_adapters();
+    let host_env = query_host_environment(&cpu, &adapters);
+    collect_full_system_report_with_snapshot(
+        status,
+        cfg,
+        scenario_id,
+        &os,
+        &cpu,
+        &adapters,
+        host_env,
+    )
+}
+
+fn collect_full_system_report_with_snapshot(
+    status: &EngineStatus,
+    cfg: &AppConfig,
+    scenario_id: Option<&str>,
+    os: &WindowsOsInfo,
+    cpu: &CpuMemoryInfo,
+    adapters: &[AdapterInfo],
+    host_env: HostEnvironmentKind,
+) -> String {
+    let mut out =
+        build_compact_summary_with_snapshot(status, cfg, scenario_id, os, cpu, adapters, host_env);
     out.push('\n');
-    out.push_str(&build_startup_env_banner("diagnostics-export"));
+    out.push_str(&build_startup_env_banner_with_snapshot(
+        "diagnostics-export",
+        os,
+        cpu,
+        adapters,
+    ));
 
     out.push_str("\n--- Audio Endpoints (WASAPI) ---\n");
     out.push_str("  Playback:\n");
@@ -2094,18 +2167,41 @@ pub fn export_diagnostics_zip_with_options(
     // Reserve EOCD (22 bytes) from the hard archive budget.
     let mut remaining_zip_bytes = MAX_DIAG_ZIP_BYTES.saturating_sub(22);
 
+    // Query OS, CPU/RAM, DXGI adapters, and host classification once for both reports.
+    let os = query_windows_os_info();
+    let cpu = query_cpu_memory_info();
+    let adapters = list_dxgi_adapters();
+    let host_env = query_host_environment(&cpu, &adapters);
+
     push_bounded_entry(
         &mut entries,
         &mut remaining_zip_bytes,
         "system_report.txt",
-        collect_full_system_report_with_scenario(status, cfg, resolved_scenario.as_deref())
-            .into_bytes(),
+        collect_full_system_report_with_snapshot(
+            status,
+            cfg,
+            resolved_scenario.as_deref(),
+            &os,
+            &cpu,
+            &adapters,
+            host_env,
+        )
+        .into_bytes(),
     );
     push_bounded_entry(
         &mut entries,
         &mut remaining_zip_bytes,
         "runtime-telemetry.json",
-        build_runtime_telemetry_json(status, cfg, resolved_scenario.as_deref()).into_bytes(),
+        build_runtime_telemetry_json_with_snapshot(
+            status,
+            cfg,
+            resolved_scenario.as_deref(),
+            &os,
+            &cpu,
+            &adapters,
+            host_env,
+        )
+        .into_bytes(),
     );
 
     let cfg_text = read_bounded_file_head(&default_config_path(), MAX_CONFIG_EMBED_BYTES + 4096)
@@ -2391,15 +2487,9 @@ fn yes_no(b: bool) -> &'static str {
 // ── Minimal Pure-Rust PKZIP Store Writer (Zero External Dependencies) ────────────────────────
 
 fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    crc.sum()
 }
 
 fn build_store_zip(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
@@ -2472,7 +2562,12 @@ mod tests {
 
     #[test]
     fn crc32_and_store_zip_structure_are_valid() {
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(
+            crc32_ieee(b"The quick brown fox jumps over the lazy dog"),
+            0x414F_A339
+        );
         let zip = build_store_zip(&[
             ("system_report.txt", b"hello diagnostics".to_vec()),
             ("log.txt", b"line 1\nline 2\n".to_vec()),

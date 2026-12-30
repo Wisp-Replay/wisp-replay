@@ -113,7 +113,7 @@ impl ControlApp {
                 let video_max_h = if full_height_pane {
                     let mut chrome = 34.0_f32; // frame margins + gaps
                     chrome += if est_compact_hdr { 56.0 } else { 28.0 };
-                    chrome += if !preview.bookmarks.is_empty() {
+                    chrome += if !preview.bookmarks().is_empty() {
                         if is_trimming_here { 46.0 } else { 38.0 }
                     } else if is_trimming_here {
                         28.0
@@ -127,7 +127,7 @@ impl ControlApp {
                     if is_remixing_here {
                         chrome += if remix_inspector_open { 340.0 } else { 268.0 };
                     }
-                    if !preview.bookmarks.is_empty() {
+                    if !preview.bookmarks().is_empty() {
                         chrome += 30.0;
                     }
                     (total_avail_h - chrome).clamp(200.0, 680.0)
@@ -1390,8 +1390,9 @@ impl ControlApp {
                                     trimmed_meta.clip_start_unix_ms = base_start_ms.map(|s| {
                                         s.saturating_add((actual_start * 1000.0).round() as i64)
                                     });
-                                    self.library_meta.set_clip_meta(&fname, trimmed_meta);
-                                    self.save_library_meta();
+                                    self.mutate_and_save_library_meta(|m| {
+                                        m.set_clip_meta(&fname, trimmed_meta);
+                                    });
                                 }
                                 let folder = dst.parent().map(Path::to_path_buf);
                                 (self.callbacks.on_show_toast)(ToastMessage {
@@ -1470,8 +1471,9 @@ impl ControlApp {
                     (self.callbacks.on_shell_open)(&p);
                 }
                 if let Some(fname) = hdr.toggle_fav {
-                    self.library_meta.toggle_favourite(&fname);
-                    self.save_library_meta();
+                    self.mutate_and_save_library_meta(|m| {
+                        m.toggle_favourite(&fname);
+                    });
                     any_ui_toggle = true;
                 }
                 if remix_dismiss_banner {

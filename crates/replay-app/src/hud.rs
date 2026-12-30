@@ -69,6 +69,7 @@ const HUD_ALPHA: u8 = 250;
 
 const HUD_LOGICAL_W: f32 = 1024.0;
 const HUD_LOGICAL_H: f32 = 84.0;
+const HUD_NOTICE_LOGICAL_H: f32 = 30.0;
 
 /// Callback invoked when the user clicks `SETTINGS` or `CLIPS` on the Minimal HUD to open or
 /// focus the full standalone Settings & Clips desktop app window on the requested tab.
@@ -98,6 +99,7 @@ enum HudHit {
     ClipsBtn,
     SettingsBtn,
     CloseBtn,
+    DismissNoticeBtn,
 }
 
 #[derive(Default)]
@@ -106,6 +108,8 @@ struct HudLocalState {
     tracking_mouse: bool,
     dragging: bool,
     applied_capture_excluded: bool,
+    show_exclusive_fs_notice: bool,
+    exclusive_fs_notice_dismissed: bool,
     render_scale: f32,
     drag_start_cursor: POINT,
     drag_start_win: POINT,
@@ -121,6 +125,7 @@ struct HudLocalState {
     r_clips: RECT,
     r_settings: RECT,
     r_close: RECT,
+    r_dismiss_notice: RECT,
 }
 
 thread_local! {
@@ -202,14 +207,24 @@ fn apply_affinity(hwnd: HWND) {
 /// Compute top-center HUD physical placement `(x, y, phys_w, phys_h, effective_scale)` for a
 /// monitor rect and DPI scale, shrinking gracefully on narrow/portrait displays so the HUD never
 /// overflows onto an adjacent monitor.
-fn compute_hud_rect(mon: RECT, raw_scale: f32) -> (i32, i32, i32, i32, f32) {
+fn compute_hud_rect(
+    mon: RECT,
+    raw_scale: f32,
+    show_exclusive_fs_notice: bool,
+) -> (i32, i32, i32, i32, f32) {
     let dpi = raw_scale.clamp(0.5, 4.0);
     let mon_w = (mon.right - mon.left).max(320);
     let margin = (12.0 * dpi).round() as i32;
     let max_fit_w = (mon_w - margin * 2).max(320);
     let effective_scale = dpi.min(max_fit_w as f32 / HUD_LOGICAL_W).max(0.5);
+    let logical_h = HUD_LOGICAL_H
+        + if show_exclusive_fs_notice {
+            HUD_NOTICE_LOGICAL_H
+        } else {
+            0.0
+        };
     let phys_w = (HUD_LOGICAL_W * effective_scale).round().max(1.0) as i32;
-    let phys_h = (HUD_LOGICAL_H * effective_scale).round().max(1.0) as i32;
+    let phys_h = (logical_h * effective_scale).round().max(1.0) as i32;
     let eff_margin = (12.0 * effective_scale).round() as i32;
     let cx = mon.left + ((mon_w - phys_w) / 2);
     let top = mon.top + (24.0 * effective_scale).round() as i32;
@@ -251,28 +266,43 @@ fn should_reassert_topmost(hwnd: HWND) -> bool {
 /// advising Windowed Fullscreen so players know why Windows minimized the game.
 fn show_hud_top_center(hwnd: HWND) {
     apply_affinity(hwnd);
+    let exclusive_fs = is_exclusive_d3d_fullscreen();
+    let show_notice = HUD_LOCAL.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let show = exclusive_fs && !st.exclusive_fs_notice_dismissed;
+        st.show_exclusive_fs_notice = show;
+        if !show {
+            st.r_dismiss_notice = RECT::default();
+        }
+        show
+    });
     let (x, y, phys_w, phys_h, effective_scale) =
         if let Some(info) = active_monitor_info(Some(hwnd)) {
             let raw_scale = monitor_dpi_scale(info.hmon, Some(hwnd));
-            compute_hud_rect(info.rc_monitor, raw_scale)
+            compute_hud_rect(info.rc_monitor, raw_scale, show_notice)
         } else {
             let raw_scale = dpi_scale(hwnd).clamp(0.5, 4.0);
+            let logical_h = HUD_LOGICAL_H
+                + if show_notice {
+                    HUD_NOTICE_LOGICAL_H
+                } else {
+                    0.0
+                };
             (
                 100,
                 24,
                 (HUD_LOGICAL_W * raw_scale).round() as i32,
-                (HUD_LOGICAL_H * raw_scale).round() as i32,
+                (logical_h * raw_scale).round() as i32,
                 raw_scale,
             )
         };
 
-    let exclusive_fs = is_exclusive_d3d_fullscreen();
     if let Some(shared) = HUD_SHARED.get() {
-        if exclusive_fs {
+        if show_notice {
             shared
                 .handle
                 .record_overlay_opened_over_exclusive_fullscreen();
-        } else {
+        } else if !exclusive_fs {
             shared.handle.clear_overlay_exclusive_fullscreen_notice();
         }
         shared.handle.set_overlay_visible(true);
@@ -391,7 +421,9 @@ fn run_hud_loop(
 }
 
 fn hit_test(st: &HudLocalState, x: i32, y: i32) -> HudHit {
-    if pt_in_rect(st.r_close, x, y) {
+    if st.show_exclusive_fs_notice && pt_in_rect(st.r_dismiss_notice, x, y) {
+        HudHit::DismissNoticeBtn
+    } else if pt_in_rect(st.r_close, x, y) {
         HudHit::CloseBtn
     } else if pt_in_rect(st.r_settings, x, y) {
         HudHit::SettingsBtn
@@ -473,6 +505,7 @@ unsafe extern "system" fn hud_wnd_proc(
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 if new_dpi > 0 {
                     let raw_scale = (new_dpi as f32 / 96.0).clamp(0.5, 4.0);
+                    let show_notice = HUD_LOCAL.with(|cell| cell.borrow().show_exclusive_fs_notice);
                     let (phys_w, phys_h, effective_scale) = window_monitor(hwnd)
                         .and_then(|hmon| {
                             let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
@@ -486,14 +519,20 @@ unsafe extern "system" fn hud_wnd_proc(
                                 .as_bool()
                                 .then(|| {
                                     let (_, _, w, h, eff) =
-                                        compute_hud_rect(mi.rcMonitor, raw_scale);
+                                        compute_hud_rect(mi.rcMonitor, raw_scale, show_notice);
                                     (w, h, eff)
                                 })
                         })
                         .unwrap_or_else(|| {
+                            let logical_h = HUD_LOGICAL_H
+                                + if show_notice {
+                                    HUD_NOTICE_LOGICAL_H
+                                } else {
+                                    0.0
+                                };
                             (
                                 (HUD_LOGICAL_W * raw_scale).round() as i32,
-                                (HUD_LOGICAL_H * raw_scale).round() as i32,
+                                (logical_h * raw_scale).round() as i32,
                                 raw_scale,
                             )
                         });
@@ -678,6 +717,37 @@ unsafe extern "system" fn hud_wnd_proc(
                     HudHit::SettingsBtn => {
                         hide_hud(hwnd);
                         (shared.on_open_app_window)("quality");
+                    }
+                    HudHit::DismissNoticeBtn => {
+                        shared.handle.clear_overlay_exclusive_fullscreen_notice();
+                        let next_size = HUD_LOCAL.with(|cell| {
+                            let mut st = cell.borrow_mut();
+                            st.show_exclusive_fs_notice = false;
+                            st.exclusive_fs_notice_dismissed = true;
+                            st.r_dismiss_notice = RECT::default();
+                            st.hover = HudHit::DragBar;
+                            let scale = if st.render_scale > 0.0 {
+                                st.render_scale
+                            } else {
+                                dpi_scale(hwnd).clamp(0.5, 4.0)
+                            };
+                            (
+                                (HUD_LOGICAL_W * scale).round().max(1.0) as i32,
+                                (HUD_LOGICAL_H * scale).round().max(1.0) as i32,
+                            )
+                        });
+                        // SAFETY: Collapses the notice strip without moving or activating the HUD.
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                0,
+                                0,
+                                next_size.0,
+                                next_size.1,
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                            );
+                        }
                     }
                     HudHit::DragBar => {}
                 }
@@ -1490,7 +1560,80 @@ fn render_hud_frame(hwnd: HWND, w: i32, h: i32, scale: f32) {
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
 
-            SelectObject(mem_dc, old_f);
+            // ── Optional Row 3: Exclusive Fullscreen notice strip (directly on the HUD) ──────
+            let strip_top = sc(HUD_LOGICAL_H);
+            if st.show_exclusive_fs_notice && h > strip_top + sc(12.0) {
+                let strip_rect = RECT {
+                    left: 2,
+                    top: strip_top,
+                    right: w - 2,
+                    bottom: h - 2,
+                };
+                let strip_bg = CreateSolidBrush(rgb(32, 23, 12));
+                FillRect(mem_dc, &strip_rect, strip_bg);
+                let _ = DeleteObject(strip_bg.into());
+
+                let sep_rect = RECT {
+                    left: 2,
+                    top: strip_top,
+                    right: w - 2,
+                    bottom: strip_top + 1,
+                };
+                let sep_br = CreateSolidBrush(rgb(146, 94, 22));
+                FillRect(mem_dc, &sep_rect, sep_br);
+                let _ = DeleteObject(sep_br.into());
+
+                let btn_w = sc(66.0);
+                let btn_h = sc(20.0);
+                let btn_top = strip_top + ((h - 2 - strip_top - btn_h) / 2).max(2);
+                st.r_dismiss_notice = RECT {
+                    left: w - pad_x - btn_w,
+                    top: btn_top,
+                    right: w - pad_x,
+                    bottom: btn_top + btn_h,
+                };
+                draw_button(
+                    mem_dc,
+                    st.r_dismiss_notice,
+                    if st.hover == HudHit::DismissNoticeBtn {
+                        rgb(68, 46, 18)
+                    } else {
+                        rgb(46, 32, 14)
+                    },
+                    if st.hover == HudHit::DismissNoticeBtn {
+                        rgb(251, 191, 36)
+                    } else {
+                        rgb(168, 112, 28)
+                    },
+                    rgb(254, 243, 199),
+                    f_mono_btn,
+                    "Dismiss",
+                );
+
+                let f_notice = create_gdi_font(sc(12.0), 600, "Segoe UI");
+                SelectObject(mem_dc, f_notice.into());
+                SetTextColor(mem_dc, rgb(251, 191, 36));
+                let mut n_txt = to_wide_slice(
+                    "Game was in Exclusive Fullscreen — switch to Windowed Fullscreen to use the overlay without Alt-Tabbing.",
+                );
+                let mut n_rect = RECT {
+                    left: pad_x,
+                    top: strip_top + 1,
+                    right: st.r_dismiss_notice.left - sc(10.0),
+                    bottom: h - 2,
+                };
+                DrawTextW(
+                    mem_dc,
+                    &mut n_txt,
+                    &mut n_rect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                SelectObject(mem_dc, old_f);
+                let _ = DeleteObject(f_notice.into());
+            } else {
+                st.r_dismiss_notice = RECT::default();
+                SelectObject(mem_dc, old_f);
+            }
         });
 
         // Outer architectural border (crimson when recording/error, amber when waiting for window,
@@ -1554,13 +1697,17 @@ mod tests {
     #[test]
     fn compute_hud_rect_centers_at_top_and_clamps_on_narrow_or_negative_monitors() {
         // Standard 1080p @ 100%
-        let (x, y, w, h, eff) = compute_hud_rect(rect(0, 0, 1920, 1080), 1.0);
+        let (x, y, w, h, eff) = compute_hud_rect(rect(0, 0, 1920, 1080), 1.0, false);
         assert_eq!((w, h), (1024, 84));
         assert_eq!((x, y), ((1920 - 1024) / 2, 24));
         assert!((eff - 1.0).abs() < 0.001);
 
+        // Standard 1080p @ 100% with Exclusive Fullscreen notice strip expanded
+        let (_, _, w_n, h_n, _) = compute_hud_rect(rect(0, 0, 1920, 1080), 1.0, true);
+        assert_eq!((w_n, h_n), (1024, 114));
+
         // 1440p @ 150% DPI
-        let (x, y, w, h, eff) = compute_hud_rect(rect(0, 0, 2560, 1440), 1.5);
+        let (x, y, w, h, eff) = compute_hud_rect(rect(0, 0, 2560, 1440), 1.5, false);
         assert_eq!((w, h), (1536, 126));
         assert_eq!(x, (2560 - 1536) / 2);
         assert_eq!(y, 36);
@@ -1569,7 +1716,7 @@ mod tests {
         // Narrow portrait secondary monitor at negative X coordinates @ 125% DPI:
         // must shrink to stay strictly within [-1080, 0] so it never spills onto primary monitor.
         let mon = rect(-1080, -464, 0, 1456);
-        let (x, y, w, h, eff) = compute_hud_rect(mon, 1.25);
+        let (x, y, w, h, eff) = compute_hud_rect(mon, 1.25, true);
         assert!(eff < 1.25);
         assert!(x >= mon.left);
         assert!(x + w <= mon.right);

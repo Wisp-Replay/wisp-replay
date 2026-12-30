@@ -32,8 +32,10 @@ Windows Graphics Capture (D3D11 texture, zero CPU readback)
                     │
    WASAPI 7-Track ──┼──► Atomic MP4 Mux (`replay-mux`)
    + Sandboxed VST3 │        ├──► `<clip>.mp4`
-                    │        ├──► `<clip>.audio.json` (7-track manifest for post-save remix)
-                    │        └──► `<clip>.wisp.json` (wisp-ipc sidecar + QPC clock metadata)
+                    │        ├──► `.wisp/bookmarks/<clip>.bookmarks.toml` (timeline bookmarks)
+                    │        ├──► `.wisp/audio/<clip>.audio.json` (7-track manifest for post-save remix)
+                    │        ├──► `.wisp/sidecars/<clip>.wisp.json` (wisp-ipc sidecar + QPC clock metadata)
+                    │        └──► `.wisp/library.toml` (favourites, folders, and clip metadata)
                     └──► Companion Event Bus (`ClipSaved` push over `wisp-ipc`)
 ```
 

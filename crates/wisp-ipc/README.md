@@ -8,5 +8,5 @@ Licensed under **Apache-2.0** so both open-source and proprietary companion appl
 
 - **Endpoint Discovery:** Reads `%APPDATA%\Wisp\daemon.ipc` (`DaemonEndpointFile`) to locate `companion_port`, `token`, `protocol_version`, `app_version`, and `install_flavor`.
 - **Wire Framing:** Length-prefixed (`u32` little-endian, max 2 MiB) UTF-8 JSON envelopes (`CompanionEnvelopeReq` / `CompanionResponse` / `CompanionEvent`).
-- **Sidecar Schema:** `<clip>.wisp.json` (`ClipSidecar`) stores clip summary metadata, audio track info, bookmarks, and flattened capture clock metadata (`clip_start_qpc`, `qpc_freq`, `clip_start_unix_ms`, `fps_nom`, `vfr_drop_flag`, `resolution`).
+- **Sidecar Schema:** `.wisp/sidecars/<clip>.wisp.json` (`ClipSidecar`, with transparent read fallback for legacy root `<clip>.wisp.json`) stores clip summary metadata, audio track info, bookmarks, and flattened capture clock metadata (`clip_start_qpc`, `qpc_freq`, `clip_start_unix_ms`, `fps_nom`, `vfr_drop_flag`, `resolution`).
 - **Extension Manifests:** Companions drop `<id>.json` (`ExtensionManifest`) into `%LOCALAPPDATA%\Wisp\extensions\` with validated absolute executable paths and capability tags (e.g., `"overlay"`, `"clip-review"`).

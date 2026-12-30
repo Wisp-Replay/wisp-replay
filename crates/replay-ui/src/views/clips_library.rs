@@ -1272,8 +1272,7 @@ impl ControlApp {
             }
             match fs::remove_file(&path) {
                 Ok(()) => {
-                    let _ = fs::remove_file(path.with_extension("bookmarks.toml"));
-                    let _ = fs::remove_file(audio_manifest_sidecar_path(&path));
+                    remove_clip_sidecars(&path);
                     self.library_meta.remove_clip(&name);
                     self.save_library_meta();
                     self.clip_textures.remove(&path);

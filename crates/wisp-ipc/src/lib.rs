@@ -34,7 +34,9 @@ pub use protocol::{
 };
 pub use sidecar::{
     ClipAudioTrackMeta, ClipBookmarkMeta, ClipClockMeta, ClipSidecar, ClipSummary,
-    clip_sidecar_path, detect_vfr_drop_flag, read_sidecar, write_sidecar_atomic,
+    SIDECARS_SUBDIR_NAME, WISP_METADATA_DIR_NAME, clip_sidecar_path, detect_vfr_drop_flag,
+    ensure_wisp_metadata_dir, find_clip_sidecar_path, hide_wisp_ancestor_dir,
+    legacy_clip_sidecar_path, mark_directory_hidden_on_windows, read_sidecar, write_sidecar_atomic,
 };
 
 /// Unified error type returned by `wisp-ipc` serialization, validation, and transport helpers.

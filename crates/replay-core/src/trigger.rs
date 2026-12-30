@@ -32,19 +32,19 @@ pub struct ReplayTrigger {
     pub pre_sec: u16,
     /// Seconds to wait after `trigger_qpc_hns` before flushing the GOP ring buffer.
     pub post_sec: u16,
-    /// Optional game name persisted into `.wisp-library.toml` (e.g. `"Valorant"`).
+    /// Optional game name persisted into `.wisp/library.toml` (e.g. `"Valorant"`).
     #[serde(default)]
     pub game: Option<String>,
     /// Optional captured foreground process executable used for automatic game identification.
     #[serde(default)]
     pub game_exe: Option<String>,
-    /// Optional mode label persisted into `.wisp-library.toml` (e.g. `"Deathmatch"`, `"Swiftplay"`).
+    /// Optional mode label persisted into `.wisp/library.toml` (e.g. `"Deathmatch"`, `"Swiftplay"`).
     #[serde(default)]
     pub game_mode: Option<String>,
-    /// Optional human-readable map name persisted into `.wisp-library.toml` (e.g. `"Lotus"`).
+    /// Optional human-readable map name persisted into `.wisp/library.toml` (e.g. `"Lotus"`).
     #[serde(default)]
     pub map_name: Option<String>,
-    /// Optional highlight badges persisted into `.wisp-library.toml` (e.g. `["3K", "KNIFE"]`).
+    /// Optional highlight badges persisted into `.wisp/library.toml` (e.g. `["3K", "KNIFE"]`).
     #[serde(default)]
     pub event_tags: Vec<String>,
     /// Optional exact match UUID for automatic `.vrf` replay linking.

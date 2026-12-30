@@ -16,8 +16,9 @@ use replay_core::routing_matrix::soft_limit_sample;
 use replay_core::{
     AudioTrackCategory, CaptureManifest, ClipAudioTrackInfo, ClipRemixProbe, ClipRemixRequest,
     ClipRemixSummary, EncodedAudioPacket, HNS_PER_SECOND, QpcTimestamp, RemixPlanError,
-    RemixTrackGain, SelectiveRemixRequest, audio_manifest_sidecar_path, unique_derived_clip_path,
-    validate_selective_remix_plan,
+    RemixTrackGain, SelectiveRemixRequest, audio_manifest_sidecar_path,
+    find_audio_manifest_sidecar_path, unique_derived_clip_path, validate_selective_remix_plan,
+    write_bytes_atomic,
 };
 use replay_encode::{NativeAacDecoder, NativeAacEncoder, clamp_aac_bitrate_kbps};
 use replay_mux::{
@@ -36,20 +37,23 @@ const AAC_SEEK_PREROLL_PACKETS: usize = 2;
 /// resetting MDCT state.
 const AAC_FORWARD_SKIP_NO_RESET_FRAMES: usize = 4096;
 
-/// Load optional `<clip>.audio.json` [`CaptureManifest`] sidecar if present beside `clip_path`.
+/// Load optional [`CaptureManifest`] sidecar (`.wisp/audio/<stem>.audio.json`, with legacy
+/// root `<clip>.audio.json` fallback) if present for `clip_path`.
 #[must_use]
 pub fn load_audio_manifest(clip_path: &Path) -> Option<CaptureManifest> {
-    let sidecar = audio_manifest_sidecar_path(clip_path);
+    let sidecar = find_audio_manifest_sidecar_path(clip_path)?;
     let raw = fs::read_to_string(sidecar).ok()?;
     serde_json::from_str::<CaptureManifest>(&raw).ok()
 }
 
-/// Copy `<src>.audio.json` sidecar to `<dst>.audio.json` when trimming a multi-track clip.
+/// Copy a clip's audio manifest sidecar into `dst_clip`'s canonical `.wisp/audio/<stem>.audio.json`
+/// path when trimming a multi-track clip.
 pub fn copy_audio_manifest_sidecar(src_clip: &Path, dst_clip: &Path) {
-    let src_sidecar = audio_manifest_sidecar_path(src_clip);
-    if src_sidecar.is_file() {
+    if let Some(src_sidecar) = find_audio_manifest_sidecar_path(src_clip)
+        && let Ok(bytes) = fs::read(&src_sidecar)
+    {
         let dst_sidecar = audio_manifest_sidecar_path(dst_clip);
-        let _ = fs::copy(src_sidecar, dst_sidecar);
+        let _ = write_bytes_atomic(&dst_sidecar, "tmp", &bytes);
     }
 }
 
@@ -961,9 +965,12 @@ mod tests {
             uncategorized_processes: vec!["soundboard.exe".to_string()],
             ..CaptureManifest::default()
         };
-        fs::write(
-            audio_manifest_sidecar_path(&src),
-            serde_json::to_string_pretty(&manifest).expect("json"),
+        write_bytes_atomic(
+            &audio_manifest_sidecar_path(&src),
+            "tmp",
+            serde_json::to_string_pretty(&manifest)
+                .expect("json")
+                .as_bytes(),
         )
         .expect("write sidecar");
 
@@ -1351,6 +1358,50 @@ mod tests {
             ratio_db(goertzel_rms(sought_steady, 430.0), ref_rms) <= -40.0,
             "muted Game after seek must be silent"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_manifest_sidecar_reads_legacy_root_and_copies_to_canonical_wisp_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("wisp_remix_legacy_manifest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let src = dir.join("old_clip.mp4");
+        let dst = dir.join("old_clip_trim.mp4");
+        fs::write(&src, b"mp4").expect("src mp4");
+        fs::write(&dst, b"mp4").expect("dst mp4");
+
+        let manifest = CaptureManifest {
+            uncategorized_in_desktop: true,
+            uncategorized_processes: vec!["legacy_app.exe".to_string()],
+            ..CaptureManifest::default()
+        };
+        let legacy_path = replay_core::legacy_audio_manifest_sidecar_path(&src);
+        fs::write(
+            &legacy_path,
+            serde_json::to_string_pretty(&manifest).expect("json"),
+        )
+        .expect("write legacy audio manifest");
+
+        let loaded = load_audio_manifest(&src).expect("load legacy manifest");
+        assert!(loaded.uncategorized_in_desktop);
+        assert_eq!(loaded.uncategorized_processes, vec!["legacy_app.exe"]);
+
+        copy_audio_manifest_sidecar(&src, &dst);
+        let dst_canonical = audio_manifest_sidecar_path(&dst);
+        assert!(
+            dst_canonical.is_file(),
+            "copied manifest must land under .wisp/audio/"
+        );
+        assert!(
+            !replay_core::legacy_audio_manifest_sidecar_path(&dst).exists(),
+            "copied manifest must not clutter clips root"
+        );
+        let dst_loaded = load_audio_manifest(&dst).expect("load copied canonical manifest");
+        assert_eq!(dst_loaded.uncategorized_processes, vec!["legacy_app.exe"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

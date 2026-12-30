@@ -6,9 +6,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wisp_ipc::{
     ClipAudioTrackMeta, ClipBookmarkMeta, ClipClockMeta, ClipSidecar, CompanionAction,
     CompanionClient, CompanionEnvelopeReq, CompanionEvent, CompanionRequest, CompanionResponse,
-    DaemonEndpointFile, ExtensionManifest, InstallFlavor, PROTOCOL_VERSION, clip_sidecar_path,
-    constant_time_eq, detect_vfr_drop_flag, discover_extensions, read_json_frame, read_sidecar,
-    write_json_frame, write_sidecar_atomic,
+    DaemonEndpointFile, ExtensionManifest, InstallFlavor, PROTOCOL_VERSION, SIDECARS_SUBDIR_NAME,
+    WISP_METADATA_DIR_NAME, clip_sidecar_path, constant_time_eq, detect_vfr_drop_flag,
+    discover_extensions, find_clip_sidecar_path, legacy_clip_sidecar_path, read_json_frame,
+    read_sidecar, write_json_frame, write_sidecar_atomic,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -58,6 +59,12 @@ fn clip_sidecar_flattens_qpc_clock_metadata_and_roundtrips_atomically() {
     let dir = unique_temp_dir("sidecar");
     let clip_path = dir.join("Wisp_2026-12-27_09-30-00.mp4");
     let sidecar_path = clip_sidecar_path(&clip_path);
+    assert_eq!(
+        sidecar_path,
+        dir.join(WISP_METADATA_DIR_NAME)
+            .join(SIDECARS_SUBDIR_NAME)
+            .join("Wisp_2026-12-27_09-30-00.wisp.json")
+    );
     assert_eq!(
         sidecar_path.file_name().and_then(|s| s.to_str()),
         Some("Wisp_2026-12-27_09-30-00.wisp.json")
@@ -112,6 +119,31 @@ fn clip_sidecar_flattens_qpc_clock_metadata_and_roundtrips_atomically() {
 
     let loaded = read_sidecar(&sidecar_path).expect("read sidecar");
     assert_eq!(loaded, sidecar);
+    assert_eq!(
+        find_clip_sidecar_path(&clip_path),
+        Some(sidecar_path.clone())
+    );
+
+    // Legacy root `<stem>.wisp.json` sidecars remain discoverable via `find_clip_sidecar_path`.
+    let legacy_clip = dir.join("LegacyClip.mp4");
+    let legacy_sidecar = legacy_clip_sidecar_path(&legacy_clip);
+    assert_eq!(legacy_sidecar, dir.join("LegacyClip.wisp.json"));
+    write_sidecar_atomic(&legacy_sidecar, &sidecar).expect("write legacy sidecar");
+    assert_eq!(find_clip_sidecar_path(&legacy_clip), Some(legacy_sidecar));
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        let attrs = std::fs::metadata(dir.join(WISP_METADATA_DIR_NAME))
+            .expect("wisp meta dir metadata")
+            .file_attributes();
+        assert_ne!(
+            attrs & FILE_ATTRIBUTE_HIDDEN,
+            0,
+            ".wisp metadata directory must carry FILE_ATTRIBUTE_HIDDEN on Windows"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

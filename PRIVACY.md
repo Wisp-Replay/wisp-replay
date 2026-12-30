@@ -35,7 +35,7 @@ Network connections from `wisp.exe` occur only in four clearly separated, user-c
 
 ## Local Data
 
-- Recorded clips, screenshots, `<clip>.audio.json` remix manifests, `<clip>.wisp.json` sidecars, configuration (`%APPDATA%\Wisp\config.toml`), and redacted local logs (`%APPDATA%\Wisp\logs\`) remain strictly on your PC.
+- Recorded clips, screenshots, clip metadata in the hidden `<clips_dir>\.wisp\` folder (`library.toml`, bookmarks, `audio/<clip>.audio.json` remix manifests, and `sidecars/<clip>.wisp.json`), configuration (`%APPDATA%\Wisp\config.toml`), and redacted local logs (`%APPDATA%\Wisp\logs\`) remain strictly on your PC.
 - Diagnostics export (*Settings → Diagnostics*) is strictly manual and privacy-filtered before creating a local `.zip` file.
 
 For web account, Closed Beta, and optional cloud service privacy terms, see [https://wispreplay.com/privacy](https://wispreplay.com/privacy).

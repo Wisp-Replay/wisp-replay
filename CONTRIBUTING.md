@@ -24,7 +24,7 @@ To keep maintenance sustainable, pull requests in the following categories are c
 Every bug report and pull request must include real evidence:
 
 - **Windows version + GPU model + driver version** (for capture/encode/UI changes).
-- **Clear reproduction steps** (and an exported `Diagnostics (.zip)` from *Settings → App → Export Diagnostics* for bug reports).
+- **Clear reproduction steps** (and a diagnostics `.zip` from *Settings → Diagnostics → Export zip* or `wisp.exe export-diagnostics` for bug reports). You can also send a scrubbed report straight from *Settings → Diagnostics → Report bug* or the tray menu.
 - **Proof that your change works on Windows** (test output, targeted benchmark, or before/after screenshot/video for UI changes).
 - **Update `CHANGELOG.md`** under `## [Unreleased]` (`### Added`, `### Changed`, or `### Fixed`) for any user-visible change.
 

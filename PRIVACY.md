@@ -4,7 +4,7 @@
 
 ## Network Activity
 
-Network connections from `wisp.exe` occur only in three clearly separated, user-controllable cases:
+Network connections from `wisp.exe` occur only in four clearly separated, user-controllable cases:
 
 1. **First-Party Product Usage Data & Diagnostics (*Settings → App → Privacy and telemetry*):**
    - Choose **Off**, **Minimal** *(default)*, or **Full** in *Settings → App → Privacy and telemetry*, or override telemetry with `DO_NOT_TRACK=1`, `WISP_TELEMETRY_ENABLED=false`, `WISP_TELEMETRY=off|minimal|full`, or `WISP_TELEMETRY_TIER=off|minimal|full` (CI environments such as `CI` and `GITHUB_ACTIONS` default to **Off** automatically).
@@ -26,6 +26,12 @@ Network connections from `wisp.exe` occur only in three clearly separated, user-
    - Only if you explicitly click **Sign in**, `wisp.exe` opens your default browser to `https://app.wispreplay.com/auth/desktop` (RFC 8252 PKCE `S256` loopback sign-in), exchanges the authorization code with `https://api.wispreplay.com/v1`, stores tokens encrypted locally using user-scoped Windows DPAPI (`%LOCALAPPDATA%\Wisp\auth.dpapi`), and checks whether your account has approved access to optional closed-beta companion add-ons.
    - If you click **Install**, `wisp.exe` downloads the SHA-256-verified standalone add-on installer over HTTPS from Cloudflare R2 (`*.r2.cloudflarestorage.com`) and installs it into `%LOCALAPPDATA%\Wisp\` without altering `wisp.exe`.
    - Clicking **Sign out** revokes the session and deletes `%LOCALAPPDATA%\Wisp\auth.dpapi` and `%LOCALAPPDATA%\Wisp\license.token`.
+4. **Manual Bug Reports & Feedback (*Settings → Diagnostics → Report bug / Send feedback*, or Tray → *Report Bug / Send Feedback...*):**
+   - **Strictly manual — zero background traffic and never auto-sent.** After crashes, encoder initialization failures, or clip-save errors, Wisp may show a passive local banner inviting you to review a report; nothing is transmitted unless you explicitly open the dialog, review the payload, and click **Send bug report**.
+   - Works completely **signed-out** (no Wisp account required) and sends one compressed HTTPS `POST` directly to `https://api.wispreplay.com/v1/feedback`.
+   - **Tier 1 — System & error snapshot (included by default, inspectable before sending):** attaches your written description (`actual`, `expected`, optional `workaround` and optional `contact`) plus the `<= 64 KiB` `wisp-scrub-v1` runtime snapshot (app version, Windows build, GPU/driver, available codecs, and recent error code/fingerprint). Video clips, screenshots, audio tracks, Windows usernames, file paths, raw device serials, and your install ID are omitted by default (anonymized install hash is opt-in only).
+   - **Tier 2 — Scrubbed logs & redacted config (opt-in toggle, OFF by default):** only when explicitly enabled, attaches a bounded redacted tail of `wisp.log` / `crash.log` and a scrubbed `config.toml` processed by the same `wisp-scrub-v1` filter as local diagnostics export. Optional log bundles are stored in Cloudflare R2 and expire automatically after **30 days**.
+   - You can inspect or copy the exact JSON payload inside the dialog before sending. Leaving **Telemetry level** set to **Off** and **Automatic update checks** set to **Off** keeps standalone `wisp.exe` 100% offline unless you manually submit a report.
 
 ## Local Data
 

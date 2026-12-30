@@ -772,6 +772,33 @@ impl ControlApp {
                         });
                 }
             }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if icon_sharp_button(
+                    ui,
+                    WispIcon::Flag,
+                    "Report bug / Send feedback",
+                    false,
+                    vec2(198.0, 26.0),
+                )
+                .clicked()
+                {
+                    self.open_feedback_modal(
+                        ui.ctx(),
+                        FeedbackDraftContext {
+                            kind: FeedbackKind::Bug,
+                            category: FeedbackCategory::Other,
+                            trigger_source: FeedbackTriggerSource::ManualSettings,
+                            ..Default::default()
+                        },
+                    );
+                }
+                ui.label(
+                    RichText::new("Manual only, works signed-out, full payload preview before sending.")
+                        .font(FontId::proportional(11.0))
+                        .color(TEXT_LABEL),
+                );
+            });
         });
     }
 
@@ -2492,6 +2519,24 @@ impl ControlApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                if icon_white_primary_button(
+                    ui,
+                    WispIcon::Flag,
+                    "Report bug / Send feedback",
+                    vec2(196.0, 30.0),
+                )
+                .clicked()
+                {
+                    self.open_feedback_modal(
+                        ctx,
+                        FeedbackDraftContext {
+                            kind: FeedbackKind::Bug,
+                            category: FeedbackCategory::Capture,
+                            trigger_source: FeedbackTriggerSource::ManualSettings,
+                            ..Default::default()
+                        },
+                    );
+                }
                 let export_lbl = if self.diag_export_job.is_busy() {
                     "EXPORTING DIAGNOSTICS..."
                 } else {

@@ -134,6 +134,7 @@ pub(crate) enum TrayMenuAction {
     OpenClipsFolder,
     OpenLogsFolder,
     ExportDiagnostics,
+    ReportBug,
     Quit,
 }
 
@@ -301,7 +302,7 @@ pub(crate) struct TrayMenuLayout {
     extensions_hdr_rect: RECT,
     extension_rows: Vec<(TrayMenuAction, RECT)>,
     tools_hdr_rect: RECT,
-    tool_cells: [(TrayMenuAction, RECT); 3],
+    tool_cells: [(TrayMenuAction, RECT); 4],
     footer_rect: RECT,
     live_btn_rect: RECT,
     off_btn_rect: RECT,
@@ -483,7 +484,7 @@ impl TrayMenuLayout {
             y = r.bottom;
         }
 
-        // ── FILES & DIAGNOSTICS 3-column utility grid ───────────────────────────────
+        // ── FILES & DIAGNOSTICS 4-column utility grid ───────────────────────────────
         let tools_hdr_rect = RECT {
             left: inner_l,
             top: y,
@@ -493,8 +494,9 @@ impl TrayMenuLayout {
         y = tools_hdr_rect.bottom;
 
         let util_h = sc(UTILITY_CELL_H);
-        let col1_r = inner_l + inner_w / 3;
-        let col2_r = inner_l + (inner_w * 2) / 3;
+        let col1_r = inner_l + inner_w / 4;
+        let col2_r = inner_l + (inner_w * 2) / 4;
+        let col3_r = inner_l + (inner_w * 3) / 4;
         let tool_cells = [
             (
                 TrayMenuAction::OpenClipsFolder,
@@ -518,6 +520,15 @@ impl TrayMenuLayout {
                 TrayMenuAction::ExportDiagnostics,
                 RECT {
                     left: col2_r,
+                    top: y,
+                    right: col3_r,
+                    bottom: y + util_h,
+                },
+            ),
+            (
+                TrayMenuAction::ReportBug,
+                RECT {
+                    left: col3_r,
                     top: y,
                     right: inner_r,
                     bottom: y + util_h,
@@ -2297,7 +2308,7 @@ fn paint_gdi_layers(
             );
         }
 
-        // ── Band 7: FILES & DIAGNOSTICS 3-Column Utility Grid ────────────────────────
+        // ── Band 7: FILES & DIAGNOSTICS 4-Column Utility Grid ────────────────────────
         paint_section_header(
             dc,
             fonts.section,
@@ -2310,9 +2321,10 @@ fn paint_gdi_layers(
             let hov = focused == Some(action);
             fill_solid(dc, rect, if hov { BG_CELL_HOVER } else { BG_SURFACE });
             let label = match action {
-                TrayMenuAction::OpenClipsFolder => "Clips Folder",
-                TrayMenuAction::OpenLogsFolder => "Logs Folder",
+                TrayMenuAction::OpenClipsFolder => "Clips",
+                TrayMenuAction::OpenLogsFolder => "Logs",
                 TrayMenuAction::ExportDiagnostics => "Export .zip",
+                TrayMenuAction::ReportBug => "Report Bug",
                 _ => "",
             };
             draw_text_line(
@@ -2339,7 +2351,7 @@ fn paint_gdi_layers(
         draw_hline(
             dc,
             layout.tool_cells[0].1.left,
-            layout.tool_cells[2].1.right,
+            layout.tool_cells[3].1.right,
             util_bot - 1,
             BORDER_GRID,
         );
@@ -2876,7 +2888,7 @@ fn paint_sprites_and_dots(
         }
     }
 
-    // 9. 3-Column Utility Grid Rune Icons
+    // 9. 4-Column Utility Grid Rune Icons
     for &(action, rect) in &layout.tool_cells {
         let hov = focused == Some(action);
         let (icon, col) = match action {
@@ -2891,6 +2903,10 @@ fn paint_sprites_and_dots(
             TrayMenuAction::ExportDiagnostics => (
                 WispIcon::Package,
                 if hov { EMERALD } else { TEXT_SECONDARY },
+            ),
+            TrayMenuAction::ReportBug => (
+                WispIcon::Flag,
+                if hov { INDIGO_SOFT } else { TEXT_SECONDARY },
             ),
             _ => continue,
         };

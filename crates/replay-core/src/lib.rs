@@ -8,6 +8,7 @@ pub mod adapter;
 pub mod audio_routing;
 pub mod config;
 pub mod control;
+pub mod feedback;
 pub mod game;
 pub mod h264;
 pub mod library;
@@ -64,6 +65,18 @@ pub use control::{
     MAINTENANCE_PREPARE_LEASE_TTL, MaintenanceShutdownResponse, RuntimeBackendCapabilities,
     RuntimePerformanceCounters, RuntimeTelemetryCounters, SavedClipInfo, SavedScreenshotInfo,
     ToastAction, ToastMessage, ToastTone, UiWakeFn, resolve_diag_scenario_id, sanitize_scenario_id,
+};
+pub use feedback::{
+    FEEDBACK_ACTUAL_MAX_CHARS, FEEDBACK_ACTUAL_MIN_CHARS, FEEDBACK_CONTACT_MAX_CHARS,
+    FEEDBACK_DEDUPE_WINDOW_SECS, FEEDBACK_ERROR_CODE_MAX_CHARS, FEEDBACK_EXPECTED_MAX_CHARS,
+    FEEDBACK_MAX_CONFIG_TOML_BYTES, FEEDBACK_MAX_CRASH_LOG_BYTES, FEEDBACK_MAX_LOG_TAIL_BYTES,
+    FEEDBACK_MAX_REQUEST_BYTES, FEEDBACK_MAX_SNAPSHOT_BYTES, FEEDBACK_MIN_SUBMIT_INTERVAL_SECS,
+    FEEDBACK_REDACTION_MARKER, FEEDBACK_SCHEMA_VERSION, FEEDBACK_SUBSYSTEM_MAX_CHARS,
+    FEEDBACK_WORKAROUND_MAX_CHARS, FeedbackAppMetadataV1, FeedbackAttachmentBundleV1,
+    FeedbackCategory, FeedbackDraftContext, FeedbackDraftInput, FeedbackKind,
+    FeedbackPreviewSummary, FeedbackReportSubmitResponseV1, FeedbackReportSubmitV1,
+    FeedbackTriggerSource, build_feedback_cluster_key, clamp_trimmed_chars,
+    normalize_cluster_segment, sanitize_error_code, sanitize_subsystem, validate_feedback_draft,
 };
 pub use game::{detect_game_from_executable, detect_game_from_text, well_known_game_names};
 pub use h264::{

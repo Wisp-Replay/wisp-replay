@@ -576,6 +576,7 @@ fn dispatch_tray_menu_action(hwnd: HWND, action: TrayMenuAction) {
             open_in_windows_shell(&dir);
         }
         TrayMenuAction::ExportDiagnostics => (state.callbacks.on_export_diagnostics)(),
+        TrayMenuAction::ReportBug => (state.callbacks.on_open_app_window)("feedback"),
         TrayMenuAction::Quit => {
             trigger_daemon_quit_from_window(
                 hwnd,

@@ -1,8 +1,8 @@
 //! Unified Rune Icons + stroke-matched custom icon renderer for Wisp.
 //!
-//! All 64 icons (61 official Rune Icons + 3 custom stroke-matched icons:
+//! All 74 icons (71 official Rune Icons + 3 custom stroke-matched icons:
 //! `Skull`, `Crosshair`, `Maximize`) share a single pre-baked 8-bit grayscale
-//! alpha-mask sprite atlas (`assets/runeicons_atlas.png`, ~14 KB, 0 runtime SVG
+//! alpha-mask sprite atlas (`assets/runeicons_atlas.png`, ~17 KB, 0 runtime SVG
 //! parsing cost, 1 GPU texture).
 //!
 //! Because the atlas stores a pure monochrome alpha mask, any icon can be tinted
@@ -26,12 +26,12 @@ const ATLAS_PNG_BYTES: &[u8] = include_bytes!("../assets/runeicons_atlas.png");
 const WISP_LOGO_PNG_BYTES: &[u8] = include_bytes!("../assets/wisp_logo.png");
 
 const ATLAS_COLS: u32 = 8;
-const ATLAS_ROWS: u32 = 8;
+const ATLAS_ROWS: u32 = 10;
 const CELL_INNER: u32 = 48;
 const CELL_PAD: u32 = 2;
 const CELL_STRIDE: u32 = CELL_INNER + 2 * CELL_PAD; // 52 px
 const ATLAS_W: u32 = ATLAS_COLS * CELL_STRIDE; // 416 px
-const ATLAS_H: u32 = ATLAS_ROWS * CELL_STRIDE; // 416 px
+const ATLAS_H: u32 = ATLAS_ROWS * CELL_STRIDE; // 520 px
 const GAME_ATLAS_PNG_BYTES: &[u8] = include_bytes!("../assets/game_logo_atlas.png");
 const GAME_ATLAS_COLS: u32 = 8;
 const GAME_ATLAS_CELL: u32 = 64;
@@ -114,6 +114,18 @@ pub enum WispIcon {
     Download = 61,
     LogOut = 62,
     Package = 63,
+    // Row 8: In-App Bug Report, Privacy & Inspection
+    Flag = 64,
+    Send = 65,
+    Copy = 66,
+    Paperclip = 67,
+    MessageSquareText = 68,
+    Fingerprint = 69,
+    Braces = 70,
+    ServerCog = 71,
+    // Row 9: Feedback Alerts & Preview
+    CircleAlert = 72,
+    Eye = 73,
 }
 
 impl WispIcon {
@@ -183,6 +195,16 @@ impl WispIcon {
         Self::Download,
         Self::LogOut,
         Self::Package,
+        Self::Flag,
+        Self::Send,
+        Self::Copy,
+        Self::Paperclip,
+        Self::MessageSquareText,
+        Self::Fingerprint,
+        Self::Braces,
+        Self::ServerCog,
+        Self::CircleAlert,
+        Self::Eye,
     ];
 
     /// Normalized UV rectangle in the sprite atlas, strictly inset past the 2px safety gutter.
@@ -569,6 +591,29 @@ pub fn icon_sharp_button(
     };
     icon_button_styled(
         ui, icon, 12.5, label, 10.0, ic, txt, bg, bg_h, bd, bd_h, min_size,
+    )
+}
+
+/// High-contrast white primary action button matching Obsidian Grid sharp geometric controls.
+pub fn icon_white_primary_button(
+    ui: &mut Ui,
+    icon: WispIcon,
+    label: &str,
+    min_size: Vec2,
+) -> Response {
+    icon_button_styled(
+        ui,
+        icon,
+        12.5,
+        label,
+        10.5,
+        Color32::from_rgb(0x07, 0x07, 0x0A),
+        Color32::from_rgb(0x07, 0x07, 0x0A),
+        Color32::from_rgb(0xF4, 0xF5, 0xF8),
+        Color32::from_rgb(0xE2, 0xE6, 0xF0),
+        Color32::from_rgb(0xF4, 0xF5, 0xF8),
+        Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        min_size,
     )
 }
 

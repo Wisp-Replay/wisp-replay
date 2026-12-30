@@ -774,14 +774,8 @@ impl ControlApp {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if icon_sharp_button(
-                    ui,
-                    WispIcon::Flag,
-                    "Report bug",
-                    false,
-                    vec2(114.0, 26.0),
-                )
-                .clicked()
+                if icon_sharp_button(ui, WispIcon::Flag, "Report bug", false, vec2(114.0, 26.0))
+                    .clicked()
                 {
                     self.open_feedback_modal(
                         ui.ctx(),
@@ -794,9 +788,11 @@ impl ControlApp {
                     );
                 }
                 ui.label(
-                    RichText::new("Manual only, works signed-out, full payload preview before sending.")
-                        .font(FontId::proportional(11.0))
-                        .color(TEXT_LABEL),
+                    RichText::new(
+                        "Manual only, works signed-out, full payload preview before sending.",
+                    )
+                    .font(FontId::proportional(11.0))
+                    .color(TEXT_LABEL),
                 );
             });
         });
@@ -2521,12 +2517,21 @@ impl ControlApp {
                             )
                             .clicked()
                             {
+                                let last_err = status
+                                    .last_error
+                                    .as_deref()
+                                    .map(sanitize_ui_diagnostic_text)
+                                    .filter(|s| !s.is_empty());
                                 self.open_feedback_modal(
                                     ctx,
                                     FeedbackDraftContext {
                                         kind: FeedbackKind::Bug,
                                         category: FeedbackCategory::Capture,
                                         trigger_source: FeedbackTriggerSource::ManualSettings,
+                                        banner_headline: last_err
+                                            .as_ref()
+                                            .map(|e| format!("Recent engine error: {e}")),
+                                        actual_hint: last_err,
                                         ..Default::default()
                                     },
                                 );

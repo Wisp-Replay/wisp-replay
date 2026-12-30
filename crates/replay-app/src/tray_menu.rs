@@ -547,7 +547,7 @@ impl TrayMenuLayout {
         y = footer_rect.bottom + inset;
 
         // Build ordered interactive hit-list (matching visual top-to-bottom keyboard traversal).
-        let mut hits = Vec::with_capacity(20);
+        let mut hits = Vec::with_capacity(21);
         hits.push(HitItem {
             action: TrayMenuAction::StartReplay,
             rect: live_btn_rect,
@@ -3026,13 +3026,19 @@ mod tests {
         });
 
         let layout = TrayMenuLayout::compute(&snap, 1.0);
-        assert_eq!(layout.hits.len(), 20);
+        assert_eq!(layout.hits.len(), 21);
+        assert!(
+            layout
+                .hits
+                .iter()
+                .any(|item| item.action == TrayMenuAction::ReportBug)
+        );
 
         // Without extensions installed, extension overlay & review rows collapse cleanly.
         let mut no_ext = snap.clone();
         no_ext.extensions = TrayExtensionInfo::default();
         let compact_layout = TrayMenuLayout::compute(&no_ext, 1.0);
-        assert_eq!(compact_layout.hits.len(), 17);
+        assert_eq!(compact_layout.hits.len(), 18);
 
         for item in &layout.hits {
             let cx = (item.rect.left + item.rect.right) / 2;

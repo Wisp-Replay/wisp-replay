@@ -178,24 +178,27 @@ impl ControlApp {
     pub(crate) fn sync_passive_feedback_banner(&mut self, status: &EngineStatus) {
         if let EngineState::Error(ref msg) = status.state {
             let lower = msg.to_ascii_lowercase();
-            let (category, error_code, subsystem, trigger_source) =
-                if lower.contains("nvenc") || lower.contains("encod") || lower.contains("amf") || lower.contains("mft") {
-                    (
-                        FeedbackCategory::Encoder,
-                        "ENCODER_INIT_FAILED",
-                        (!status.runtime_telemetry.backend.encoder_backend.is_empty())
-                            .then(|| status.runtime_telemetry.backend.encoder_backend.clone())
-                            .or_else(|| Some("encoder".into())),
-                        FeedbackTriggerSource::EncoderErrorBanner,
-                    )
-                } else {
-                    (
-                        FeedbackCategory::Capture,
-                        "ENGINE_CAPTURE_ERROR",
-                        Some("capture".into()),
-                        FeedbackTriggerSource::EncoderErrorBanner,
-                    )
-                };
+            let (category, error_code, subsystem, trigger_source) = if lower.contains("nvenc")
+                || lower.contains("encod")
+                || lower.contains("amf")
+                || lower.contains("mft")
+            {
+                (
+                    FeedbackCategory::Encoder,
+                    "ENCODER_INIT_FAILED",
+                    (!status.runtime_telemetry.backend.encoder_backend.is_empty())
+                        .then(|| status.runtime_telemetry.backend.encoder_backend.clone())
+                        .or_else(|| Some("encoder".into())),
+                    FeedbackTriggerSource::EncoderErrorBanner,
+                )
+            } else {
+                (
+                    FeedbackCategory::Capture,
+                    "ENGINE_CAPTURE_ERROR",
+                    Some("capture".into()),
+                    FeedbackTriggerSource::EncoderErrorBanner,
+                )
+            };
             let trimmed: String = msg.trim().chars().take(180).collect();
             self.offer_passive_feedback_banner(
                 format!("engine_err:{error_code}:{trimmed}"),
@@ -216,7 +219,11 @@ impl ControlApp {
     }
 
     /// Render the passive, dismissible error/crash prompt banner above workspace content.
-    pub(crate) fn render_passive_feedback_banner(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    pub(crate) fn render_passive_feedback_banner(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+    ) {
         let Some(banner) = self.passive_feedback_banner.clone() else {
             return;
         };
@@ -416,10 +423,7 @@ impl ControlApp {
 
         let modal_w = (sr.width() - 48.0).clamp(640.0, 960.0);
         let modal_h = (sr.height() - 44.0).clamp(480.0, 690.0);
-        let modal_pos = pos2(
-            sr.center().x - modal_w * 0.5,
-            sr.center().y - modal_h * 0.5,
-        );
+        let modal_pos = pos2(sr.center().x - modal_w * 0.5, sr.center().y - modal_h * 0.5);
 
         egui::Area::new(egui::Id::new("wisp_feedback_modal_panel"))
             .order(egui::Order::Foreground)

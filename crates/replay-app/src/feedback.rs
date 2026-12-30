@@ -139,8 +139,8 @@ impl FeedbackClient {
         input: &FeedbackDraftInput,
     ) -> FeedbackPreviewSummary {
         let built = self.assemble_payload(status, cfg, scenario_id, input, true);
-        let payload_json = serde_json::to_string_pretty(&built.payload)
-            .unwrap_or_else(|_| "{}".to_string());
+        let payload_json =
+            serde_json::to_string_pretty(&built.payload).unwrap_or_else(|_| "{}".to_string());
         let total_bytes = serde_json::to_vec(&built.payload)
             .map(|v| v.len())
             .unwrap_or(payload_json.len());
@@ -227,10 +227,7 @@ impl FeedbackClient {
         if age.as_secs() > CRASH_PROMPT_MAX_AGE_SECS {
             return None;
         }
-        let mtime_secs = modified
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let mtime_secs = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
         if self.last_dismissed_crash_mtime() == Some(mtime_secs) {
             return None;
         }
@@ -347,8 +344,8 @@ impl FeedbackClient {
         // Tier 1: reuse exact `wisp-scrub-v1` <= 64 KiB runtime diagnostics snapshot.
         let snapshot_str = build_runtime_telemetry_json(status, cfg, scenario_id);
         let snapshot_bytes = snapshot_str.len().min(FEEDBACK_MAX_SNAPSHOT_BYTES);
-        let snapshot_value: serde_json::Value = serde_json::from_str(&snapshot_str)
-            .unwrap_or_else(|_| {
+        let snapshot_value: serde_json::Value =
+            serde_json::from_str(&snapshot_str).unwrap_or_else(|_| {
                 serde_json::json!({
                     "schema_version": diagnostics::RUNTIME_TELEMETRY_SCHEMA_VERSION,
                     "redaction_marker": FEEDBACK_REDACTION_MARKER,
@@ -402,8 +399,14 @@ impl FeedbackClient {
             &scrub_sensitive_text(&input.actual),
             FEEDBACK_ACTUAL_MAX_CHARS,
         );
-        let expected = non_empty_clamped(&input.expected, FEEDBACK_EXPECTED_MAX_CHARS);
-        let workaround = non_empty_clamped(&input.workaround, FEEDBACK_WORKAROUND_MAX_CHARS);
+        let expected = non_empty_clamped(
+            &scrub_sensitive_text(&input.expected),
+            FEEDBACK_EXPECTED_MAX_CHARS,
+        );
+        let workaround = non_empty_clamped(
+            &scrub_sensitive_text(&input.workaround),
+            FEEDBACK_WORKAROUND_MAX_CHARS,
+        );
         let contact = non_empty_clamped(&input.contact, FEEDBACK_CONTACT_MAX_CHARS);
 
         let error_code = sanitize_error_code(input.error_code.as_deref());
@@ -528,25 +531,26 @@ fn extract_app_metadata(
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
 
-    let encoder_backend = (!status.runtime_telemetry.backend.encoder_backend.is_empty()).then(|| {
-        let lower = status
-            .runtime_telemetry
-            .backend
-            .encoder_backend
-            .to_ascii_lowercase();
-        if lower.contains("nvenc") || lower.contains("nvidia") {
-            "nvenc"
-        } else if lower.contains("amf") || lower.contains("amd") {
-            "amf"
-        } else if lower.contains("qsv") || lower.contains("intel") {
-            "qsv"
-        } else if lower.contains("software") || lower.contains("openh264") {
-            "software"
-        } else {
-            "unknown"
-        }
-        .to_string()
-    });
+    let encoder_backend =
+        (!status.runtime_telemetry.backend.encoder_backend.is_empty()).then(|| {
+            let lower = status
+                .runtime_telemetry
+                .backend
+                .encoder_backend
+                .to_ascii_lowercase();
+            if lower.contains("nvenc") || lower.contains("nvidia") {
+                "nvenc"
+            } else if lower.contains("amf") || lower.contains("amd") {
+                "amf"
+            } else if lower.contains("qsv") || lower.contains("intel") {
+                "qsv"
+            } else if lower.contains("software") || lower.contains("openh264") {
+                "software"
+            } else {
+                "unknown"
+            }
+            .to_string()
+        });
 
     let video_codec = Some(
         match cfg.replay.codec {
@@ -621,13 +625,7 @@ fn sha256_hex(input: &str) -> String {
 fn random_uuid_v4() -> String {
     let mut bytes = [0u8; 16];
     // SAFETY: Standard Win32 CSPRNG fill into stack buffer.
-    let status = unsafe {
-        BCryptGenRandom(
-            None,
-            &mut bytes,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
+    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
     if status.is_err() {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -670,9 +668,7 @@ fn parse_endpoint_url(
 ) -> Result<(bool, String, u16, String), String> {
     let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
-    } else if allow_loopback_http
-        && let Some(r) = url.strip_prefix("http://")
-    {
+    } else if allow_loopback_http && let Some(r) = url.strip_prefix("http://") {
         (false, r)
     } else {
         return Err("Feedback endpoint must use HTTPS.".into());
@@ -875,7 +871,9 @@ fn post_feedback_report(
             });
         match (status_code, server_msg) {
             (429, Some(msg)) => Err(format!("Rate limited: {msg}")),
-            (429, None) => Err("Too many reports sent recently. Please retry in a few minutes.".into()),
+            (429, None) => {
+                Err("Too many reports sent recently. Please retry in a few minutes.".into())
+            }
             (_, Some(msg)) => Err(format!("Server error ({status_code}): {msg}")),
             (_, None) => Err(format!("Server returned HTTP {status_code}.")),
         }
@@ -891,10 +889,8 @@ mod tests {
     use std::thread;
 
     fn make_temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "wisp-feedback-test-{name}-{}",
-            random_uuid_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wisp-feedback-test-{name}-{}", random_uuid_v4()));
         let _ = fs::create_dir_all(&dir);
         dir
     }
@@ -909,8 +905,11 @@ mod tests {
             "2026-12-30 INFO user=C:\\Users\\Alice\\Videos\\secret.mp4 Authorization: Bearer tok_secret_123456\n",
         )
         .unwrap();
-        fs::write(dir.join(TELEMETRY_ID_FILENAME), "01234567-89ab-4cde-8f01-23456789abcd")
-            .unwrap();
+        fs::write(
+            dir.join(TELEMETRY_ID_FILENAME),
+            "01234567-89ab-4cde-8f01-23456789abcd",
+        )
+        .unwrap();
 
         let client = FeedbackClient::new_for_test(None, false, dir.clone(), log_path, crash_path);
         let status = EngineStatus::default();
@@ -1044,7 +1043,9 @@ mod tests {
             }
             let gz_body = &raw[header_end..header_end + content_len];
             let mut decoded = String::new();
-            GzDecoder::new(gz_body).read_to_string(&mut decoded).unwrap();
+            GzDecoder::new(gz_body)
+                .read_to_string(&mut decoded)
+                .unwrap();
             let parsed: FeedbackReportSubmitV1 = serde_json::from_str(&decoded).unwrap();
             assert_eq!(parsed.schema_version, FEEDBACK_SCHEMA_VERSION);
             assert_eq!(parsed.category, FeedbackCategory::Encoder);

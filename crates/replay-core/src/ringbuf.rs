@@ -796,18 +796,50 @@ impl AudioRingBuffer {
         self.evict_old_packets();
     }
 
-    /// Snapshot all audio packets overlapping `[start_qpc_hns, end_qpc_hns]`.
+    /// Snapshot all audio packets overlapping `[start_qpc_hns, end_qpc_hns]` in `O(log N + K)`
+    /// time using binary search over the non-decreasing `pts_hns` invariant enforced by [`Self::push`].
     #[must_use]
     pub fn snapshot_range(
         &self,
         start_qpc_hns: QpcTimestamp,
         end_qpc_hns: QpcTimestamp,
     ) -> Vec<EncodedAudioPacket> {
-        self.packets
-            .iter()
-            .filter(|p| p.pts_hns >= start_qpc_hns && p.pts_hns <= end_qpc_hns)
-            .cloned()
-            .collect()
+        if self.packets.is_empty() || start_qpc_hns > end_qpc_hns {
+            return Vec::new();
+        }
+        let (Some(first), Some(last)) = (self.packets.front(), self.packets.back()) else {
+            return Vec::new();
+        };
+        if end_qpc_hns < first.pts_hns || start_qpc_hns > last.pts_hns {
+            return Vec::new();
+        }
+
+        let start_idx = if start_qpc_hns <= first.pts_hns {
+            0
+        } else {
+            self.packets.partition_point(|p| p.pts_hns < start_qpc_hns)
+        };
+        let end_idx = if end_qpc_hns >= last.pts_hns {
+            self.packets.len()
+        } else {
+            self.packets.partition_point(|p| p.pts_hns <= end_qpc_hns)
+        };
+        if start_idx >= end_idx {
+            return Vec::new();
+        }
+
+        let mut out = Vec::with_capacity(end_idx - start_idx);
+        let (front, back) = self.packets.as_slices();
+        let front_len = front.len();
+        if end_idx <= front_len {
+            out.extend_from_slice(&front[start_idx..end_idx]);
+        } else if start_idx >= front_len {
+            out.extend_from_slice(&back[start_idx - front_len..end_idx - front_len]);
+        } else {
+            out.extend_from_slice(&front[start_idx..]);
+            out.extend_from_slice(&back[..end_idx - front_len]);
+        }
+        out
     }
 
     pub fn clear(&mut self) {
@@ -1130,6 +1162,87 @@ mod tests {
             });
         }
         assert!(ring.total_bytes() <= cap);
+    }
+
+    #[test]
+    fn audio_ring_snapshot_range_binary_search_matches_linear_scan_across_edges_and_wrap() {
+        let mut ring = AudioRingBuffer::new(10, 512 * 1024);
+
+        // Empty ring returns empty.
+        assert!(
+            ring.snapshot_range(QpcTimestamp::from_hns(0), QpcTimestamp::from_hns(100))
+                .is_empty()
+        );
+
+        // Force `VecDeque` wrap-around by pushing + evicting past retention window.
+        for i in 0..120_i64 {
+            ring.push(EncodedAudioPacket {
+                pts_hns: QpcTimestamp::from_hns(i * HNS_PER_SECOND / 2),
+                duration_hns: 213_333,
+                data: Arc::from(vec![(i & 0xFF) as u8; 32]),
+            });
+        }
+        // Append duplicate equal timestamps and a backward timestamp (must be rejected).
+        let last_ts = ring.packets.back().unwrap().pts_hns.as_hns();
+        for tag in [0xE1_u8, 0xE2, 0xE3] {
+            ring.push(EncodedAudioPacket {
+                pts_hns: QpcTimestamp::from_hns(last_ts + 500_000),
+                duration_hns: 213_333,
+                data: Arc::from(vec![tag; 32]),
+            });
+        }
+        ring.push(EncodedAudioPacket {
+            pts_hns: QpcTimestamp::from_hns(last_ts),
+            duration_hns: 213_333,
+            data: Arc::from(vec![0xFF; 32]),
+        });
+        ring.push(EncodedAudioPacket {
+            pts_hns: QpcTimestamp::from_hns(last_ts + 2_000_000),
+            duration_hns: 213_333,
+            data: Arc::from(vec![0xF0; 32]),
+        });
+
+        let first_ts = ring.packets.front().unwrap().pts_hns.as_hns();
+        let end_ts = ring.packets.back().unwrap().pts_hns.as_hns();
+        let dup_ts = last_ts + 500_000;
+
+        let queries = [
+            // Out-of-range before & after
+            (0, first_ts - 1),
+            (end_ts + 1, end_ts + 1_000_000),
+            // Inverted range
+            (end_ts, first_ts),
+            // Exact single-point hits on first, last, and duplicates
+            (first_ts, first_ts),
+            (end_ts, end_ts),
+            (dup_ts, dup_ts),
+            // Interior gap with 0 hits
+            (dup_ts + 1, end_ts - 1),
+            // Exact full span and wider-than-ring span
+            (first_ts, end_ts),
+            (first_ts - 1_000_000, end_ts + 1_000_000),
+            // Partial spans straddling duplicates and ring wrap boundary
+            (first_ts + 1_000_000, dup_ts),
+            (dup_ts, end_ts),
+            (first_ts + 2_000_000, dup_ts - 1),
+        ];
+
+        for (s, e) in queries {
+            let start = QpcTimestamp::from_hns(s);
+            let end = QpcTimestamp::from_hns(e);
+            let got = ring.snapshot_range(start, end);
+            let expected: Vec<EncodedAudioPacket> = ring
+                .packets
+                .iter()
+                .filter(|p| p.pts_hns >= start && p.pts_hns <= end)
+                .cloned()
+                .collect();
+            assert_eq!(got.len(), expected.len(), "length mismatch for [{s}, {e}]");
+            for (g, ex) in got.iter().zip(expected.iter()) {
+                assert_eq!(g.pts_hns, ex.pts_hns);
+                assert_eq!(g.data.as_ref(), ex.data.as_ref());
+            }
+        }
     }
 
     #[test]

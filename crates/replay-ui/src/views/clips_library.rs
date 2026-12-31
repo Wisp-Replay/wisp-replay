@@ -746,15 +746,23 @@ impl ControlApp {
             return;
         }
 
-        let all_folders = self.library_meta.folders.clone();
-        let active_playing_path = self.active_preview.as_ref().map(|p| p.path.clone());
-        let discord_busy_card: Option<(PathBuf, u32)> = self.discord_share_job.as_ref().map(|j| {
+        let all_folders = self.library_meta.folders.as_slice();
+        let has_folders = !all_folders.is_empty();
+        let active_playing_path = self.active_preview.as_ref().map(|p| p.path.as_path());
+        let discord_busy_card: Option<(&Path, u32)> = self.discord_share_job.as_ref().map(|j| {
             (
-                j.clip_path.clone(),
+                j.clip_path.as_path(),
                 j.progress_pct.load(Ordering::Relaxed).min(100),
             )
         });
         let mut visible_thumb_paths: Vec<PathBuf> = Vec::new();
+        let ppp_hundredths = (ui.ctx().pixels_per_point() * 100.0).round().max(50.0) as u32;
+        let cached_clip_row_stride = self.measured_clip_row_stride;
+        let cached_group_hdr_stride = self.measured_group_header_stride;
+        let mut measured_row_update: Option<(u32, bool, u32, f32)> = None;
+        let mut measured_hdr_update: Option<(u32, bool, u32, f32)> = None;
+        let mut request_row_realign = false;
+        let mut request_hdr_realign = false;
 
         egui::ScrollArea::vertical()
                 .id_salt("library_clips_scroll")
@@ -770,386 +778,522 @@ impl ControlApp {
                     };
                     let gap = 12.0_f32;
                     let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(170.0);
-                    let est_card_h = (card_w * 9.0 / 16.0).round() + 104.0;
+                    let card_w_tenths = (card_w * 10.0).round() as u32;
+                    let avail_w_tenths = (avail_w * 10.0).round() as u32;
+                    let item_sp_y = ui.spacing().item_spacing.y;
+                    let row_stride = match cached_clip_row_stride {
+                        Some((w_t, hf, ppp_h, s))
+                            if w_t == card_w_tenths && hf == has_folders && ppp_h == ppp_hundredths =>
+                        {
+                            s
+                        }
+                        _ => estimated_clip_row_stride(card_w, has_folders, item_sp_y),
+                    };
+                    let header_stride = match cached_group_hdr_stride {
+                        Some((w_t, cr, ppp_h, s))
+                            if w_t == avail_w_tenths && cr == compact_rail && ppp_h == ppp_hundredths =>
+                        {
+                            s
+                        }
+                        _ => estimated_group_header_stride(item_sp_y),
+                    };
+                    let clip_rect = ui.clip_rect();
+                    let row_overscan = row_stride.max(140.0);
 
-                    let mut render_card_grid = |ui: &mut egui::Ui, slice: &[ClipEntry]| {
-                        for row in slice.chunks(cols) {
+                    let mut render_card_grid = |ui: &mut egui::Ui,
+                                                slice: &[ClipEntry],
+                                                grid_salt: &str| {
+                        let total_rows = slice.len().div_ceil(cols);
+                        if total_rows == 0 {
+                            return;
+                        }
+                        let grid_top_y = ui.cursor().min.y;
+                        let vis_rows = virtual_visible_row_range(
+                            grid_top_y,
+                            total_rows,
+                            row_stride,
+                            clip_rect,
+                            row_overscan,
+                        );
+                        if vis_rows.is_empty() {
+                            allocate_virtual_spacer(ui, avail_w, total_rows as f32 * row_stride);
+                            return;
+                        }
+                        if vis_rows.start > 0 {
+                            allocate_virtual_spacer(
+                                ui,
+                                avail_w,
+                                vis_rows.start as f32 * row_stride,
+                            );
+                        }
+                        for row_idx in vis_rows.clone() {
+                            let start = row_idx * cols;
+                            let row = &slice[start..(start + cols).min(slice.len())];
+                            let y_before = ui.cursor().min.y;
                             let row_rect = Rect::from_min_size(
-                                ui.cursor().min,
-                                vec2(avail_w, est_card_h),
+                                pos2(ui.cursor().min.x, y_before),
+                                vec2(avail_w, row_stride),
                             );
                             let row_visible = ui.is_rect_visible(row_rect.expand(140.0));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for clip in row {
-                                    if row_visible {
-                                        visible_thumb_paths.push(clip.path.clone());
+                            ui.push_id(("clip_grid", grid_salt, row_idx), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for clip in row {
+                                        if row_visible {
+                                            visible_thumb_paths.push(clip.path.clone());
+                                        }
+                                        let tex = self
+                                            .clip_textures
+                                            .get(&clip.path)
+                                            .and_then(|opt| opt.as_ref());
+                                        let confirming =
+                                            self.confirm_delete_clip.as_ref() == Some(&clip.path);
+                                        let is_trimming = self
+                                            .trim_modal
+                                            .as_ref()
+                                            .is_some_and(|t| t.path == clip.path);
+                                        let is_playing_clip =
+                                            active_playing_path == Some(clip.path.as_path());
+                                        let is_selected = self.selected_clips.contains(&clip.path);
+                                        let is_fav = self.library_meta.is_favourite(&clip.name);
+                                        let clip_meta = self.library_meta.clip_meta(&clip.name);
+                                        let current_folder_id =
+                                            self.library_meta.folder_id_for_clip(&clip.name);
+                                        let card_discord_pct = discord_busy_card
+                                            .and_then(|(p, pct)| (p == clip.path.as_path()).then_some(pct));
+                                        match render_clip_thumbnail_card(
+                                            ui,
+                                            clip,
+                                            tex,
+                                            card_w,
+                                            confirming,
+                                            is_trimming,
+                                            is_playing_clip,
+                                            is_selected,
+                                            is_fav,
+                                            clip_meta,
+                                            current_folder_id,
+                                            all_folders,
+                                            card_discord_pct,
+                                        ) {
+                                            ClipCardAction::None => {}
+                                            ClipCardAction::Play => {
+                                                open_play = Some((
+                                                    clip.path.clone(),
+                                                    clip.name.clone(),
+                                                    clip.bookmarks.clone(),
+                                                ));
+                                            }
+                                            ClipCardAction::ExternalPlay => {
+                                                open_external_play = Some(clip.path.clone());
+                                            }
+                                            ClipCardAction::Trim => {
+                                                open_trim = Some((
+                                                    clip.path.clone(),
+                                                    clip.name.clone(),
+                                                    clip.bookmarks.clone(),
+                                                ));
+                                            }
+                                            ClipCardAction::CopyForDiscord => {
+                                                copy_for_discord = Some(clip.path.clone());
+                                            }
+                                            ClipCardAction::CancelDiscordShare => {
+                                                cancel_discord_card = true;
+                                            }
+                                            ClipCardAction::ToggleFavourite => {
+                                                toggle_fav = Some(clip.name.clone());
+                                            }
+                                            ClipCardAction::ToggleSelect => {
+                                                toggle_select = Some(clip.path.clone());
+                                            }
+                                            ClipCardAction::AssignFolder(fid) => {
+                                                assign_folder = Some((clip.name.clone(), fid));
+                                            }
+                                            ClipCardAction::Folder => open_folder = true,
+                                            ClipCardAction::RequestDelete => {
+                                                req_delete = Some(clip.path.clone());
+                                            }
+                                            ClipCardAction::ConfirmDelete => {
+                                                do_delete =
+                                                    Some((clip.path.clone(), clip.name.clone()));
+                                            }
+                                            ClipCardAction::CancelDelete => cancel_delete = true,
+                                        }
                                     }
-                                    let tex = self
-                                        .clip_textures
-                                        .get(&clip.path)
-                                        .and_then(|opt| opt.as_ref());
-                                    let confirming =
-                                        self.confirm_delete_clip.as_ref() == Some(&clip.path);
-                                    let is_trimming = self
-                                        .trim_modal
-                                        .as_ref()
-                                        .is_some_and(|t| t.path == clip.path);
-                                    let is_playing_clip =
-                                        active_playing_path.as_ref() == Some(&clip.path);
-                                    let is_selected = self.selected_clips.contains(&clip.path);
-                                    let is_fav = self.library_meta.is_favourite(&clip.name);
-                                    let clip_meta = self.library_meta.clip_meta(&clip.name);
-                                    let current_folder_id =
-                                        self.library_meta.folder_id_for_clip(&clip.name);
-                                    let card_discord_pct = discord_busy_card
-                                        .as_ref()
-                                        .and_then(|(p, pct)| (*p == clip.path).then_some(*pct));
-                                    match render_clip_thumbnail_card(
-                                        ui,
-                                        clip,
-                                        tex,
-                                        card_w,
-                                        confirming,
-                                        is_trimming,
-                                        is_playing_clip,
-                                        is_selected,
-                                        is_fav,
-                                        clip_meta,
-                                        current_folder_id,
-                                        &all_folders,
-                                        card_discord_pct,
-                                    ) {
-                                        ClipCardAction::None => {}
-                                        ClipCardAction::Play => {
-                                            open_play = Some((
-                                                clip.path.clone(),
-                                                clip.name.clone(),
-                                                clip.bookmarks.clone(),
-                                            ));
-                                        }
-                                        ClipCardAction::ExternalPlay => {
-                                            open_external_play = Some(clip.path.clone());
-                                        }
-                                        ClipCardAction::Trim => {
-                                            open_trim = Some((
-                                                clip.path.clone(),
-                                                clip.name.clone(),
-                                                clip.bookmarks.clone(),
-                                            ));
-                                        }
-                                        ClipCardAction::CopyForDiscord => {
-                                            copy_for_discord = Some(clip.path.clone());
-                                        }
-                                        ClipCardAction::CancelDiscordShare => {
-                                            cancel_discord_card = true;
-                                        }
-                                        ClipCardAction::ToggleFavourite => {
-                                            toggle_fav = Some(clip.name.clone());
-                                        }
-                                        ClipCardAction::ToggleSelect => {
-                                            toggle_select = Some(clip.path.clone());
-                                        }
-                                        ClipCardAction::AssignFolder(fid) => {
-                                            assign_folder = Some((clip.name.clone(), fid));
-                                        }
-                                        ClipCardAction::Folder => open_folder = true,
-                                        ClipCardAction::RequestDelete => {
-                                            req_delete = Some(clip.path.clone());
-                                        }
-                                        ClipCardAction::ConfirmDelete => {
-                                            do_delete =
-                                                Some((clip.path.clone(), clip.name.clone()));
-                                        }
-                                        ClipCardAction::CancelDelete => cancel_delete = true,
-                                    }
-                                }
+                                });
                             });
                             ui.add_space(10.0);
+                            let actual_stride = ui.cursor().min.y - y_before;
+                            if actual_stride > 10.0 && measured_row_update.is_none() {
+                                measured_row_update =
+                                    Some((card_w_tenths, has_folders, ppp_hundredths, actual_stride));
+                                if (actual_stride - row_stride).abs() > 0.5 {
+                                    request_row_realign = true;
+                                }
+                            }
+                        }
+                        if vis_rows.end < total_rows {
+                            allocate_virtual_spacer(
+                                ui,
+                                avail_w,
+                                (total_rows - vis_rows.end) as f32 * row_stride,
+                            );
                         }
                     };
 
                     if self.library_group_by_match {
+                        let vis_top = clip_rect.min.y - row_overscan;
+                        let vis_bot = clip_rect.max.y + row_overscan;
+                        let clip_bounds_finite =
+                            clip_rect.min.y.is_finite() && clip_rect.max.y.is_finite();
+                        let mut pending_skip_h = 0.0_f32;
+
                         for group in clip_groups {
                             let collapsed = self.collapsed_clip_groups.contains(&group.key);
-                            let contains_playing = active_playing_path
-                                .as_ref()
-                                .is_some_and(|ap| group.clips.iter().any(|c| &c.path == ap));
-                            let all_group_selected = !group.clips.is_empty()
-                                && group
-                                    .clips
-                                    .iter()
-                                    .all(|c| self.selected_clips.contains(&c.path));
                             let confirming_this_group = matches!(
                                 &self.confirm_delete_bulk,
                                 Some(BulkDeleteTarget::Group { key }) if key == &group.key
                             );
-                            Frame::NONE
-                                .fill(if confirming_this_group {
-                                    CRIMSON_BG
-                                } else if contains_playing {
-                                    INDIGO_TINT
-                                } else {
-                                    BG_SURFACE
-                                })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if confirming_this_group {
-                                        CRIMSON_BORDER
-                                    } else if contains_playing {
-                                        INDIGO_BORDER
-                                    } else {
-                                        BORDER_GRID
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(2))
-                                .inner_margin(Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.style_mut().wrap_mode =
-                                            Some(egui::TextWrapMode::Extend);
-                                        let grp_theme = active_theme(ui.ctx());
-                                        let (fold_rect, fold_resp) =
-                                            ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                                        let fold_resp = fold_resp
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if ui.is_rect_visible(fold_rect) {
-                                            paint_icon_centered(
-                                                ui.painter(),
-                                                ui.ctx(),
-                                                fold_rect.center(),
-                                                13.0,
-                                                if collapsed {
-                                                    WispIcon::ChevronRight
-                                                } else {
-                                                    WispIcon::ChevronDown
-                                                },
-                                                grp_theme.icon_accent,
-                                            );
-                                        }
-                                        if !group.game_badge.eq_ignore_ascii_case("MANUAL") {
-                                            let (game_rect, _) =
-                                                ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                                            paint_game_icon(
-                                                ui.painter(),
-                                                ui.ctx(),
-                                                game_rect,
-                                                &group.game_badge,
-                                            );
-                                        }
-                                        let is_val =
-                                            group.game_badge.eq_ignore_ascii_case("VALORANT");
-                                        if !compact_rail {
-                                            Frame::NONE
-                                                .fill(if is_val { EMERALD_BG } else { BG_CELL })
-                                                .stroke(Stroke::new(
-                                                    1.0_f32,
-                                                    if is_val {
-                                                        EMERALD_BORDER
-                                                    } else {
-                                                        BORDER_GRID
-                                                    },
-                                                ))
-                                                .corner_radius(CornerRadius::same(2))
-                                                .inner_margin(Margin::symmetric(5, 1))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(&group.game_badge)
-                                                            .font(FontId::monospace(9.0))
-                                                            .strong()
-                                                            .color(if is_val {
-                                                                EMERALD
-                                                            } else {
-                                                                TEXT_SECONDARY
-                                                            }),
-                                                    );
-                                                });
-                                        }
-                                        let title_lbl = if compact_rail {
-                                            format!("{} ({})", group.title, group.clips.len())
+                            let group_rows = if collapsed {
+                                0
+                            } else {
+                                group.clips.len().div_ceil(cols)
+                            };
+                            let group_body_h = if collapsed {
+                                0.0
+                            } else {
+                                group_rows as f32 * row_stride + 6.0
+                            };
+                            let group_total_h = header_stride + group_body_h;
+                            let group_top_y = ui.cursor().min.y + pending_skip_h;
+                            let group_bot_y = group_top_y + group_total_h;
+
+                            if clip_bounds_finite
+                                && !confirming_this_group
+                                && (group_bot_y < vis_top || group_top_y > vis_bot)
+                            {
+                                pending_skip_h += group_total_h;
+                                continue;
+                            }
+
+                            if pending_skip_h > 0.0 {
+                                allocate_virtual_spacer(ui, avail_w, pending_skip_h);
+                                pending_skip_h = 0.0;
+                            }
+
+                            let hdr_top_y = ui.cursor().min.y;
+                            let hdr_visible = !clip_bounds_finite
+                                || confirming_this_group
+                                || (hdr_top_y + header_stride >= vis_top && hdr_top_y <= vis_bot);
+
+                            if hdr_visible {
+                                let contains_playing = active_playing_path
+                                    .is_some_and(|ap| group.clips.iter().any(|c| c.path.as_path() == ap));
+                                let all_group_selected = !group.clips.is_empty()
+                                    && !self.selected_clips.is_empty()
+                                    && group
+                                        .clips
+                                        .iter()
+                                        .all(|c| self.selected_clips.contains(&c.path));
+                                ui.push_id(("clip_grp_hdr", &group.key), |ui| {
+                                    Frame::NONE
+                                        .fill(if confirming_this_group {
+                                            CRIMSON_BG
+                                        } else if contains_playing {
+                                            INDIGO_TINT
                                         } else {
-                                            group.title.clone()
-                                        };
-                                        let title_resp = ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(title_lbl)
-                                                        .font(FontId::monospace(if compact_rail {
-                                                            9.5
+                                            BG_SURFACE
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            if confirming_this_group {
+                                                CRIMSON_BORDER
+                                            } else if contains_playing {
+                                                INDIGO_BORDER
+                                            } else {
+                                                BORDER_GRID
+                                            },
+                                        ))
+                                        .corner_radius(CornerRadius::same(2))
+                                        .inner_margin(Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.style_mut().wrap_mode =
+                                                    Some(egui::TextWrapMode::Extend);
+                                                let grp_theme = active_theme(ui.ctx());
+                                                let (fold_rect, fold_resp) =
+                                                    ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                                                let fold_resp = fold_resp
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                                if ui.is_rect_visible(fold_rect) {
+                                                    paint_icon_centered(
+                                                        ui.painter(),
+                                                        ui.ctx(),
+                                                        fold_rect.center(),
+                                                        13.0,
+                                                        if collapsed {
+                                                            WispIcon::ChevronRight
                                                         } else {
-                                                            10.5
-                                                        }))
-                                                        .strong()
-                                                        .color(if compact_rail && is_val {
-                                                            EMERALD
-                                                        } else {
-                                                            TEXT_WHITE
-                                                        }),
-                                                )
-                                                .truncate()
-                                                .frame(false),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if fold_resp.clicked() || title_resp.clicked() {
-                                            toggle_group_collapse = Some(group.key.clone());
-                                        }
-                                        if !compact_rail {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} {}",
-                                                    group.clips.len(),
-                                                    if group.clips.len() == 1 {
-                                                        "clip"
-                                                    } else {
-                                                        "clips"
-                                                    }
-                                                ))
-                                                .font(FontId::monospace(9.5))
-                                                .color(TEXT_LABEL),
-                                            );
-                                        }
-                                        if !compact_rail && avail_w >= 460.0 {
-                                            for (tag, count) in group.top_tags.iter().take(2) {
-                                                let (bg, bd, fg) = clip_event_tag_colors(tag);
-                                                let txt = if *count > 1 {
-                                                    format!("{tag} ×{count}")
-                                                } else {
-                                                    tag.clone()
-                                                };
-                                                Frame::NONE
-                                                    .fill(bg)
-                                                    .stroke(Stroke::new(1.0_f32, bd))
-                                                    .corner_radius(CornerRadius::same(2))
-                                                    .inner_margin(Margin::symmetric(5, 1))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(txt)
-                                                                .font(FontId::monospace(8.5))
-                                                                .strong()
-                                                                .color(fg),
-                                                        );
-                                                    });
-                                            }
-                                        }
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let del_clicked = if compact_rail || avail_w < 460.0 {
-                                                    icon_only_button(
-                                                        ui,
-                                                        WispIcon::Trash,
-                                                        12.0,
-                                                        grp_theme.icon_danger,
-                                                        false,
-                                                        vec2(22.0, 20.0),
-                                                    )
-                                                    .on_hover_text(
-                                                        "Delete all (or unstarred) clips in this match/game group",
-                                                    )
-                                                    .clicked()
-                                                } else {
-                                                    icon_tinted_button(
-                                                        ui,
-                                                        WispIcon::Trash,
-                                                        "DELETE GROUP",
-                                                        grp_theme.icon_danger,
-                                                        CRIMSON,
-                                                        CRIMSON_BG,
-                                                        CRIMSON_BORDER,
-                                                        vec2(102.0, 20.0),
-                                                    )
-                                                    .on_hover_text(
-                                                        "Delete all (or unstarred) clips in this match/game group",
-                                                    )
-                                                    .clicked()
-                                                };
-                                                if del_clicked {
-                                                    req_bulk_delete =
-                                                        Some(BulkDeleteTarget::Group {
-                                                            key: group.key.clone(),
+                                                            WispIcon::ChevronDown
+                                                        },
+                                                        grp_theme.icon_accent,
+                                                    );
+                                                }
+                                                if !group.game_badge.eq_ignore_ascii_case("MANUAL") {
+                                                    let (game_rect, _) =
+                                                        ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                                                    paint_game_icon(
+                                                        ui.painter(),
+                                                        ui.ctx(),
+                                                        game_rect,
+                                                        &group.game_badge,
+                                                    );
+                                                }
+                                                let is_val =
+                                                    group.game_badge.eq_ignore_ascii_case("VALORANT");
+                                                if !compact_rail {
+                                                    Frame::NONE
+                                                        .fill(if is_val { EMERALD_BG } else { BG_CELL })
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            if is_val {
+                                                                EMERALD_BORDER
+                                                            } else {
+                                                                BORDER_GRID
+                                                            },
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(2))
+                                                        .inner_margin(Margin::symmetric(5, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(&group.game_badge)
+                                                                    .font(FontId::monospace(9.0))
+                                                                    .strong()
+                                                                    .color(if is_val {
+                                                                        EMERALD
+                                                                    } else {
+                                                                        TEXT_SECONDARY
+                                                                    }),
+                                                            );
                                                         });
                                                 }
-                                                let (sel_grp_lbl, sel_w) = if compact_rail || avail_w < 460.0 {
-                                                    (if all_group_selected { "UNSEL" } else { "SEL" }, 40.0)
+                                                let title_lbl = if compact_rail {
+                                                    format!("{} ({})", group.title, group.clips.len())
                                                 } else {
-                                                    (if all_group_selected { "DESELECT" } else { "SELECT" }, 62.0)
+                                                    group.title.clone()
                                                 };
-                                                if sharp_button(
-                                                    ui,
-                                                    sel_grp_lbl,
-                                                    all_group_selected,
-                                                    vec2(sel_w, 20.0),
-                                                )
-                                                .on_hover_text(
-                                                    "Select or deselect all clips in this group for multi-delete",
-                                                )
-                                                .clicked()
-                                                {
-                                                    select_group_toggle = Some((
-                                                        group
-                                                            .clips
-                                                            .iter()
-                                                            .map(|c| c.path.clone())
-                                                            .collect(),
-                                                        !all_group_selected,
-                                                    ));
+                                                let title_resp = ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(title_lbl)
+                                                                .font(FontId::monospace(if compact_rail {
+                                                                    9.5
+                                                                } else {
+                                                                    10.5
+                                                                }))
+                                                                .strong()
+                                                                .color(if compact_rail && is_val {
+                                                                    EMERALD
+                                                                } else {
+                                                                    TEXT_WHITE
+                                                                }),
+                                                        )
+                                                        .truncate()
+                                                        .frame(false),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                                if fold_resp.clicked() || title_resp.clicked() {
+                                                    toggle_group_collapse = Some(group.key.clone());
                                                 }
-                                                if avail_w >= 640.0 && !group.subtitle.is_empty() {
+                                                if !compact_rail {
                                                     ui.label(
-                                                        RichText::new(&group.subtitle)
-                                                            .font(FontId::monospace(9.0))
-                                                            .color(TEXT_LABEL),
+                                                        RichText::new(format!(
+                                                            "{} {}",
+                                                            group.clips.len(),
+                                                            if group.clips.len() == 1 {
+                                                                "clip"
+                                                            } else {
+                                                                "clips"
+                                                            }
+                                                        ))
+                                                        .font(FontId::monospace(9.5))
+                                                        .color(TEXT_LABEL),
                                                     );
                                                 }
-                                            },
-                                        );
-                                    });
-
-                                    // Inline safe 2-step confirmation for per-group deletion.
-                                    if confirming_this_group {
-                                        let g_count = group.clips.len();
-                                        let g_mb: f64 =
-                                            group.clips.iter().map(|c| c.size_mb).sum();
-                                        ui.add_space(6.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.style_mut().wrap_mode =
-                                                Some(egui::TextWrapMode::Extend);
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Delete {g_count} clips ({g_mb:.1} MB) from {} · {}?",
-                                                    group.game_badge, group.title
-                                                ))
-                                                .font(FontId::monospace(9.5))
-                                                .strong()
-                                                .color(CRIMSON),
-                                            );
-                                            let (targets, cancelled) =
-                                                render_bulk_delete_confirm_buttons(
-                                                    ui,
-                                                    group.clips.iter(),
-                                                    &self.library_meta,
-                                                    110.0,
+                                                if !compact_rail && avail_w >= 460.0 {
+                                                    for (tag, count) in group.top_tags.iter().take(2) {
+                                                        let (bg, bd, fg) = clip_event_tag_colors(tag);
+                                                        let txt = if *count > 1 {
+                                                            format!("{tag} ×{count}")
+                                                        } else {
+                                                            tag.clone()
+                                                        };
+                                                        Frame::NONE
+                                                            .fill(bg)
+                                                            .stroke(Stroke::new(1.0_f32, bd))
+                                                            .corner_radius(CornerRadius::same(2))
+                                                            .inner_margin(Margin::symmetric(5, 1))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(txt)
+                                                                        .font(FontId::monospace(8.5))
+                                                                        .strong()
+                                                                        .color(fg),
+                                                                );
+                                                            });
+                                                    }
+                                                }
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        let del_clicked = if compact_rail || avail_w < 460.0 {
+                                                            icon_only_button(
+                                                                ui,
+                                                                WispIcon::Trash,
+                                                                12.0,
+                                                                grp_theme.icon_danger,
+                                                                false,
+                                                                vec2(22.0, 20.0),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Delete all (or unstarred) clips in this match/game group",
+                                                            )
+                                                            .clicked()
+                                                        } else {
+                                                            icon_tinted_button(
+                                                                ui,
+                                                                WispIcon::Trash,
+                                                                "DELETE GROUP",
+                                                                grp_theme.icon_danger,
+                                                                CRIMSON,
+                                                                CRIMSON_BG,
+                                                                CRIMSON_BORDER,
+                                                                vec2(102.0, 20.0),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Delete all (or unstarred) clips in this match/game group",
+                                                            )
+                                                            .clicked()
+                                                        };
+                                                        if del_clicked {
+                                                            req_bulk_delete =
+                                                                Some(BulkDeleteTarget::Group {
+                                                                    key: group.key.clone(),
+                                                                });
+                                                        }
+                                                        let (sel_grp_lbl, sel_w) = if compact_rail || avail_w < 460.0 {
+                                                            (if all_group_selected { "UNSEL" } else { "SEL" }, 40.0)
+                                                        } else {
+                                                            (if all_group_selected { "DESELECT" } else { "SELECT" }, 62.0)
+                                                        };
+                                                        if sharp_button(
+                                                            ui,
+                                                            sel_grp_lbl,
+                                                            all_group_selected,
+                                                            vec2(sel_w, 20.0),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Select or deselect all clips in this group for multi-delete",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            select_group_toggle = Some((
+                                                                group
+                                                                    .clips
+                                                                    .iter()
+                                                                    .map(|c| c.path.clone())
+                                                                    .collect(),
+                                                                !all_group_selected,
+                                                            ));
+                                                        }
+                                                        if avail_w >= 640.0 && !group.subtitle.is_empty() {
+                                                            ui.label(
+                                                                RichText::new(&group.subtitle)
+                                                                    .font(FontId::monospace(9.0))
+                                                                    .color(TEXT_LABEL),
+                                                            );
+                                                        }
+                                                    },
                                                 );
-                                            if targets.is_some() {
-                                                do_bulk_delete = targets;
-                                            }
-                                            if cancelled {
-                                                cancel_bulk_delete = true;
+                                            });
+
+                                            // Inline safe 2-step confirmation for per-group deletion.
+                                            if confirming_this_group {
+                                                let g_count = group.clips.len();
+                                                let g_mb: f64 =
+                                                    group.clips.iter().map(|c| c.size_mb).sum();
+                                                ui.add_space(6.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.style_mut().wrap_mode =
+                                                        Some(egui::TextWrapMode::Extend);
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Delete {g_count} clips ({g_mb:.1} MB) from {} · {}?",
+                                                            group.game_badge, group.title
+                                                        ))
+                                                        .font(FontId::monospace(9.5))
+                                                        .strong()
+                                                        .color(CRIMSON),
+                                                    );
+                                                    let (targets, cancelled) =
+                                                        render_bulk_delete_confirm_buttons(
+                                                            ui,
+                                                            group.clips.iter(),
+                                                            &self.library_meta,
+                                                            110.0,
+                                                        );
+                                                    if targets.is_some() {
+                                                        do_bulk_delete = targets;
+                                                    }
+                                                    if cancelled {
+                                                        cancel_bulk_delete = true;
+                                                    }
+                                                });
                                             }
                                         });
-                                    }
                                 });
-                            ui.add_space(6.0);
+                                ui.add_space(6.0);
+                                if !confirming_this_group && measured_hdr_update.is_none() {
+                                    let actual_hdr_stride = ui.cursor().min.y - hdr_top_y;
+                                    if actual_hdr_stride > 10.0 {
+                                        measured_hdr_update = Some((
+                                            avail_w_tenths,
+                                            compact_rail,
+                                            ppp_hundredths,
+                                            actual_hdr_stride,
+                                        ));
+                                        if (actual_hdr_stride - header_stride).abs() > 0.5 {
+                                            request_hdr_realign = true;
+                                        }
+                                    }
+                                }
+                            } else {
+                                allocate_virtual_spacer(ui, avail_w, header_stride);
+                            }
+
                             if !collapsed {
-                                render_card_grid(ui, &group.clips);
+                                render_card_grid(ui, &group.clips, &group.key);
                                 ui.add_space(6.0);
                             }
                         }
+                        if pending_skip_h > 0.0 {
+                            allocate_virtual_spacer(ui, avail_w, pending_skip_h);
+                        }
                     } else {
-                        render_card_grid(ui, visible_clips);
+                        render_card_grid(ui, visible_clips, "flat");
                     }
                     ui.add_space(10.0);
                 });
+
+        if let Some(m) = measured_row_update {
+            self.measured_clip_row_stride = Some(m);
+        }
+        if let Some(m) = measured_hdr_update {
+            self.measured_group_header_stride = Some(m);
+        }
+        if request_row_realign || request_hdr_realign {
+            ui.ctx().request_repaint();
+        }
 
         // Lazily decode thumbnails ONLY for visible/near-visible cards and enforce LRU cap.
         let visible_thumb_set: HashSet<PathBuf> = visible_thumb_paths.iter().cloned().collect();
@@ -1352,7 +1496,13 @@ impl ControlApp {
         let cols = if avail_w >= 840.0 { 3 } else { 2 };
         let gap = 12.0_f32;
         let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(180.0);
-        let est_card_h = (card_w * 9.0 / 16.0).round() + 84.0;
+        let card_w_tenths = (card_w * 10.0).round() as u32;
+        let ppp_hundredths = (ui.ctx().pixels_per_point() * 100.0).round().max(50.0) as u32;
+        let item_sp_y = ui.spacing().item_spacing.y;
+        let row_stride = match self.measured_shot_row_stride {
+            Some((w_t, ppp_h, s)) if w_t == card_w_tenths && ppp_h == ppp_hundredths => s,
+            _ => estimated_screenshot_row_stride(card_w, item_sp_y),
+        };
 
         let mut open_path: Option<PathBuf> = None;
         let mut open_folder = false;
@@ -1360,41 +1510,91 @@ impl ControlApp {
         let mut do_delete: Option<(PathBuf, String)> = None;
         let mut cancel_delete = false;
         let mut visible_shot_paths: Vec<PathBuf> = Vec::new();
+        let mut measured_shot_update: Option<(u32, u32, f32)> = None;
+        let mut request_stride_realign = false;
 
-        for row in self.screenshots.chunks(cols) {
-            let row_rect = Rect::from_min_size(ui.cursor().min, vec2(avail_w, est_card_h));
-            let row_visible = ui.is_rect_visible(row_rect.expand(140.0));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for shot in row {
-                    if row_visible {
-                        visible_shot_paths.push(shot.path.clone());
-                    }
-                    let tex = self
-                        .clip_textures
-                        .get(&shot.path)
-                        .and_then(|opt| opt.as_ref());
-                    let confirming = self.confirm_delete_clip.as_ref() == Some(&shot.path);
-                    match render_screenshot_card(ui, shot, tex, card_w, confirming) {
-                        ClipCardAction::Play => open_path = Some(shot.path.clone()),
-                        ClipCardAction::Folder => open_folder = true,
-                        ClipCardAction::RequestDelete => req_delete = Some(shot.path.clone()),
-                        ClipCardAction::ConfirmDelete => {
-                            do_delete = Some((shot.path.clone(), shot.name.clone()));
+        let total_rows = self.screenshots.len().div_ceil(cols);
+        let grid_top_y = ui.cursor().min.y;
+        let vis_rows = virtual_visible_row_range(
+            grid_top_y,
+            total_rows,
+            row_stride,
+            ui.clip_rect(),
+            row_stride.max(140.0),
+        );
+
+        if vis_rows.is_empty() {
+            allocate_virtual_spacer(ui, avail_w, total_rows as f32 * row_stride);
+        } else {
+            if vis_rows.start > 0 {
+                allocate_virtual_spacer(ui, avail_w, vis_rows.start as f32 * row_stride);
+            }
+            for row_idx in vis_rows.clone() {
+                let start = row_idx * cols;
+                let row = &self.screenshots[start..(start + cols).min(self.screenshots.len())];
+                let y_before = ui.cursor().min.y;
+                let row_rect = Rect::from_min_size(
+                    pos2(ui.cursor().min.x, y_before),
+                    vec2(avail_w, row_stride),
+                );
+                let row_visible = ui.is_rect_visible(row_rect.expand(140.0));
+                ui.push_id(("shot_row", row_idx), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for shot in row {
+                            if row_visible {
+                                visible_shot_paths.push(shot.path.clone());
+                            }
+                            let tex = self
+                                .clip_textures
+                                .get(&shot.path)
+                                .and_then(|opt| opt.as_ref());
+                            let confirming = self.confirm_delete_clip.as_ref() == Some(&shot.path);
+                            match render_screenshot_card(ui, shot, tex, card_w, confirming) {
+                                ClipCardAction::Play => open_path = Some(shot.path.clone()),
+                                ClipCardAction::Folder => open_folder = true,
+                                ClipCardAction::RequestDelete => {
+                                    req_delete = Some(shot.path.clone());
+                                }
+                                ClipCardAction::ConfirmDelete => {
+                                    do_delete = Some((shot.path.clone(), shot.name.clone()));
+                                }
+                                ClipCardAction::CancelDelete => cancel_delete = true,
+                                ClipCardAction::None
+                                | ClipCardAction::ExternalPlay
+                                | ClipCardAction::Trim
+                                | ClipCardAction::CopyForDiscord
+                                | ClipCardAction::CancelDiscordShare
+                                | ClipCardAction::ToggleFavourite
+                                | ClipCardAction::ToggleSelect
+                                | ClipCardAction::AssignFolder(_) => {}
+                            }
                         }
-                        ClipCardAction::CancelDelete => cancel_delete = true,
-                        ClipCardAction::None
-                        | ClipCardAction::ExternalPlay
-                        | ClipCardAction::Trim
-                        | ClipCardAction::CopyForDiscord
-                        | ClipCardAction::CancelDiscordShare
-                        | ClipCardAction::ToggleFavourite
-                        | ClipCardAction::ToggleSelect
-                        | ClipCardAction::AssignFolder(_) => {}
+                    });
+                });
+                ui.add_space(12.0);
+                let actual_stride = ui.cursor().min.y - y_before;
+                if actual_stride > 12.0 && measured_shot_update.is_none() {
+                    measured_shot_update = Some((card_w_tenths, ppp_hundredths, actual_stride));
+                    if (actual_stride - row_stride).abs() > 0.5 {
+                        request_stride_realign = true;
                     }
                 }
-            });
-            ui.add_space(12.0);
+            }
+            if vis_rows.end < total_rows {
+                allocate_virtual_spacer(
+                    ui,
+                    avail_w,
+                    (total_rows - vis_rows.end) as f32 * row_stride,
+                );
+            }
+        }
+
+        if let Some(m) = measured_shot_update {
+            self.measured_shot_row_stride = Some(m);
+        }
+        if request_stride_realign {
+            ui.ctx().request_repaint();
         }
 
         let visible_shot_set: HashSet<PathBuf> = visible_shot_paths.iter().cloned().collect();
@@ -1432,6 +1632,87 @@ impl ControlApp {
             }
         }
     }
+}
+
+/// Compute the half-open row index range `[first..end)` intersecting `clip_rect` expanded
+/// vertically by at least `max(overscan, row_stride, 140.0)` logical points so fast scrolling
+/// never flashes blank cards or evicts near-visible thumbnails prematurely.
+pub(crate) fn virtual_visible_row_range(
+    grid_top_y: f32,
+    total_rows: usize,
+    row_stride: f32,
+    clip_rect: Rect,
+    overscan: f32,
+) -> std::ops::Range<usize> {
+    if total_rows == 0 {
+        return 0..0;
+    }
+    if row_stride <= 0.0
+        || !row_stride.is_finite()
+        || !grid_top_y.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.y.is_finite()
+    {
+        return 0..total_rows;
+    }
+    let margin = overscan.max(row_stride).max(140.0);
+    let vis_top = clip_rect.min.y - margin;
+    let vis_bot = clip_rect.max.y + margin;
+    if vis_bot <= grid_top_y {
+        return 0..0;
+    }
+    let grid_bot_y = grid_top_y + total_rows as f32 * row_stride;
+    if vis_top >= grid_bot_y {
+        return 0..0;
+    }
+    let first = if vis_top <= grid_top_y {
+        0
+    } else {
+        ((vis_top - grid_top_y) / row_stride).floor().max(0.0) as usize
+    }
+    .min(total_rows);
+    let end = (((vis_bot - grid_top_y) / row_stride).ceil().max(0.0) as usize)
+        .min(total_rows)
+        .max(first);
+    first..end
+}
+
+/// Advance vertical layout by exact `height` logical points while expanding `min_rect` to `width`
+/// so `ScrollArea` bounds remain invariant across skipped off-screen rows and groups.
+fn allocate_virtual_spacer(ui: &mut egui::Ui, width: f32, height: f32) {
+    if height <= 0.0 || !height.is_finite() {
+        return;
+    }
+    let item_sp = ui.spacing().item_spacing.y;
+    if height > item_sp {
+        let _ = ui.allocate_exact_size(vec2(width.max(1.0), height - item_sp), Sense::hover());
+    } else {
+        ui.add_space(height);
+    }
+}
+
+fn estimated_clip_row_stride(card_w: f32, has_folders: bool, item_sp_y: f32) -> f32 {
+    let inner_w = (card_w - 18.0).max(140.0);
+    let thumb_h = (inner_w * 9.0 / 16.0).round();
+    let folder_h = if has_folders {
+        4.0 + 20.0 + item_sp_y
+    } else {
+        0.0
+    };
+    let card_h = 16.0 + thumb_h + 7.0 + 20.0 + folder_h + 6.0 + 24.0 + item_sp_y * 4.0;
+    card_h + item_sp_y + 10.0
+}
+
+fn estimated_group_header_stride(item_sp_y: f32) -> f32 {
+    // Frame inner_margin (6+6=12) + 20 px row + item_sp_y + trailing add_space(6)
+    12.0 + 20.0 + item_sp_y + 6.0
+}
+
+fn estimated_screenshot_row_stride(card_w: f32, item_sp_y: f32) -> f32 {
+    let inner_w = (card_w - 18.0).max(140.0);
+    let thumb_h = (inner_w * 9.0 / 16.0).round();
+    let card_h = 16.0 + thumb_h + 7.0 + 15.0 + 6.0 + 24.0 + item_sp_y * 4.0;
+    card_h + item_sp_y + 12.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2416,4 +2697,40 @@ pub(crate) fn format_mm_ss_hundredths(secs: f32) -> String {
     let rem_secs = (cs_total % 6_000) / 100;
     let cs = cs_total % 100;
     format!("{mins:02}:{rem_secs:02}.{cs:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_visible_row_range_handles_empty_scrolled_and_non_finite_bounds() {
+        let vp = Rect::from_min_max(pos2(0.0, 100.0), pos2(1200.0, 900.0));
+        assert_eq!(virtual_visible_row_range(100.0, 0, 300.0, vp, 300.0), 0..0);
+        assert_eq!(virtual_visible_row_range(100.0, 1, 300.0, vp, 300.0), 0..1);
+
+        // Top of 2,000 rows: viewport [100..900] + 300px overscan -> rows 0..4.
+        let top = virtual_visible_row_range(100.0, 2_000, 300.0, vp, 300.0);
+        assert_eq!(top, 0..4);
+
+        // Scrolled far into the middle (row 1,000 near top of viewport):
+        let mid = virtual_visible_row_range(100.0 - 1_000.0 * 300.0, 2_000, 300.0, vp, 300.0);
+        assert_eq!(mid, 999..1004);
+
+        // Scrolled to the very bottom (row 1,999 visible at bottom):
+        let bot = virtual_visible_row_range(900.0 - 2_000.0 * 300.0, 2_000, 300.0, vp, 300.0);
+        assert_eq!(bot.end, 2_000);
+        assert!(bot.start >= 1995 && bot.start < 2_000);
+
+        // Completely below or above viewport returns empty range.
+        assert!(virtual_visible_row_range(5_000.0, 20, 300.0, vp, 300.0).is_empty());
+        assert!(virtual_visible_row_range(-10_000.0, 20, 300.0, vp, 300.0).is_empty());
+
+        // Non-finite clip rect or invalid stride falls back safely to rendering all rows.
+        assert_eq!(virtual_visible_row_range(100.0, 5, 0.0, vp, 140.0), 0..5);
+        assert_eq!(
+            virtual_visible_row_range(100.0, 5, 300.0, Rect::EVERYTHING, 140.0),
+            0..5
+        );
+    }
 }

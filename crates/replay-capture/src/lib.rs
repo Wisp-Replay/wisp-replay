@@ -14,8 +14,8 @@ mod wgc;
 pub use com::WinRtGuard;
 pub use d3d11::{AdapterInfo, D3d11Context, Nv12Support, is_monitor_hdr, list_dxgi_adapters};
 pub use nv12::{
-    GpuColorConverter, LatestFrameSlot, LatestFrameTap, PinnedGpuFrame, YuvOutputFormat,
-    texture_dimensions,
+    DirectYuvRoiStatus, DirectYuvTapStats, GpuColorConverter, LatestFrameSlot, LatestFrameTap,
+    PinnedGpuFrame, YuvOutputFormat, texture_dimensions,
 };
 pub use screenshot::{
     capture_d3d11_texture_rgba, capture_primary_screen_rgba, rgba16f_row_to_srgb_rgb24,

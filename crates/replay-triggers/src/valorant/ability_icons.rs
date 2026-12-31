@@ -281,8 +281,91 @@ pub struct AgentPortraitRef {
     pub rgba: &'static [u8],
 }
 
+/// One opaque portrait pixel pre-normalized to zero-mean unit-norm RGB template weights
+/// (`w = (b - mean_b) / sqrt(var_b)`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PortraitWeightTap {
+    pub tx: u8,
+    pub wr: f32,
+    pub wg: f32,
+    pub wb: f32,
+}
+
+/// Precomputed zero-mean unit-norm representation of an agent portrait for fast ZNCC matching.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedAgentPortrait {
+    pub size: usize,
+    pub inv_n: f32,
+    pub var_b: f32,
+    pub row_ranges: Vec<(u16, u16)>,
+    pub taps: Vec<PortraitWeightTap>,
+}
+
+impl PreparedAgentPortrait {
+    pub(crate) fn from_rgba(size: usize, rgba: &[u8]) -> Option<Self> {
+        if size == 0 || rgba.len() < size * size * 4 {
+            return None;
+        }
+        let mut sum_b = 0.0_f64;
+        let mut sum_bb = 0.0_f64;
+        let mut opaque_count = 0_usize;
+        for ty in 0..size {
+            for tx in 0..size {
+                let off = (ty * size + tx) * 4;
+                if rgba[off + 3] < 128 {
+                    continue;
+                }
+                for c in 0..3 {
+                    let v = f64::from(rgba[off + c]);
+                    sum_b += v;
+                    sum_bb += v * v;
+                }
+                opaque_count += 1;
+            }
+        }
+        let n = (opaque_count * 3) as f64;
+        if n < 30.0 {
+            return None;
+        }
+        let mean_b = sum_b / n;
+        let var_b = (sum_bb - (sum_b * sum_b) / n).max(0.0);
+        if var_b <= 1e-12 {
+            return None;
+        }
+        let inv_std_b = 1.0 / var_b.sqrt();
+
+        let mut row_ranges = Vec::with_capacity(size);
+        let mut taps = Vec::with_capacity(opaque_count);
+        for ty in 0..size {
+            let start = taps.len() as u16;
+            for tx in 0..size {
+                let off = (ty * size + tx) * 4;
+                if rgba[off + 3] < 128 {
+                    continue;
+                }
+                taps.push(PortraitWeightTap {
+                    tx: tx as u8,
+                    wr: ((f64::from(rgba[off]) - mean_b) * inv_std_b) as f32,
+                    wg: ((f64::from(rgba[off + 1]) - mean_b) * inv_std_b) as f32,
+                    wb: ((f64::from(rgba[off + 2]) - mean_b) * inv_std_b) as f32,
+                });
+            }
+            let end = taps.len() as u16;
+            row_ranges.push((start, end));
+        }
+        Some(Self {
+            size,
+            inv_n: (1.0 / n) as f32,
+            var_b: var_b as f32,
+            row_ranges,
+            taps,
+        })
+    }
+}
+
 struct AgentAtlasEntry {
     portrait: AgentPortraitRef,
+    prepared_portrait: Option<PreparedAgentPortrait>,
     slots: [AbilityIconRef; 4],
 }
 
@@ -291,6 +374,28 @@ struct ParsedAtlas {
 }
 
 static ATLAS: OnceLock<ParsedAtlas> = OnceLock::new();
+
+fn lookup_entry(agent: &str) -> Option<&'static AgentAtlasEntry> {
+    let trimmed = agent.trim();
+    let agents = &atlas().agents;
+    if trimmed.eq_ignore_ascii_case("kayo")
+        || trimmed.eq_ignore_ascii_case("kay/o")
+        || trimmed.eq_ignore_ascii_case("grenadier")
+    {
+        return agents.get("kay/o");
+    }
+    // Fast zero-allocation ASCII lowercase stack buffer (all Valorant agent names are <= 16 bytes).
+    if trimmed.is_ascii() && trimmed.len() <= 32 {
+        let mut buf = [0_u8; 32];
+        for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(key) = std::str::from_utf8(&buf[..trimmed.len()]) {
+            return agents.get(key);
+        }
+    }
+    agents.get(&canonical_key(trimmed))
+}
 
 fn canonical_key(agent: &str) -> String {
     let trimmed = agent.trim().to_ascii_lowercase();
@@ -358,6 +463,7 @@ fn parse_atlas(bytes: &'static [u8]) -> ParsedAtlas {
             };
         }
         if ok && !agent_name.is_empty() {
+            let prepared_portrait = PreparedAgentPortrait::from_rgba(portrait_size, portrait_rgba);
             agents.insert(
                 canonical_key(agent_name),
                 AgentAtlasEntry {
@@ -365,6 +471,7 @@ fn parse_atlas(bytes: &'static [u8]) -> ParsedAtlas {
                         size: portrait_size,
                         rgba: portrait_rgba,
                     },
+                    prepared_portrait,
                     slots,
                 },
             );
@@ -377,25 +484,27 @@ fn parse_atlas(bytes: &'static [u8]) -> ParsedAtlas {
 /// Look up the official Valorant agent portrait (`20×20` RGBA `displayIcon`) for `agent`.
 #[must_use]
 pub fn lookup_agent_portrait(agent: &str) -> Option<AgentPortraitRef> {
-    atlas()
-        .agents
-        .get(&canonical_key(agent))
-        .map(|e| e.portrait)
+    lookup_entry(agent).map(|e| e.portrait)
+}
+
+/// Look up the pre-normalized zero-mean unit-norm agent portrait for fast assist ZNCC matching.
+#[must_use]
+pub(crate) fn lookup_prepared_agent_portrait(
+    agent: &str,
+) -> Option<&'static PreparedAgentPortrait> {
+    lookup_entry(agent)?.prepared_portrait.as_ref()
 }
 
 /// Look up the official Valorant skill icon (`28×28` alpha mask) for `(agent, slot)`.
 #[must_use]
 pub fn lookup_ability_icon(agent: &str, slot: AbilitySlot) -> Option<AbilityIconRef> {
-    atlas()
-        .agents
-        .get(&canonical_key(agent))
-        .map(|e| e.slots[slot.index()])
+    lookup_entry(agent).map(|e| e.slots[slot.index()])
 }
 
 /// Look up all 4 official Valorant skill icons (`[C, Q, E, X]`) for `agent`.
 #[must_use]
 pub fn lookup_agent_icons(agent: &str) -> Option<[AbilityIconRef; 4]> {
-    atlas().agents.get(&canonical_key(agent)).map(|e| e.slots)
+    lookup_entry(agent).map(|e| e.slots)
 }
 
 /// Official Valorant display name for `(agent, slot)` (falls back to `"C"`/`"Q"`/`"E"`/`"X"`).

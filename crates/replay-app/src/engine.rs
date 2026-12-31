@@ -4306,7 +4306,11 @@ fn run_engine_supervisor(
                     if !cfg.valorant_auto_clip.enabled
                         || !cfg.valorant_auto_clip.any_event_enabled()
                     {
+                        if let Some(ref active) = pipeline {
+                            valorant_tap.cancel_pending_direct_yuv(&active.latest_slot);
+                        }
                         valorant_tap.release();
+                        valorant_log.release_handle();
                     }
 
                     sync_cs2_gsi_server(
@@ -4851,14 +4855,19 @@ fn run_engine_supervisor(
                         }
                         let log_state = valorant_log.state();
                         valorant_tracker.set_buffer_lookback_secs(cfg.replay.lookback_secs);
-                        let need_val_bgra =
+                        let need_val_roi =
                             val_fg && log_state.in_live_match && !log_state.in_replay;
-                        active.latest_slot.set_bgra_tap_needed(need_val_bgra);
-                        if need_val_bgra {
-                            if let Ok(Some((tex, _frame_qpc))) = active.latest_slot.latest()
-                                && let Some(kf_view) =
-                                    valorant_tap.sample_killfeed(&active.d3d11, &tex)
+                        if need_val_roi {
+                            let kf_view = if active.latest_slot.is_direct_yuv() {
+                                valorant_tap
+                                    .sample_killfeed_direct_yuv(&active.d3d11, &active.latest_slot)
+                            } else if let Ok(Some((tex, _frame_qpc))) = active.latest_slot.latest()
                             {
+                                valorant_tap.sample_killfeed(&active.d3d11, &tex)
+                            } else {
+                                None
+                            };
+                            if let Some(kf_view) = kf_view {
                                 let wall_secs = autoclip_epoch.elapsed().as_secs_f64();
                                 let directives = valorant_tracker.observe_frame(
                                     &cfg.valorant_auto_clip,
@@ -4915,21 +4924,27 @@ fn run_engine_supervisor(
                                     }
                                 }
                             }
-                        } else if !log_state.in_live_match || log_state.in_replay {
-                            if let Some(AutoClipDirective::ShortenRoundTail {
-                                merge_key,
-                                tail_secs,
-                            }) = valorant_tracker.flush_active_clip(now_qpc)
-                            {
-                                info!(
-                                    merge_key = %merge_key,
+                        } else {
+                            valorant_tap.cancel_pending_direct_yuv(&active.latest_slot);
+                            if !log_state.in_live_match || log_state.in_replay {
+                                if let Some(AutoClipDirective::ShortenRoundTail {
+                                    merge_key,
                                     tail_secs,
-                                    "Valorant match ended — flushing final pending round clip"
-                                );
-                                trigger_queue
-                                    .shorten_tail_for_merge_key(&merge_key, now_qpc, tail_secs);
+                                }) = valorant_tracker.flush_active_clip(now_qpc)
+                                {
+                                    info!(
+                                        merge_key = %merge_key,
+                                        tail_secs,
+                                        "Valorant match ended — flushing final pending round clip"
+                                    );
+                                    trigger_queue
+                                        .shorten_tail_for_merge_key(&merge_key, now_qpc, tail_secs);
+                                }
+                                valorant_tap.release();
+                                if !val_fg {
+                                    valorant_log.release_handle();
+                                }
                             }
-                            valorant_tap.release();
                         }
                     }
 
@@ -5578,6 +5593,7 @@ fn handle_closed_capture_session(
         *want_recording = false;
         emit_recording_state(on_recording_state, false);
     }
+    valorant_tap.cancel_pending_direct_yuv(&active.latest_slot);
     valorant_tap.release();
     *trigger_queue = PendingTriggerQueue::default();
     if want_replay {

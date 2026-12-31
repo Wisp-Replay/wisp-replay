@@ -48,6 +48,16 @@ impl<'a> RgbView<'a> {
         }
     }
 
+    /// Borrow row `y` as packed RGB24 bytes (`width * 3` bytes) for bounds-check-free row scans.
+    #[inline]
+    #[must_use]
+    pub fn row_bytes(&self, y: usize) -> Option<&'a [u8]> {
+        let stride = self.width.checked_mul(3)?;
+        let start = y.checked_mul(stride)?;
+        let end = start.checked_add(stride)?;
+        self.data.get(start..end)
+    }
+
     #[inline]
     #[must_use]
     pub fn luma(&self, x: usize, y: usize) -> u8 {

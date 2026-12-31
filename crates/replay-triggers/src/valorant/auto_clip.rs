@@ -22,7 +22,11 @@
 
 use replay_core::{HNS_PER_SECOND, QpcTimestamp, ReplayTrigger, ValorantAutoClipConfig};
 
-use super::ability_icons::{AbilitySlot, lookup_ability_icon, lookup_agent_portrait};
+#[cfg(test)]
+use super::ability_icons::lookup_agent_portrait;
+use super::ability_icons::{
+    AbilitySlot, PreparedAgentPortrait, lookup_ability_icon, lookup_prepared_agent_portrait,
+};
 use super::hud_ocr::{NormRect, RgbView};
 use super::replay_log::{ValorantGameMode, ValorantReplayLogState};
 
@@ -129,6 +133,84 @@ fn is_stats_graph_cyan([r, g, b]: [u8; 3]) -> bool {
     b >= 175 && g >= 155 && b.saturating_sub(r) >= 45 && g.saturating_sub(r) >= 35
 }
 
+/// Fast 8-pixel (24-byte) SWAR gold counter over a packed RGB24 row.
+///
+/// Since `is_local_gold_pixel` requires `r >= 195`, any pixel with `r < 192` (high two bits not
+/// both `1`) cannot be gold. Testing `(w & (w << 1)) & R_MSB_MASK` skips 8 dark/non-red pixels
+/// per 3 `u64` loads while falling back to exact `is_local_gold_pixel` whenever any of the 8 red
+/// channels is `>= 192` — 100% bit-for-bit identical to the scalar pixel loop.
+#[inline]
+fn count_gold_pixels_in_row(row: &[u8]) -> usize {
+    const R_MASK_0: u64 = 0x0080_0000_8000_0080; // bytes 0, 3, 6
+    const R_MASK_1: u64 = 0x8000_0080_0000_8000; // bytes 1, 4, 7 (offsets 9, 12, 15)
+    const R_MASK_2: u64 = 0x0000_8000_0080_0000; // bytes 2, 5    (offsets 18, 21)
+
+    let mut count = 0_usize;
+    let (chunks24, rem) = row.as_chunks::<24>();
+    for chunk in chunks24 {
+        let w0 = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let w1 = u64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        let w2 = u64::from_le_bytes([
+            chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22], chunk[23],
+        ]);
+        let hit = ((w0 & (w0 << 1)) & R_MASK_0)
+            | ((w1 & (w1 << 1)) & R_MASK_1)
+            | ((w2 & (w2 << 1)) & R_MASK_2);
+        if hit != 0 {
+            for &px in chunk.as_chunks::<3>().0 {
+                if is_local_gold_pixel(px) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    for &px in rem.as_chunks::<3>().0 {
+        if is_local_gold_pixel(px) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Fast 8-pixel (24-byte) SWAR red counter (`is_enemy_red_pixel` requires `r >= 150 >= 128`).
+#[inline]
+fn count_enemy_red_pixels_in_row(row: &[u8]) -> usize {
+    const R_MASK_0: u64 = 0x0080_0000_8000_0080;
+    const R_MASK_1: u64 = 0x8000_0080_0000_8000;
+    const R_MASK_2: u64 = 0x0000_8000_0080_0000;
+
+    let mut count = 0_usize;
+    let (chunks24, rem) = row.as_chunks::<24>();
+    for chunk in chunks24 {
+        let w0 = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let w1 = u64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        let w2 = u64::from_le_bytes([
+            chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22], chunk[23],
+        ]);
+        if ((w0 & R_MASK_0) | (w1 & R_MASK_1) | (w2 & R_MASK_2)) != 0 {
+            for &px in chunk.as_chunks::<3>().0 {
+                if is_enemy_red_pixel(px) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    for &px in rem.as_chunks::<3>().0 {
+        if is_enemy_red_pixel(px) {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Scan the top-right killfeed ROI (`LIVE_KILLFEED_NORM`) for local-player kills, deaths, and
 /// (when `check_assists` is true) assists.
 #[must_use]
@@ -162,13 +244,17 @@ pub fn scan_killfeed_rows(
     // 1. Direct gold-band scan for LocalKill & LocalDeath (immune to solid green/red map walls!).
     let mut gold_per_row = vec![0_usize; scan_max_y];
     for (y, count) in gold_per_row.iter_mut().enumerate() {
-        let mut c = 0_usize;
-        for x in 0..img.width {
-            if is_local_gold_pixel(img.pixel(x, y)) {
-                c += 1;
+        *count = if let Some(row) = img.row_bytes(y) {
+            count_gold_pixels_in_row(row)
+        } else {
+            let mut c = 0_usize;
+            for x in 0..img.width {
+                if is_local_gold_pixel(img.pixel(x, y)) {
+                    c += 1;
+                }
             }
-        }
-        *count = c;
+            c
+        };
     }
 
     let min_gold_per_row = (exp_h / 10).max(3);
@@ -333,9 +419,13 @@ fn has_death_banner_in_lower_roi(img: RgbView<'_>) -> bool {
     }
     let mut red_px = 0_usize;
     for y in y0..img.height {
-        for x in x0..x1 {
-            if is_enemy_red_pixel(img.pixel(x, y)) {
-                red_px += 1;
+        if let Some(row) = img.row_bytes(y) {
+            red_px += count_enemy_red_pixels_in_row(&row[x0 * 3..x1 * 3]);
+        } else {
+            for x in x0..x1 {
+                if is_enemy_red_pixel(img.pixel(x, y)) {
+                    red_px += 1;
+                }
             }
         }
     }
@@ -470,21 +560,93 @@ fn find_vertical_gold_strip(
         return None;
     }
     let max_x = x_hi.min(img.width.saturating_sub(4));
-    let check_col = |x: usize| -> bool {
-        let mut hit_rows = 0_usize;
-        for y in y0..y1 {
-            let has_gold = (x..x + 4).any(|cx| is_local_gold_pixel(img.pixel(cx, y)));
-            if has_gold {
-                hit_rows += 1;
-            }
-        }
-        hit_rows * 100 >= bh * min_pct
+    let span = max_x - x_lo + 1;
+    let threshold = (bh * min_pct).div_ceil(100);
+    let mut stack_hits = [0_u16; 1600];
+    let mut heap_hits: Vec<u16> = Vec::new();
+    let col_hits: &mut [u16] = if span <= stack_hits.len() {
+        &mut stack_hits[..span]
+    } else {
+        heap_hits.resize(span, 0);
+        &mut heap_hits[..span]
     };
 
+    // Single row-major pass with a 4-pixel sliding gold bitmask (`win != 0` iff any pixel in
+    // `x..x+4` is gold) — eliminates 4x redundant reads and column-major cache misses.
+    let row_end_x = max_x + 4;
+    for y in y0..y1 {
+        if let Some(row) = img.row_bytes(y) {
+            let sub = &row[x_lo * 3..row_end_x * 3];
+            let pixels = sub.as_chunks::<3>().0;
+            let mut win = 0_u8;
+            for &px in &pixels[..3] {
+                win = (win << 1) | u8::from(is_local_gold_pixel(px));
+            }
+            let tail_pixels = &pixels[3..];
+            let mut idx = 0_usize;
+            // Skip 8-pixel dark chunks with zero gold candidates (`r < 192`) when `win == 0`.
+            const R_MASK_0: u64 = 0x0080_0000_8000_0080;
+            const R_MASK_1: u64 = 0x8000_0080_0000_8000;
+            const R_MASK_2: u64 = 0x0000_8000_0080_0000;
+            let tail_bytes = &sub[9..];
+            while idx + 8 <= tail_pixels.len() {
+                if win == 0 {
+                    let b = &tail_bytes[idx * 3..idx * 3 + 24];
+                    let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                    let w1 =
+                        u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+                    let w2 = u64::from_le_bytes([
+                        b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23],
+                    ]);
+                    let hit = ((w0 & (w0 << 1)) & R_MASK_0)
+                        | ((w1 & (w1 << 1)) & R_MASK_1)
+                        | ((w2 & (w2 << 1)) & R_MASK_2);
+                    if hit == 0 {
+                        idx += 8;
+                        continue;
+                    }
+                }
+                for step in 0..8 {
+                    let px = tail_pixels[idx + step];
+                    win = ((win << 1) | u8::from(is_local_gold_pixel(px))) & 0x0F;
+                    if win != 0 {
+                        col_hits[idx + step] = col_hits[idx + step].saturating_add(1);
+                    }
+                }
+                idx += 8;
+            }
+            while idx < tail_pixels.len() {
+                let px = tail_pixels[idx];
+                win = ((win << 1) | u8::from(is_local_gold_pixel(px))) & 0x0F;
+                if win != 0 {
+                    col_hits[idx] = col_hits[idx].saturating_add(1);
+                }
+                idx += 1;
+            }
+        } else {
+            let mut win = 0_u8;
+            for cx in x_lo..x_lo + 3 {
+                win = (win << 1) | u8::from(is_local_gold_pixel(img.pixel(cx, y)));
+            }
+            for (idx, hit) in col_hits.iter_mut().enumerate().take(span) {
+                win = ((win << 1) | u8::from(is_local_gold_pixel(img.pixel(x_lo + idx + 3, y))))
+                    & 0x0F;
+                if win != 0 {
+                    *hit = hit.saturating_add(1);
+                }
+            }
+        }
+    }
+
     if from_right {
-        (x_lo..=max_x).rev().find(|&x| check_col(x))
+        (0..span)
+            .rev()
+            .find(|&idx| usize::from(col_hits[idx]) >= threshold)
+            .map(|idx| x_lo + idx)
     } else {
-        (x_lo..=max_x).find(|&x| check_col(x))
+        (0..span)
+            .find(|&idx| usize::from(col_hits[idx]) >= threshold)
+            .map(|idx| x_lo + idx)
     }
 }
 
@@ -573,12 +735,22 @@ fn verify_local_kill_team_colors(
     let mut tl_teal = 0_usize;
     let mut tl_red = 0_usize;
     for y in (y0 + 2)..(y1 - 2) {
-        for x in tl_x0..tl_x1 {
-            let px = img.pixel(x, y);
-            if is_ally_teal_pixel(px) {
-                tl_teal += 1;
-            } else if is_enemy_red_pixel(px) {
-                tl_red += 1;
+        if let Some(row) = img.row_bytes(y) {
+            for &px in row[tl_x0 * 3..tl_x1 * 3].as_chunks::<3>().0 {
+                if is_ally_teal_pixel(px) {
+                    tl_teal += 1;
+                } else if is_enemy_red_pixel(px) {
+                    tl_red += 1;
+                }
+            }
+        } else {
+            for x in tl_x0..tl_x1 {
+                let px = img.pixel(x, y);
+                if is_ally_teal_pixel(px) {
+                    tl_teal += 1;
+                } else if is_enemy_red_pixel(px) {
+                    tl_red += 1;
+                }
             }
         }
     }
@@ -598,9 +770,17 @@ fn verify_local_kill_team_colors(
     }
     let mut rv_red = 0_usize;
     for y in (y0 + 2)..(y1 - 2) {
-        for x in rv_x0..rv_x1 {
-            if is_enemy_red_pixel(img.pixel(x, y)) {
-                rv_red += 1;
+        if let Some(row) = img.row_bytes(y) {
+            for &px in row[rv_x0 * 3..rv_x1 * 3].as_chunks::<3>().0 {
+                if is_enemy_red_pixel(px) {
+                    rv_red += 1;
+                }
+            }
+        } else {
+            for x in rv_x0..rv_x1 {
+                if is_enemy_red_pixel(img.pixel(x, y)) {
+                    rv_red += 1;
+                }
             }
         }
     }
@@ -675,9 +855,17 @@ pub fn detect_roman_streak_badge(
 
     let mut teal_px = 0_usize;
     for y in y0..y1 {
-        for x in bx0..bx1 {
-            if is_teal_streak_badge_pixel(img.pixel(x, y)) {
-                teal_px += 1;
+        if let Some(row) = img.row_bytes(y) {
+            for &px in row[bx0 * 3..bx1 * 3].as_chunks::<3>().0 {
+                if is_teal_streak_badge_pixel(px) {
+                    teal_px += 1;
+                }
+            }
+        } else {
+            for x in bx0..bx1 {
+                if is_teal_streak_badge_pixel(img.pixel(x, y)) {
+                    teal_px += 1;
+                }
             }
         }
     }
@@ -701,16 +889,30 @@ pub fn detect_roman_streak_badge(
     let mut max_y = 0_usize;
 
     for ry in 0..wh {
-        for rx in 0..bw {
-            let px = img.pixel(bx0 + rx, wy0 + ry);
-            let mn = px[0].min(px[1]).min(px[2]);
-            let mx = px[0].max(px[1]).max(px[2]);
-            if mn >= 195 && mx.saturating_sub(mn) <= 40 {
-                mask[ry * bw + rx] = true;
-                col_counts[rx] += 1;
-                white_total += 1;
-                min_y = min_y.min(ry);
-                max_y = max_y.max(ry);
+        if let Some(row) = img.row_bytes(wy0 + ry) {
+            for (rx, &px) in row[bx0 * 3..bx1 * 3].as_chunks::<3>().0.iter().enumerate() {
+                let mn = px[0].min(px[1]).min(px[2]);
+                let mx = px[0].max(px[1]).max(px[2]);
+                if mn >= 195 && mx.saturating_sub(mn) <= 40 {
+                    mask[ry * bw + rx] = true;
+                    col_counts[rx] += 1;
+                    white_total += 1;
+                    min_y = min_y.min(ry);
+                    max_y = max_y.max(ry);
+                }
+            }
+        } else {
+            for rx in 0..bw {
+                let px = img.pixel(bx0 + rx, wy0 + ry);
+                let mn = px[0].min(px[1]).min(px[2]);
+                let mx = px[0].max(px[1]).max(px[2]);
+                if mn >= 195 && mx.saturating_sub(mn) <= 40 {
+                    mask[ry * bw + rx] = true;
+                    col_counts[rx] += 1;
+                    white_total += 1;
+                    min_y = min_y.min(ry);
+                    max_y = max_y.max(ry);
+                }
             }
         }
     }
@@ -902,13 +1104,25 @@ fn scan_assist_rows(
     let mut row_active = vec![false; img.height];
     for (y, active) in row_active.iter_mut().enumerate() {
         let mut colored = 0_usize;
-        let mut x = x_scan0;
-        while x < x_scan1 {
-            let px = img.pixel(x, y);
-            if is_ally_teal_pixel(px) || is_enemy_red_pixel(px) {
-                colored += 1;
+        if let Some(row) = img.row_bytes(y) {
+            let pixels = row[x_scan0 * 3..x_scan1 * 3].as_chunks::<3>().0;
+            let mut idx = 0_usize;
+            while idx < pixels.len() {
+                let px = pixels[idx];
+                if is_ally_teal_pixel(px) || is_enemy_red_pixel(px) {
+                    colored += 1;
+                }
+                idx += 2;
             }
-            x += 2;
+        } else {
+            let mut x = x_scan0;
+            while x < x_scan1 {
+                let px = img.pixel(x, y);
+                if is_ally_teal_pixel(px) || is_enemy_red_pixel(px) {
+                    colored += 1;
+                }
+                x += 2;
+            }
         }
         *active = colored * 200 >= scan_span * 28;
     }
@@ -969,26 +1183,45 @@ fn scan_assist_rows(
 fn find_row_horizontal_bounds(img: RgbView<'_>, y0: usize, y1: usize) -> Option<(usize, usize)> {
     let ym0 = y0 + (y1 - y0) / 4;
     let ym1 = y1.saturating_sub((y1 - y0) / 4).max(ym0 + 1);
-    let mut left: Option<usize> = None;
-    let mut right: Option<usize> = None;
-    for x in 0..img.width {
-        let mut hits = 0_usize;
-        for y in ym0..ym1 {
-            let px = img.pixel(x, y);
-            if is_ally_teal_pixel(px) || is_enemy_red_pixel(px) || is_local_gold_pixel(px) {
-                hits += 1;
+    let span_y = ym1 - ym0;
+    let mut stack_hits = [0_u16; 1600];
+    let mut heap_hits: Vec<u16> = Vec::new();
+    let col_hits: &mut [u16] = if img.width <= stack_hits.len() {
+        &mut stack_hits[..img.width]
+    } else {
+        heap_hits.resize(img.width, 0);
+        &mut heap_hits[..img.width]
+    };
+
+    // Row-major accumulation avoids column-major cache misses across the full ROI width.
+    for y in ym0..ym1 {
+        if let Some(row) = img.row_bytes(y) {
+            for (x, &px) in row.as_chunks::<3>().0.iter().enumerate() {
+                if is_ally_teal_pixel(px) || is_enemy_red_pixel(px) || is_local_gold_pixel(px) {
+                    col_hits[x] = col_hits[x].saturating_add(1);
+                }
             }
-        }
-        if hits * 3 >= (ym1 - ym0) {
-            if left.is_none() {
-                left = Some(x);
+        } else {
+            for (x, hit) in col_hits.iter_mut().enumerate() {
+                let px = img.pixel(x, y);
+                if is_ally_teal_pixel(px) || is_enemy_red_pixel(px) || is_local_gold_pixel(px) {
+                    *hit = hit.saturating_add(1);
+                }
             }
-            right = Some(x + 1);
         }
     }
-    match (left, right) {
-        (Some(l), Some(r)) if r > l + 20 => Some((l, r)),
-        _ => None,
+
+    let left = col_hits
+        .iter()
+        .position(|&h| usize::from(h) * 3 >= span_y)?;
+    let right = col_hits
+        .iter()
+        .rposition(|&h| usize::from(h) * 3 >= span_y)?
+        + 1;
+    if right > left + 20 {
+        Some((left, right))
+    } else {
+        None
     }
 }
 
@@ -1058,16 +1291,38 @@ fn classify_kill_method(
     let mut mask = vec![false; cw * ch];
     let mut row_white = vec![0_usize; ch];
     for ry in 0..ch {
-        for rx in 0..cw {
-            let px = img.pixel(cx0 + rx, cy0 + ry);
-            if is_stats_graph_cyan(px) {
-                continue;
+        if let Some(row) = img.row_bytes(cy0 + ry) {
+            let pixels = row[cx0 * 3..cx1 * 3].as_chunks::<3>().0;
+            let row_mask = &mut mask[ry * cw..(ry + 1) * cw];
+            let mut rw = 0_usize;
+            for (rx, &px) in pixels.iter().enumerate() {
+                if px[0] >= 205
+                    && px[1] >= 205
+                    && px[2] >= 205
+                    && !is_stats_graph_cyan(px)
+                    && px[0]
+                        .max(px[1])
+                        .max(px[2])
+                        .saturating_sub(px[0].min(px[1]).min(px[2]))
+                        <= 32
+                {
+                    row_mask[rx] = true;
+                    rw += 1;
+                }
             }
-            let min_c = px[0].min(px[1]).min(px[2]);
-            let max_c = px[0].max(px[1]).max(px[2]);
-            if min_c >= 205 && max_c.saturating_sub(min_c) <= 32 {
-                mask[ry * cw + rx] = true;
-                row_white[ry] += 1;
+            row_white[ry] = rw;
+        } else {
+            for rx in 0..cw {
+                let px = img.pixel(cx0 + rx, cy0 + ry);
+                if is_stats_graph_cyan(px) {
+                    continue;
+                }
+                let min_c = px[0].min(px[1]).min(px[2]);
+                let max_c = px[0].max(px[1]).max(px[2]);
+                if min_c >= 205 && max_c.saturating_sub(min_c) <= 32 {
+                    mask[ry * cw + rx] = true;
+                    row_white[ry] += 1;
+                }
             }
         }
     }
@@ -1206,6 +1461,9 @@ fn classify_kill_method(
 }
 
 /// Locate the exact horizontal ally-teal → enemy-red center seam in a `LocalKill` killfeed row.
+///
+/// Uses a single-pass 1D column histogram + parity-separated prefix sums so every candidate `x`
+/// evaluates the exact 2 px `step_by(2)` left-teal / right-red window sums in `O(1)` time.
 fn find_killfeed_team_seam(
     img: RgbView<'_>,
     gold_x0: usize,
@@ -1226,31 +1484,85 @@ fn find_killfeed_team_seam(
     let y_in0 = (y0 + 3).min(y1);
     let y_in1 = y1.saturating_sub(3).max(y_in0);
     let probe_w = ((bh * 7) / 10).max(12);
+
+    let col_start = seam_lo.saturating_sub(probe_w).max(gold_x0);
+    let col_end = (seam_hi - 1 + probe_w).min(bar_x1).min(img.width);
+    let span = col_end.saturating_sub(col_start);
+    if span == 0 {
+        return None;
+    }
+
+    let mut stack_teal = [0_u16; 1600];
+    let mut stack_red = [0_u16; 1600];
+    let mut heap_teal: Vec<u16> = Vec::new();
+    let mut heap_red: Vec<u16> = Vec::new();
+    let (teal_col, red_col): (&mut [u16], &mut [u16]) = if span <= stack_teal.len() {
+        (&mut stack_teal[..span], &mut stack_red[..span])
+    } else {
+        heap_teal.resize(span, 0);
+        heap_red.resize(span, 0);
+        (&mut heap_teal[..span], &mut heap_red[..span])
+    };
+
+    let mut y = y_in0;
+    while y < y_in1 {
+        if let Some(row) = img.row_bytes(y) {
+            let pixels = row[col_start * 3..col_end * 3].as_chunks::<3>().0;
+            for (i, &px) in pixels.iter().enumerate() {
+                if is_ally_teal_pixel(px) {
+                    teal_col[i] = teal_col[i].saturating_add(1);
+                }
+                if is_enemy_red_pixel(px) {
+                    red_col[i] = red_col[i].saturating_add(1);
+                }
+            }
+        } else {
+            for i in 0..span {
+                let px = img.pixel(col_start + i, y);
+                if is_ally_teal_pixel(px) {
+                    teal_col[i] = teal_col[i].saturating_add(1);
+                }
+                if is_enemy_red_pixel(px) {
+                    red_col[i] = red_col[i].saturating_add(1);
+                }
+            }
+        }
+        y += 2;
+    }
+
+    // Build parity-separated prefix sums (`[even_col_sum, odd_col_sum]`) so every `lx0..x` and
+    // `x..rx1` `step_by(2)` window matches the nested loop's exact starting-column parity.
+    let ps_len = span + 1;
+    let mut stack_teal_ps = [[0_u32; 2]; 1601];
+    let mut stack_red_ps = [[0_u32; 2]; 1601];
+    let mut heap_teal_ps: Vec<[u32; 2]> = Vec::new();
+    let mut heap_red_ps: Vec<[u32; 2]> = Vec::new();
+    let (teal_ps, red_ps): (&mut [[u32; 2]], &mut [[u32; 2]]) = if ps_len <= stack_teal_ps.len() {
+        (&mut stack_teal_ps[..ps_len], &mut stack_red_ps[..ps_len])
+    } else {
+        heap_teal_ps.resize(ps_len, [0, 0]);
+        heap_red_ps.resize(ps_len, [0, 0]);
+        (&mut heap_teal_ps[..ps_len], &mut heap_red_ps[..ps_len])
+    };
+
+    for i in 0..span {
+        let p = (col_start + i) & 1;
+        teal_ps[i + 1] = teal_ps[i];
+        red_ps[i + 1] = red_ps[i];
+        teal_ps[i + 1][p] += u32::from(teal_col[i]);
+        red_ps[i + 1][p] += u32::from(red_col[i]);
+    }
+
     let mut best_seam: Option<usize> = None;
     let mut best_seam_score = 0_usize;
-    for x in seam_lo..seam_hi {
+    let x_hi = seam_hi.min(col_end);
+    for x in seam_lo..x_hi {
         let lx0 = x.saturating_sub(probe_w).max(gold_x0);
-        let rx1 = (x + probe_w).min(bar_x1);
-        let mut tl = 0_usize;
-        let mut rr = 0_usize;
-        let mut y = y_in0;
-        while y < y_in1 {
-            let mut xx = lx0;
-            while xx < x {
-                if is_ally_teal_pixel(img.pixel(xx, y)) {
-                    tl += 1;
-                }
-                xx += 2;
-            }
-            let mut xx = x;
-            while xx < rx1 {
-                if is_enemy_red_pixel(img.pixel(xx, y)) {
-                    rr += 1;
-                }
-                xx += 2;
-            }
-            y += 2;
-        }
+        let rx1 = (x + probe_w).min(bar_x1).min(col_end);
+        let lp = lx0 & 1;
+        let tl = (teal_ps[x - col_start][lp] - teal_ps[lx0 - col_start][lp]) as usize;
+        let rp = x & 1;
+        let rr = (red_ps[rx1 - col_start][rp] - red_ps[x - col_start][rp]) as usize;
         if tl >= 10 && rr >= 10 && tl + rr > best_seam_score {
             best_seam_score = tl + rr;
             best_seam = Some(x);
@@ -1259,163 +1571,336 @@ fn find_killfeed_team_seam(
     best_seam
 }
 
+/// Compile-time 21×21 binary headshot reticle template (`[u32; 21]` row bitmasks) + exact pixel
+/// counts (`full` and `top 11 rows`), matching the procedural crosshair + hollow-ring geometry
+/// without runtime `f32::hypot()` calls.
+const HS_TMPL_SIZE: usize = 21;
+
+const fn build_hs_reticle_template() -> ([u32; HS_TMPL_SIZE], u32, u32) {
+    let mut rows = [0_u32; HS_TMPL_SIZE];
+    let mut total = 0_u32;
+    let mut top_total = 0_u32;
+    let mut ry = 0_usize;
+    while ry < HS_TMPL_SIZE {
+        let dy = ry as i32 - 10;
+        let ady = dy.unsigned_abs();
+        let mut bits = 0_u32;
+        let mut rx = 0_usize;
+        while rx < HS_TMPL_SIZE {
+            let dx = rx as i32 - 10;
+            let adx = dx.unsigned_abs();
+            // `dist = hypot(dx/10, dy/10) in [0.45, 0.72]` <=> `dx^2 + dy^2 in [20.25, 51.84]`
+            // <=> integer `dx^2 + dy^2 in 21..=51` (exact for all integer grid coordinates).
+            let dist_sq = adx * adx + ady * ady;
+            let cardinal_v = adx <= 1 && ady >= 3;
+            let cardinal_h = ady <= 1 && adx >= 3;
+            let ring = dist_sq >= 21 && dist_sq <= 51 && adx >= 2 && ady >= 2;
+            if cardinal_v || cardinal_h || ring {
+                bits |= 1_u32 << rx;
+                total += 1;
+                if ry < 11 {
+                    top_total += 1;
+                }
+            }
+            rx += 1;
+        }
+        rows[ry] = bits;
+        ry += 1;
+    }
+    (rows, total, top_total)
+}
+
+const HS_TMPL_DATA: ([u32; HS_TMPL_SIZE], u32, u32) = build_hs_reticle_template();
+const HS_TMPL_ROWS: [u32; HS_TMPL_SIZE] = HS_TMPL_DATA.0;
+const HS_TMPL_SB: f32 = HS_TMPL_DATA.1 as f32;
+const HS_TMPL_TOP_SB: f32 = HS_TMPL_DATA.2 as f32;
+
+#[inline]
+fn is_hs_white_pixel(px: [u8; 3]) -> bool {
+    if is_stats_graph_cyan(px) {
+        return false;
+    }
+    let mn = px[0].min(px[1]).min(px[2]);
+    let mx = px[0].max(px[1]).max(px[2]);
+    mx >= 185 && mx.saturating_sub(mn) <= 55
+}
+
 fn detect_headshot_reticle_at_seam(img: RgbView<'_>, y0: usize, y1: usize, seam_x: usize) -> bool {
+    const T: usize = HS_TMPL_SIZE;
+    const MASK_9_11: u32 = 0b111 << 9;
+    const MASK_0_5: u32 = 0b11_1111;
+    const MASK_15_20: u32 = 0b11_1111 << 15;
+    const DY_ORDER: [isize; 5] = [0, -1, 1, -2, 2];
+    const DX_ORDER: [isize; 13] = [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6];
+
     let bh = y1.saturating_sub(y0);
     if bh < 16 {
         return false;
-    }
-
-    // 2. Build 21×21 procedural crosshair + hollow-ring template matching Valorant's HS icon.
-    const T: usize = 21;
-    let mut tmpl = [0.0_f32; T * T];
-    for ry in 0..T {
-        let ny = (ry as f32 - 10.0) / 10.0;
-        for rx in 0..T {
-            let nx = (rx as f32 - 10.0) / 10.0;
-            let dist = nx.hypot(ny);
-            let cardinal_v = nx.abs() <= 0.12 && (0.28..=1.0).contains(&ny.abs());
-            let cardinal_h = ny.abs() <= 0.12 && (0.28..=1.0).contains(&nx.abs());
-            let ring = (0.45..=0.72).contains(&dist) && nx.abs() >= 0.18 && ny.abs() >= 0.18;
-            if cardinal_v || cardinal_h || ring {
-                tmpl[ry * T + rx] = 1.0;
-            }
-        }
-    }
-
-    let is_hs_white = |px: [u8; 3]| -> bool {
-        if is_stats_graph_cyan(px) {
-            return false;
-        }
-        let mn = px[0].min(px[1]).min(px[2]);
-        let mx = px[0].max(px[1]).max(px[2]);
-        mx >= 185 && mx.saturating_sub(mn) <= 55
-    };
-
-    // 3. Identify full-span horizontal white stats-graph border lines inside the row band.
-    let wx0 = seam_x.saturating_sub((bh * 15) / 10);
-    let wx1 = (seam_x + bh / 2).min(img.width);
-    let ww = wx1.saturating_sub(wx0).max(1);
-    let mut h_strip = vec![false; bh];
-    for (row_off, strip) in h_strip.iter_mut().enumerate() {
-        let y = y0 + row_off;
-        if y >= img.height {
-            break;
-        }
-        let cnt = (wx0..wx1).filter(|&x| is_hs_white(img.pixel(x, y))).count();
-        *strip = cnt * 100 >= ww * 70;
     }
 
     let side = ((bh * 76) / 100).max(13);
     let half = side / 2;
     let cy_base = (y0 + y1) / 2;
     let cx_base = seam_x.saturating_sub((bh * 62) / 100);
+
+    // Collect valid shift origins center-outward so true headshots early-exit on the first shifts.
+    let mut valid_ry0 = [0_usize; 5];
+    let mut n_dy = 0_usize;
+    let mut min_ry0 = usize::MAX;
+    let mut max_ry0 = 0_usize;
+    for &dy in &DY_ORDER {
+        if let Some(cy) = cy_base.checked_add_signed(dy)
+            && cy >= half
+            && cy - half + side <= img.height
+        {
+            let ry0 = cy - half;
+            valid_ry0[n_dy] = ry0;
+            n_dy += 1;
+            min_ry0 = min_ry0.min(ry0);
+            max_ry0 = max_ry0.max(ry0);
+        }
+    }
+    let mut valid_rx0 = [0_usize; 13];
+    let mut n_dx = 0_usize;
+    let mut min_rx0 = usize::MAX;
+    let mut max_rx0 = 0_usize;
+    for &dx in &DX_ORDER {
+        if let Some(cx) = cx_base.checked_add_signed(dx)
+            && cx >= half
+            && cx - half + side <= img.width
+        {
+            let rx0 = cx - half;
+            valid_rx0[n_dx] = rx0;
+            n_dx += 1;
+            min_rx0 = min_rx0.min(rx0);
+            max_rx0 = max_rx0.max(rx0);
+        }
+    }
+    if n_dy == 0 || n_dx == 0 {
+        return false;
+    }
+
+    // Identify full-span horizontal white stats-graph border lines inside the row band.
+    let wx0 = seam_x.saturating_sub((bh * 15) / 10);
+    let wx1 = (seam_x + bh / 2).min(img.width);
+    let ww = wx1.saturating_sub(wx0).max(1);
+    let strip_thresh = (ww * 70).div_ceil(100);
+    let mut stack_strip = [false; 128];
+    let mut heap_strip: Vec<bool> = Vec::new();
+    let h_strip: &mut [bool] = if bh <= stack_strip.len() {
+        &mut stack_strip[..bh]
+    } else {
+        heap_strip.resize(bh, false);
+        &mut heap_strip[..bh]
+    };
+    for (row_off, strip) in h_strip.iter_mut().enumerate() {
+        let y = y0 + row_off;
+        if y >= img.height {
+            break;
+        }
+        let cnt = if let Some(row) = img.row_bytes(y) {
+            row[wx0 * 3..wx1 * 3]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|&&px| is_hs_white_pixel(px))
+                .count()
+        } else {
+            (wx0..wx1)
+                .filter(|&x| is_hs_white_pixel(img.pixel(x, y)))
+                .count()
+        };
+        *strip = cnt >= strip_thresh;
+    }
+
     let n_full = (T * T) as f32;
     let n_top = (11 * T) as f32;
+    let vb_full = (HS_TMPL_SB - (HS_TMPL_SB * HS_TMPL_SB) / n_full).max(0.0);
+    let vb_top = (HS_TMPL_TOP_SB - (HS_TMPL_TOP_SB * HS_TMPL_TOP_SB) / n_top).max(0.0);
 
-    let mut best_full = -1.0_f32;
-    let mut best_top_guard = -1.0_f32;
+    let mut sy_off = [0_usize; T];
+    let mut sx_off = [0_usize; T];
+    for t in 0..T {
+        let off = (t * side) / T;
+        sy_off[t] = off;
+        sx_off[t] = off;
+    }
 
-    for dy in -2_isize..=2 {
-        let Some(cy) = cy_base.checked_add_signed(dy) else {
-            continue;
-        };
-        if cy < half || cy - half + side > img.height {
-            continue;
-        }
-        let ry0 = cy - half;
-        for dx in -6_isize..=6 {
-            let Some(cx) = cx_base.checked_add_signed(dx) else {
-                continue;
-            };
-            if cx < half || cx - half + side > img.width {
+    let box_y0 = min_ry0;
+    let box_y1 = max_ry0 + side;
+    let box_x0 = min_rx0;
+    let box_x1 = max_rx0 + side;
+    let box_h = box_y1 - box_y0;
+    let box_w = box_x1 - box_x0;
+
+    // Fast path: precompute `is_hs_white_pixel` ONCE into 1-bit-per-pixel `u128` row masks over the
+    // tiny `~38×30` (1080p) / `~64×56` (4K) search box, then run exact binary ZNCC via `count_ones`.
+    if box_w <= 128 && box_h <= 128 {
+        let mut raw_masks = [0_u128; 128];
+        for (ry, slot) in raw_masks.iter_mut().enumerate().take(box_h) {
+            let y = box_y0 + ry;
+            if y >= y0 && y < y1 && h_strip[y - y0] {
                 continue;
             }
-            let rx0 = cx - half;
+            let mut m = 0_u128;
+            if let Some(row) = img.row_bytes(y) {
+                let pixels = row[box_x0 * 3..box_x1 * 3].as_chunks::<3>().0;
+                for (rx, &px) in pixels.iter().enumerate() {
+                    if is_hs_white_pixel(px) {
+                        m |= 1_u128 << rx;
+                    }
+                }
+            } else {
+                for rx in 0..box_w {
+                    if is_hs_white_pixel(img.pixel(box_x0 + rx, y)) {
+                        m |= 1_u128 << rx;
+                    }
+                }
+            }
+            *slot = m;
+        }
 
-            let mut sa = 0.0_f32;
-            let mut sb = 0.0_f32;
-            let mut saa = 0.0_f32;
-            let mut sbb = 0.0_f32;
-            let mut sab = 0.0_f32;
+        let mut col_bits = [0_u32; 128];
+        for &rx0 in &valid_rx0[..n_dx] {
+            let x_shift = rx0 - box_x0;
+            // Resample each row in the search band ONCE per `dx`, shared across all 5 `dy` shifts.
+            for ry in 0..box_h {
+                let shifted = raw_masks[ry] >> x_shift;
+                if shifted == 0 {
+                    col_bits[ry] = 0;
+                    continue;
+                }
+                let mut bits = 0_u32;
+                for (tx, &so) in sx_off.iter().enumerate() {
+                    bits |= (((shifted >> so) as u32) & 1) << tx;
+                }
+                col_bits[ry] = bits;
+            }
 
-            let mut t_sa = 0.0_f32;
-            let mut t_sb = 0.0_f32;
-            let mut t_saa = 0.0_f32;
-            let mut t_sbb = 0.0_f32;
-            let mut t_sab = 0.0_f32;
+            for &ry0 in &valid_ry0[..n_dy] {
+                let y_base = ry0 - box_y0;
+                let mut sa_u = 0_u32;
+                let mut sab_u = 0_u32;
+                let mut t_sa_u = 0_u32;
+                let mut t_sab_u = 0_u32;
+                let mut top_tick = 0_u32;
+                let mut bot_tick = 0_u32;
+                let mut left_tick = 0_u32;
+                let mut right_tick = 0_u32;
 
-            let mut top_tick = 0_usize;
-            let mut bot_tick = 0_usize;
-            let mut left_tick = 0_usize;
-            let mut right_tick = 0_usize;
+                for ty in 0..T {
+                    let bits = col_bits[y_base + sy_off[ty]];
+                    let row_a = bits.count_ones();
+                    let row_ab = (bits & HS_TMPL_ROWS[ty]).count_ones();
+                    sa_u += row_a;
+                    sab_u += row_ab;
+                    if ty < 11 {
+                        t_sa_u += row_a;
+                        t_sab_u += row_ab;
+                    }
+                    if ty <= 5 {
+                        top_tick += (bits & MASK_9_11).count_ones();
+                    } else if ty >= 15 {
+                        bot_tick += (bits & MASK_9_11).count_ones();
+                    } else if (9..=11).contains(&ty) {
+                        left_tick += (bits & MASK_0_5).count_ones();
+                        right_tick += (bits & MASK_15_20).count_ones();
+                    }
+                }
+
+                if top_tick >= 3 && bot_tick >= 3 && left_tick >= 3 && right_tick >= 3 {
+                    let sa = sa_u as f32;
+                    let sab = sab_u as f32;
+                    let cov = sab - (sa * HS_TMPL_SB) / n_full;
+                    let va = (sa - (sa * sa) / n_full).max(0.0);
+                    let denom = (va * vb_full).sqrt();
+                    let full_ncc = if denom > 1e-4 { cov / denom } else { 0.0 };
+                    if full_ncc >= 0.30 {
+                        return true;
+                    }
+                    if top_tick >= 4 && bot_tick >= 4 && left_tick >= 4 && full_ncc >= 0.22 {
+                        let t_sa = t_sa_u as f32;
+                        let t_sab = t_sab_u as f32;
+                        let t_cov = t_sab - (t_sa * HS_TMPL_TOP_SB) / n_top;
+                        let t_va = (t_sa - (t_sa * t_sa) / n_top).max(0.0);
+                        let t_denom = (t_va * vb_top).sqrt();
+                        let top_ncc = if t_denom > 1e-4 { t_cov / t_denom } else { 0.0 };
+                        if top_ncc >= 0.28 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Fallback for extreme >8K dimensions where `box_w > 128` or `box_h > 128`.
+    for &ry0 in &valid_ry0[..n_dy] {
+        for &rx0 in &valid_rx0[..n_dx] {
+            let mut sa_u = 0_u32;
+            let mut sab_u = 0_u32;
+            let mut t_sa_u = 0_u32;
+            let mut t_sab_u = 0_u32;
+            let mut top_tick = 0_u32;
+            let mut bot_tick = 0_u32;
+            let mut left_tick = 0_u32;
+            let mut right_tick = 0_u32;
 
             for ty in 0..T {
-                let sy = ry0 + (ty * side) / T;
-                let row_stripped = sy >= y0 && sy < y1 && h_strip[sy - y0];
-                for tx in 0..T {
-                    let sx = rx0 + (tx * side) / T;
-                    let a = if row_stripped {
-                        0.0
-                    } else if is_hs_white(img.pixel(sx, sy)) {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    let b = tmpl[ty * T + tx];
-                    sa += a;
-                    sb += b;
-                    saa += a * a;
-                    sbb += b * b;
-                    sab += a * b;
-                    if ty < 11 {
-                        t_sa += a;
-                        t_sb += b;
-                        t_saa += a * a;
-                        t_sbb += b * b;
-                        t_sab += a * b;
+                let sy = ry0 + sy_off[ty];
+                if sy >= y0 && sy < y1 && h_strip[sy - y0] {
+                    continue;
+                }
+                let mut bits = 0_u32;
+                for (tx, &so) in sx_off.iter().enumerate() {
+                    if is_hs_white_pixel(img.pixel(rx0 + so, sy)) {
+                        bits |= 1_u32 << tx;
                     }
-                    if a > 0.5 {
-                        if (9..=11).contains(&tx) && ty <= 5 {
-                            top_tick += 1;
-                        }
-                        if (9..=11).contains(&tx) && ty >= 15 {
-                            bot_tick += 1;
-                        }
-                        if (9..=11).contains(&ty) && tx <= 5 {
-                            left_tick += 1;
-                        }
-                        if (9..=11).contains(&ty) && tx >= 15 {
-                            right_tick += 1;
-                        }
-                    }
+                }
+                let row_a = bits.count_ones();
+                let row_ab = (bits & HS_TMPL_ROWS[ty]).count_ones();
+                sa_u += row_a;
+                sab_u += row_ab;
+                if ty < 11 {
+                    t_sa_u += row_a;
+                    t_sab_u += row_ab;
+                }
+                if ty <= 5 {
+                    top_tick += (bits & MASK_9_11).count_ones();
+                } else if ty >= 15 {
+                    bot_tick += (bits & MASK_9_11).count_ones();
+                } else if (9..=11).contains(&ty) {
+                    left_tick += (bits & MASK_0_5).count_ones();
+                    right_tick += (bits & MASK_15_20).count_ones();
                 }
             }
 
             if top_tick >= 3 && bot_tick >= 3 && left_tick >= 3 && right_tick >= 3 {
-                let cov = sab - (sa * sb) / n_full;
-                let va = (saa - (sa * sa) / n_full).max(0.0);
-                let vb = (sbb - (sb * sb) / n_full).max(0.0);
-                let denom = (va * vb).sqrt();
+                let sa = sa_u as f32;
+                let sab = sab_u as f32;
+                let cov = sab - (sa * HS_TMPL_SB) / n_full;
+                let va = (sa - (sa * sa) / n_full).max(0.0);
+                let denom = (va * vb_full).sqrt();
                 let full_ncc = if denom > 1e-4 { cov / denom } else { 0.0 };
-                if full_ncc > best_full {
-                    best_full = full_ncc;
+                if full_ncc >= 0.30 {
+                    return true;
                 }
-
                 if top_tick >= 4 && bot_tick >= 4 && left_tick >= 4 && full_ncc >= 0.22 {
-                    let t_cov = t_sab - (t_sa * t_sb) / n_top;
-                    let t_va = (t_saa - (t_sa * t_sa) / n_top).max(0.0);
-                    let t_vb = (t_sbb - (t_sb * t_sb) / n_top).max(0.0);
-                    let t_denom = (t_va * t_vb).sqrt();
+                    let t_sa = t_sa_u as f32;
+                    let t_sab = t_sab_u as f32;
+                    let t_cov = t_sab - (t_sa * HS_TMPL_TOP_SB) / n_top;
+                    let t_va = (t_sa - (t_sa * t_sa) / n_top).max(0.0);
+                    let t_denom = (t_va * vb_top).sqrt();
                     let top_ncc = if t_denom > 1e-4 { t_cov / t_denom } else { 0.0 };
-                    if top_ncc > best_top_guard {
-                        best_top_guard = top_ncc;
+                    if top_ncc >= 0.28 {
+                        return true;
                     }
                 }
             }
         }
     }
-
-    best_full >= 0.30 || best_top_guard >= 0.28
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1541,7 +2026,7 @@ fn detect_local_assist_in_row(
     y1: usize,
     local_agent: &str,
 ) -> bool {
-    let Some(portrait) = lookup_agent_portrait(local_agent) else {
+    let Some(prep) = lookup_prepared_agent_portrait(local_agent) else {
         return false;
     };
     let bh = y1.saturating_sub(y0);
@@ -1551,74 +2036,195 @@ fn detect_local_assist_in_row(
     let ps = ((bh * 72) / 100).max(10);
     let ay0 = y0 + (bh.saturating_sub(ps)) / 2;
     let ay1 = (ay0 + ps).min(img.height);
-    let mut best_ncc = 0.0_f32;
+    let ph = ay1.saturating_sub(ay0);
+    if ps < 8 || ph < 8 || prep.size == 0 {
+        return false;
+    }
+
     let search_x0 = bar_x0.saturating_sub(bh * 2);
     let search_x1 = (bar_x0 + bh * 2).min(bar_x1.saturating_sub(ps));
-    let mut sx = search_x0;
-    while sx + ps <= search_x1 {
-        let ncc = correlate_rgb_patch_with_portrait(
-            img,
-            sx,
-            ay0,
-            ps,
-            ay1 - ay0,
-            portrait.size,
-            portrait.rgba,
-        );
-        best_ncc = best_ncc.max(ncc);
-        sx += 1;
+    if search_x0 + ps > search_x1 {
+        return false;
     }
-    best_ncc >= 0.56
+    let num_shifts = search_x1 - ps - search_x0 + 1;
+    let span = search_x1 - search_x0;
+    let p_size = prep.size;
+
+    // Hoist horizontal resampling offsets once outside the shift loop.
+    let mut sx_off = [0_usize; 32];
+    let sx_off_slice: &[usize] = if p_size <= sx_off.len() {
+        for (tx, slot) in sx_off.iter_mut().enumerate().take(p_size) {
+            *slot = (((tx * 2 + 1) * ps) / (2 * p_size)).min(ps - 1);
+        }
+        &sx_off[..p_size]
+    } else {
+        return detect_local_assist_in_row_fallback(img, prep, search_x0, num_shifts, ay0, ps, ph);
+    };
+
+    // Unpack the `p_size` sampled rows over `search_x0..search_x1` into contiguous SoA f32 planes
+    // once so the inner correlation evaluates 8 adjacent `sx` shifts in lockstep (contiguous SIMD
+    // loads + FMA against the precomputed zero-mean unit-norm portrait vector).
+    let plane_len = p_size * span;
+    let mut rgb_planes = vec![0.0_f32; plane_len * 3];
+    let (r_buf, gb_buf) = rgb_planes.split_at_mut(plane_len);
+    let (g_buf, b_buf) = gb_buf.split_at_mut(plane_len);
+
+    for ty in 0..p_size {
+        let sy = ay0 + (((ty * 2 + 1) * ph) / (2 * p_size)).min(ph - 1);
+        let base = ty * span;
+        let r_dst = &mut r_buf[base..base + span];
+        let g_dst = &mut g_buf[base..base + span];
+        let b_dst = &mut b_buf[base..base + span];
+        if let Some(row) = img.row_bytes(sy)
+            && search_x1 <= img.width
+        {
+            let pixels = row[search_x0 * 3..search_x1 * 3].as_chunks::<3>().0;
+            for (i, &px) in pixels.iter().enumerate() {
+                r_dst[i] = f32::from(px[0]);
+                g_dst[i] = f32::from(px[1]);
+                b_dst[i] = f32::from(px[2]);
+            }
+        } else {
+            for i in 0..span {
+                let px = img.pixel(search_x0 + i, sy);
+                r_dst[i] = f32::from(px[0]);
+                g_dst[i] = f32::from(px[1]);
+                b_dst[i] = f32::from(px[2]);
+            }
+        }
+    }
+
+    const ASSIST_NCC_THRESH: f32 = 0.56;
+    let inv_n = prep.inv_n;
+    let var_b = prep.var_b;
+
+    let mut shift = 0_usize;
+    while shift + 8 <= num_shifts {
+        let mut sum_a = [0.0_f32; 8];
+        let mut sum_aa = [0.0_f32; 8];
+        let mut dot = [0.0_f32; 8];
+        for (ty, &(start, end)) in prep.row_ranges.iter().enumerate() {
+            let row_base = ty * span + shift;
+            let r_row = &r_buf[row_base..];
+            let g_row = &g_buf[row_base..];
+            let b_row = &b_buf[row_base..];
+            for tap in &prep.taps[usize::from(start)..usize::from(end)] {
+                let xo = sx_off_slice[usize::from(tap.tx)];
+                let rr = &r_row[xo..xo + 8];
+                let gg = &g_row[xo..xo + 8];
+                let bb = &b_row[xo..xo + 8];
+                let wr = tap.wr;
+                let wg = tap.wg;
+                let wb = tap.wb;
+                for k in 0..8 {
+                    let r = rr[k];
+                    let g = gg[k];
+                    let b = bb[k];
+                    sum_a[k] += r + g + b;
+                    sum_aa[k] += r * r + g * g + b * b;
+                    dot[k] += r * wr + g * wg + b * wb;
+                }
+            }
+        }
+        for k in 0..8 {
+            if dot[k] <= 0.0 {
+                continue;
+            }
+            let va = (sum_aa[k] - sum_a[k] * sum_a[k] * inv_n).max(0.0);
+            if va * var_b > 1e-8 {
+                let ncc = dot[k] / va.sqrt();
+                if ncc >= ASSIST_NCC_THRESH {
+                    return true;
+                }
+            }
+        }
+        shift += 8;
+    }
+
+    while shift < num_shifts {
+        let mut sum_a = 0.0_f32;
+        let mut sum_aa = 0.0_f32;
+        let mut dot = 0.0_f32;
+        for (ty, &(start, end)) in prep.row_ranges.iter().enumerate() {
+            let row_base = ty * span + shift;
+            let r_row = &r_buf[row_base..];
+            let g_row = &g_buf[row_base..];
+            let b_row = &b_buf[row_base..];
+            for tap in &prep.taps[usize::from(start)..usize::from(end)] {
+                let xo = sx_off_slice[usize::from(tap.tx)];
+                let r = r_row[xo];
+                let g = g_row[xo];
+                let b = b_row[xo];
+                sum_a += r + g + b;
+                sum_aa += r * r + g * g + b * b;
+                dot += r * tap.wr + g * tap.wg + b * tap.wb;
+            }
+        }
+        if dot > 0.0 {
+            let va = (sum_aa - sum_a * sum_a * inv_n).max(0.0);
+            if va * var_b > 1e-8 && dot / va.sqrt() >= ASSIST_NCC_THRESH {
+                return true;
+            }
+        }
+        shift += 1;
+    }
+
+    false
 }
 
-fn correlate_rgb_patch_with_portrait(
+fn detect_local_assist_in_row_fallback(
+    img: RgbView<'_>,
+    prep: &PreparedAgentPortrait,
+    search_x0: usize,
+    num_shifts: usize,
+    ay0: usize,
+    pw: usize,
+    ph: usize,
+) -> bool {
+    for shift in 0..num_shifts {
+        let ncc = correlate_rgb_patch_with_prepared(img, search_x0 + shift, ay0, pw, ph, prep);
+        if ncc >= 0.56 {
+            return true;
+        }
+    }
+    false
+}
+
+fn correlate_rgb_patch_with_prepared(
     img: RgbView<'_>,
     x0: usize,
     y0: usize,
     pw: usize,
     ph: usize,
-    p_size: usize,
-    p_rgba: &[u8],
+    prep: &PreparedAgentPortrait,
 ) -> f32 {
-    if pw < 8 || ph < 8 || p_size == 0 || p_rgba.len() < p_size * p_size * 4 {
+    if pw < 8 || ph < 8 || prep.size == 0 {
         return 0.0;
     }
+    let p_size = prep.size;
     let mut sum_a = 0.0_f32;
-    let mut sum_b = 0.0_f32;
     let mut sum_aa = 0.0_f32;
-    let mut sum_bb = 0.0_f32;
-    let mut sum_ab = 0.0_f32;
-    let mut n = 0.0_f32;
-
-    for ty in 0..p_size {
+    let mut dot = 0.0_f32;
+    for (ty, &(start, end)) in prep.row_ranges.iter().enumerate() {
         let sy = y0 + (((ty * 2 + 1) * ph) / (2 * p_size)).min(ph - 1);
-        for tx in 0..p_size {
-            let off = (ty * p_size + tx) * 4;
-            if p_rgba[off + 3] < 128 {
-                continue;
-            }
+        for tap in &prep.taps[usize::from(start)..usize::from(end)] {
+            let tx = usize::from(tap.tx);
             let sx = x0 + (((tx * 2 + 1) * pw) / (2 * p_size)).min(pw - 1);
             let [r, g, b] = img.pixel(sx, sy);
-            for (c_img, c_tmpl) in [(r, p_rgba[off]), (g, p_rgba[off + 1]), (b, p_rgba[off + 2])] {
-                let a = f32::from(c_img);
-                let b = f32::from(c_tmpl);
-                sum_a += a;
-                sum_b += b;
-                sum_aa += a * a;
-                sum_bb += b * b;
-                sum_ab += a * b;
-                n += 1.0;
-            }
+            let rf = f32::from(r);
+            let gf = f32::from(g);
+            let bf = f32::from(b);
+            sum_a += rf + gf + bf;
+            sum_aa += rf * rf + gf * gf + bf * bf;
+            dot += rf * tap.wr + gf * tap.wg + bf * tap.wb;
         }
     }
-    if n < 30.0 {
-        return 0.0;
+    let va = (sum_aa - sum_a * sum_a * prep.inv_n).max(0.0);
+    if va * prep.var_b <= 1e-8 {
+        0.0
+    } else {
+        dot / va.sqrt()
     }
-    let cov = sum_ab - (sum_a * sum_b) / n;
-    let var_a = (sum_aa - (sum_a * sum_a) / n).max(0.0);
-    let var_b = (sum_bb - (sum_b * sum_b) / n).max(0.0);
-    let denom = (var_a * var_b).sqrt();
-    if denom <= 1e-4 { 0.0 } else { cov / denom }
 }
 
 /// Active killfeed row tracked across consecutive 5 Hz frames using physical upward-only scroll
@@ -4388,5 +4994,224 @@ mod tests {
         assert!(bookmarks[1].1.contains("R5 2K"));
         assert!(bookmarks[2].1.contains("R5 3K"));
         assert!(bookmarks[3].1.contains("R5 4K"));
+    }
+
+    #[test]
+    fn killfeed_fast_paths_match_reference_seam_headshot_and_assist() {
+        // 1. Verify SWAR row counters & sliding-window vertical gold strip match scalar predicates
+        //    bit-for-bit across mixed gold, red, teal, and dark pixels (non-multiple-of-8 width).
+        let w = 613_usize;
+        let h = 44_usize;
+        let mut row_buf = vec![18_u8; w * h * 3];
+        for y in 4..38 {
+            for x in 120..124 {
+                let off = (y * w + x) * 3;
+                row_buf[off..off + 3].copy_from_slice(&[235, 232, 118]); // gold
+            }
+            for x in 320..410 {
+                let off = (y * w + x) * 3;
+                row_buf[off..off + 3].copy_from_slice(&[218, 86, 94]); // enemy red
+            }
+            for x in 140..319 {
+                let off = (y * w + x) * 3;
+                row_buf[off..off + 3].copy_from_slice(&[88, 178, 166]); // ally teal
+            }
+        }
+        // Sprinkle edge-case high-red non-gold / near-threshold pixels across 24-byte chunk seams.
+        for x in [23, 24, 25, 47, 48, 610, 611, 612] {
+            let off = (10 * w + x) * 3;
+            row_buf[off..off + 3].copy_from_slice(&[196, 170, 140]);
+        }
+        let view = RgbView::new(&row_buf, w, h);
+        for y in 0..h {
+            let row = view.row_bytes(y).unwrap();
+            let scalar_gold = (0..w)
+                .filter(|&x| is_local_gold_pixel(view.pixel(x, y)))
+                .count();
+            let scalar_red = (0..w)
+                .filter(|&x| is_enemy_red_pixel(view.pixel(x, y)))
+                .count();
+            assert_eq!(count_gold_pixels_in_row(row), scalar_gold, "row {y} gold");
+            assert_eq!(
+                count_enemy_red_pixels_in_row(row),
+                scalar_red,
+                "row {y} red"
+            );
+        }
+        assert_eq!(
+            find_vertical_gold_strip(view, 0, 250, 4, 38, 60, false),
+            Some(117)
+        );
+        assert_eq!(
+            find_vertical_gold_strip(view, 0, 250, 4, 38, 60, true),
+            Some(123)
+        );
+
+        // 2. Verify prefix-sum `find_killfeed_team_seam` matches nested `step_by(2)` reference
+        //    for BOTH even and odd starting offsets (`gold_x0`).
+        let ref_seam = |img: RgbView<'_>, gold_x0: usize, bar_x1: usize, y0: usize, y1: usize| {
+            let bh = y1.saturating_sub(y0);
+            let bw = bar_x1.saturating_sub(gold_x0);
+            if bh < 16 || bw < bh * 4 {
+                return None;
+            }
+            let seam_lo = (gold_x0 + bh).min(bar_x1);
+            let seam_hi = bar_x1.saturating_sub(bh).max(seam_lo);
+            if seam_hi <= seam_lo + 4 {
+                return None;
+            }
+            let y_in0 = (y0 + 3).min(y1);
+            let y_in1 = y1.saturating_sub(3).max(y_in0);
+            let probe_w = ((bh * 7) / 10).max(12);
+            let mut best = None;
+            let mut best_score = 0_usize;
+            for x in seam_lo..seam_hi {
+                let lx0 = x.saturating_sub(probe_w).max(gold_x0);
+                let rx1 = (x + probe_w).min(bar_x1);
+                let mut tl = 0_usize;
+                let mut rr = 0_usize;
+                for y in (y_in0..y_in1).step_by(2) {
+                    for lx in (lx0..x).step_by(2) {
+                        if is_ally_teal_pixel(img.pixel(lx, y)) {
+                            tl += 1;
+                        }
+                    }
+                    for rx in (x..rx1).step_by(2) {
+                        if is_enemy_red_pixel(img.pixel(rx, y)) {
+                            rr += 1;
+                        }
+                    }
+                }
+                if tl >= 10 && rr >= 10 && tl + rr > best_score {
+                    best_score = tl + rr;
+                    best = Some(x);
+                }
+            }
+            best
+        };
+        for gold_x0 in [118_usize, 119_usize] {
+            assert_eq!(
+                find_killfeed_team_seam(view, gold_x0, 460, 4, 38),
+                ref_seam(view, gold_x0, 460, 4, 38),
+                "seam parity mismatch for gold_x0={gold_x0}"
+            );
+        }
+
+        // 3. Verify compile-time HS reticle template matches `f32::hypot` pixel-for-pixel and
+        //    preserves hit, miss, and horizontal stats-graph strip rejection.
+        let mut expected_total = 0_u32;
+        for (ry, &row_bits) in HS_TMPL_ROWS.iter().enumerate() {
+            let dy = (ry as f32 - 10.0) / 10.0;
+            for rx in 0..HS_TMPL_SIZE {
+                let dx = (rx as f32 - 10.0) / 10.0;
+                let dist = dx.hypot(dy);
+                let cardinal_v = (rx as isize - 10).abs() <= 1 && (ry as isize - 10).abs() >= 3;
+                let cardinal_h = (ry as isize - 10).abs() <= 1 && (rx as isize - 10).abs() >= 3;
+                let ring = (0.45..=0.72).contains(&dist)
+                    && (rx as isize - 10).abs() >= 2
+                    && (ry as isize - 10).abs() >= 2;
+                let expected = cardinal_v || cardinal_h || ring;
+                let actual = (row_bits & (1_u32 << rx)) != 0;
+                assert_eq!(actual, expected, "HS template mismatch at ({rx},{ry})");
+                if expected {
+                    expected_total += 1;
+                }
+            }
+        }
+        assert_eq!(expected_total as f32, HS_TMPL_SB);
+
+        let mut hs_buf = vec![24_u8; 614 * 316 * 3];
+        draw_synthetic_killfeed_row(
+            &mut hs_buf,
+            614,
+            234,
+            10,
+            360,
+            34,
+            true,
+            false,
+            true,
+            false,
+            40,
+            false,
+            false,
+            None,
+        );
+        let seam = 234 + (360 * 55) / 100;
+        assert!(!detect_headshot_reticle_at_seam(
+            RgbView::new(&hs_buf, 614, 316),
+            10,
+            44,
+            seam
+        ));
+        paint_headshot_reticle(&mut hs_buf, 614, seam, 10, 34);
+        assert!(detect_headshot_reticle_at_seam(
+            RgbView::new(&hs_buf, 614, 316),
+            10,
+            44,
+            seam
+        ));
+
+        // 4. Verify `PreparedAgentPortrait` ZNCC matches naive RGBA correlation within `< 1e-4`
+        //    and `detect_local_assist_in_row` matches exact agent / rejects wrong agent.
+        let mut ast_buf = vec![32_u8; 614 * 316 * 3];
+        let ps = (34 * 72) / 100;
+        let px0 = 234 - ps - 6;
+        let py0 = 10 + (34 - ps) / 2;
+        let jett = lookup_agent_portrait("Jett").expect("Jett portrait");
+        for ty in 0..ps {
+            let sy = (((ty * 2 + 1) * jett.size) / (2 * ps)).min(jett.size - 1);
+            for tx in 0..ps {
+                let sx = (((tx * 2 + 1) * jett.size) / (2 * ps)).min(jett.size - 1);
+                let po = (sy * jett.size + sx) * 4;
+                if jett.rgba[po + 3] >= 128 {
+                    let off = ((py0 + ty) * 614 + (px0 + tx)) * 3;
+                    ast_buf[off] = jett.rgba[po];
+                    ast_buf[off + 1] = jett.rgba[po + 1];
+                    ast_buf[off + 2] = jett.rgba[po + 2];
+                }
+            }
+        }
+        let ast_view = RgbView::new(&ast_buf, 614, 316);
+        let prep_jett = lookup_prepared_agent_portrait("Jett").expect("prepared Jett");
+        let fast_ncc = correlate_rgb_patch_with_prepared(ast_view, px0, py0, ps, ps, prep_jett);
+
+        // Reference naive RGBA ZNCC
+        let (mut sa, mut sb, mut saa, mut sbb, mut sab, mut n) =
+            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for ty in 0..jett.size {
+            let sy = py0 + (((ty * 2 + 1) * ps) / (2 * jett.size)).min(ps - 1);
+            for tx in 0..jett.size {
+                let off = (ty * jett.size + tx) * 4;
+                if jett.rgba[off + 3] < 128 {
+                    continue;
+                }
+                let sx = px0 + (((tx * 2 + 1) * ps) / (2 * jett.size)).min(ps - 1);
+                let px = ast_view.pixel(sx, sy);
+                for c in 0..3 {
+                    let a = f64::from(px[c]);
+                    let b = f64::from(jett.rgba[off + c]);
+                    sa += a;
+                    sb += b;
+                    saa += a * a;
+                    sbb += b * b;
+                    sab += a * b;
+                    n += 1.0;
+                }
+            }
+        }
+        let ref_ncc = ((sab - sa * sb / n)
+            / (((saa - sa * sa / n).max(0.0) * (sbb - sb * sb / n).max(0.0)).sqrt()))
+            as f32;
+        assert!(
+            (fast_ncc - ref_ncc).abs() < 1e-4,
+            "PreparedAgentPortrait ZNCC drift: fast={fast_ncc} ref={ref_ncc}"
+        );
+        assert!(detect_local_assist_in_row(
+            ast_view, 234, 594, 10, 44, "Jett"
+        ));
+        assert!(!detect_local_assist_in_row(
+            ast_view, 234, 594, 10, 44, "Sova"
+        ));
     }
 }

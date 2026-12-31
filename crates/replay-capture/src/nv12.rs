@@ -6,17 +6,17 @@ use std::time::{Duration, Instant};
 use replay_core::FrameMeta;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Resource,
-    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -638,6 +638,40 @@ struct SendConverter(GpuColorConverter);
 // a `SetMultithreadProtected(true)` device, and all access is serialized under `LatestFrameInner`.
 unsafe impl Send for SendConverter {}
 
+/// Status of a one-shot direct-YUV ROI staging copy requested via
+/// [`LatestFrameSlot::request_direct_yuv_roi_copy`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DirectYuvRoiStatus {
+    /// No direct-YUV ROI copy has been requested (or the request was cleared).
+    #[default]
+    Idle,
+    /// Request is armed and waiting for the next arriving WGC frame to copy the ROI sub-rect.
+    Pending(u64),
+    /// WGC executed `CopySubresourceRegion` into the caller's staging texture for this token.
+    Completed(u64),
+    /// Arriving WGC surface dimensions or format differed from the caller's expected surface
+    /// (e.g. mid-match resolution resize or HDR switch); caller should reallocate its staging slot.
+    SurfaceMismatch(u64),
+}
+
+/// Snapshot of direct-YUV tap GPU copy counters for diagnostics and verification.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DirectYuvTapStats {
+    pub full_bgra_copies: u64,
+    pub full_bgra_copy_bytes: u64,
+    pub roi_copies: u64,
+    pub roi_copy_bytes: u64,
+    pub has_full_bgra_texture: bool,
+}
+
+struct PendingDirectYuvRoiCopy {
+    token: u64,
+    dst_staging: SendD3d<ID3D11Texture2D>,
+    src_box: D3D11_BOX,
+    expected_size: (u32, u32),
+    expected_format: DXGI_FORMAT,
+}
+
 /// Direct single-pass WGC -> NV12/P010 handoff state.
 ///
 /// Eliminates the intermediate full-screen BGRA `CopyResource` and 3 BGRA handoff textures on
@@ -652,11 +686,21 @@ struct DirectYuvState {
     last_src_size: (u32, u32),
     last_src_format: DXGI_FORMAT,
     last_conversion_us: u64,
-    /// When true (e.g. active Valorant auto-clip live match), also maintain one lazy BGRA texture.
+    /// Legacy full-frame lazy BGRA copy flag (kept for compatibility; Valorant auto-clip uses
+    /// `pending_roi_copy` below so direct-YUV allocates 0 full-screen BGRA textures).
     want_bgra_tap: bool,
     bgra_tap_slot: Option<SendD3d<ID3D11Texture2D>>,
     bgra_tap_size: (u32, u32),
     bgra_tap_format: DXGI_FORMAT,
+    /// One-shot gated ROI `CopySubresourceRegion` directly into the consumer's staging texture
+    /// (5 Hz Valorant killfeed ROI = 9.3% of screen, 0 full-screen BGRA textures, 0 extra copies
+    /// on the other 55–155 frames/sec).
+    pending_roi_copy: Option<PendingDirectYuvRoiCopy>,
+    roi_copy_status: DirectYuvRoiStatus,
+    full_bgra_copies: u64,
+    full_bgra_copy_bytes: u64,
+    roi_copies: u64,
+    roi_copy_bytes: u64,
     /// One-shot native BGRA/FP16 snapshot request for on-demand screenshots in direct-YUV mode
     /// (zero persistent BGRA VRAM while idle).
     one_shot_raw_requested: bool,
@@ -834,14 +878,131 @@ impl LatestFrameSlot {
             bgra_tap_slot: None,
             bgra_tap_size: (0, 0),
             bgra_tap_format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            pending_roi_copy: None,
+            roi_copy_status: DirectYuvRoiStatus::Idle,
+            full_bgra_copies: 0,
+            full_bgra_copy_bytes: 0,
+            roi_copies: 0,
+            roi_copy_bytes: 0,
             one_shot_raw_requested: false,
             one_shot_raw_result: None,
         });
         Ok(())
     }
 
-    /// Enable or disable the single lazy BGRA snapshot texture in direct-YUV mode (used only
-    /// during active Valorant auto-clip live matches; frees VRAM immediately when `false`).
+    /// True when this handoff slot is operating in direct single-pass WGC -> NV12/P010 mode
+    /// (no persistent full-screen BGRA handoff textures).
+    #[must_use]
+    pub fn is_direct_yuv(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .direct_yuv
+            .is_some()
+    }
+
+    /// Latest source WGC surface `(width, height, format)` observed in direct-YUV mode.
+    #[must_use]
+    pub fn direct_yuv_source_info(&self) -> Option<(u32, u32, DXGI_FORMAT)> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let yuv = guard.direct_yuv.as_ref()?;
+        if yuv.last_src_size.0 == 0 || yuv.last_src_size.1 == 0 {
+            return None;
+        }
+        Some((
+            yuv.last_src_size.0,
+            yuv.last_src_size.1,
+            yuv.last_src_format,
+        ))
+    }
+
+    /// Current status of the direct-YUV gated ROI staging copy request.
+    #[must_use]
+    pub fn direct_yuv_roi_status(&self) -> DirectYuvRoiStatus {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .direct_yuv
+            .as_ref()
+            .map_or(DirectYuvRoiStatus::Idle, |y| y.roi_copy_status)
+    }
+
+    /// Arm a one-shot gated `CopySubresourceRegion` on the next arriving direct-YUV WGC frame
+    /// directly into the caller's staging texture (`dst_staging`), avoiding any full-screen BGRA
+    /// allocation or per-frame `CopyResource`.
+    pub fn request_direct_yuv_roi_copy(
+        &self,
+        token: u64,
+        dst_staging: ID3D11Texture2D,
+        src_box: D3D11_BOX,
+        expected_size: (u32, u32),
+        expected_format: DXGI_FORMAT,
+    ) -> bool {
+        if src_box.left >= src_box.right
+            || src_box.top >= src_box.bottom
+            || src_box.right > expected_size.0
+            || src_box.bottom > expected_size.1
+        {
+            return false;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(ref mut yuv) = guard.direct_yuv else {
+            return false;
+        };
+        yuv.pending_roi_copy = Some(PendingDirectYuvRoiCopy {
+            token,
+            dst_staging: SendD3d(dst_staging),
+            src_box,
+            expected_size,
+            expected_format,
+        });
+        yuv.roi_copy_status = DirectYuvRoiStatus::Pending(token);
+        true
+    }
+
+    /// Cancel any armed direct-YUV ROI staging copy and release the staging texture reference
+    /// immediately (guaranteeing 0 B retained VRAM when idle or disabled).
+    pub fn clear_direct_yuv_roi_copy(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref mut yuv) = guard.direct_yuv {
+            yuv.pending_roi_copy = None;
+            yuv.roi_copy_status = DirectYuvRoiStatus::Idle;
+        }
+    }
+
+    /// Read direct-YUV tap copy counters (full-frame BGRA copies vs gated ROI sub-rect copies).
+    #[must_use]
+    pub fn direct_yuv_tap_stats(&self) -> DirectYuvTapStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .direct_yuv
+            .as_ref()
+            .map_or_else(DirectYuvTapStats::default, |yuv| DirectYuvTapStats {
+                full_bgra_copies: yuv.full_bgra_copies,
+                full_bgra_copy_bytes: yuv.full_bgra_copy_bytes,
+                roi_copies: yuv.roi_copies,
+                roi_copy_bytes: yuv.roi_copy_bytes,
+                has_full_bgra_texture: yuv.bgra_tap_slot.is_some(),
+            })
+    }
+
+    /// Enable or disable the single lazy BGRA snapshot texture in direct-YUV mode (prefer
+    /// [`Self::request_direct_yuv_roi_copy`] for low-rate ROI taps so 0 full-screen BGRA textures
+    /// are allocated).
     pub fn set_bgra_tap_needed(&self, needed: bool) {
         let mut guard = self
             .inner
@@ -1140,7 +1301,54 @@ impl GpuFrameTap for LatestFrameTap {
             }
             yuv.last_conversion_us = started.elapsed().as_micros() as u64;
 
-            // Optional lazy 1-slot BGRA copy strictly when Valorant live match tap needs it.
+            // Gated one-shot ROI sub-rect staging copy (5 Hz Valorant killfeed ROI = 9.3% of
+            // screen): runs ONLY on the single WGC frame after `request_direct_yuv_roi_copy`,
+            // allocating ZERO full-screen BGRA textures and executing ZERO extra GPU copies on
+            // the remaining 55–155 frames/sec.
+            if let Some(req) = yuv.pending_roi_copy.take() {
+                let fits = dims == req.expected_size
+                    && src_desc.Format == req.expected_format
+                    && req.src_box.left < req.src_box.right
+                    && req.src_box.top < req.src_box.bottom
+                    && req.src_box.right <= dims.0
+                    && req.src_box.bottom <= dims.1;
+                if fits {
+                    // SAFETY: `req.src_box` lies strictly within `dims`, `req.dst_staging` matches
+                    // `(right - left, bottom - top, src_desc.Format)` on the same multithread-
+                    // protected device, and `req` is dropped right after submitting the copy.
+                    // Flushing here runs at most 5 times/sec (gated to the ROI request cadence)
+                    // and ensures the DMA starts immediately even on static/low-FPS frames so the
+                    // next 200 ms `DO_NOT_WAIT` map succeeds without waiting.
+                    unsafe {
+                        context_clone.CopySubresourceRegion(
+                            &req.dst_staging.0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            texture,
+                            0,
+                            Some(&req.src_box),
+                        );
+                        context_clone.Flush();
+                    }
+                    let roi_w = u64::from(req.src_box.right - req.src_box.left);
+                    let roi_h = u64::from(req.src_box.bottom - req.src_box.top);
+                    let bpp = if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                        8_u64
+                    } else {
+                        4_u64
+                    };
+                    yuv.roi_copies = yuv.roi_copies.saturating_add(1);
+                    yuv.roi_copy_bytes = yuv.roi_copy_bytes.saturating_add(roi_w * roi_h * bpp);
+                    yuv.roi_copy_status = DirectYuvRoiStatus::Completed(req.token);
+                } else {
+                    yuv.roi_copy_status = DirectYuvRoiStatus::SurfaceMismatch(req.token);
+                }
+            }
+
+            // Optional lazy 1-slot full-frame BGRA copy (legacy path; unused when gated ROI tap
+            // is active).
             if yuv.want_bgra_tap {
                 if yuv.bgra_tap_slot.is_none()
                     || yuv.bgra_tap_size != dims
@@ -1176,6 +1384,15 @@ impl GpuFrameTap for LatestFrameTap {
                     unsafe {
                         context_clone.CopyResource(&dst_bgra.0, texture);
                     }
+                    let bpp = if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                        8_u64
+                    } else {
+                        4_u64
+                    };
+                    yuv.full_bgra_copies = yuv.full_bgra_copies.saturating_add(1);
+                    yuv.full_bgra_copy_bytes = yuv
+                        .full_bgra_copy_bytes
+                        .saturating_add(u64::from(dims.0) * u64::from(dims.1) * bpp);
                 }
             } else if yuv.one_shot_raw_requested {
                 let desc = D3D11_TEXTURE2D_DESC {

@@ -500,24 +500,118 @@ where
     }
 
     let v_chunks = build_video_chunks(v_samples);
+    let mut cursor = 0_u64;
+    let mut v_rel_offsets = Vec::with_capacity(v_chunks.len());
+    for c in &v_chunks {
+        v_rel_offsets.push(cursor);
+        cursor = cursor.checked_add(c.byte_len).ok_or_else(|| {
+            MuxError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MP4 chunk offset overflows 64-bit offsets",
+            ))
+        })?;
+    }
+    let mut a_rel_offsets_all: Vec<Vec<u64>> = Vec::with_capacity(audio_tracks.len());
+    for a in audio_tracks {
+        let mut offs = Vec::with_capacity(a.chunks.len());
+        for c in &a.chunks {
+            offs.push(cursor);
+            cursor = cursor.checked_add(c.byte_len).ok_or_else(|| {
+                MuxError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MP4 chunk offset overflows 64-bit offsets",
+                ))
+            })?;
+        }
+        a_rel_offsets_all.push(offs);
+    }
+
+    write_fast_start_av_mp4_with_rel_offsets(
+        writer,
+        video_desc,
+        v_samples,
+        &v_chunks,
+        &v_rel_offsets,
+        audio_tracks,
+        &a_rel_offsets_all,
+        cursor,
+        video_initial_delay_ticks,
+        write_mdat_payload,
+    )
+}
+
+/// Write a fast-start MP4 (`ftyp` + `moov` + `mdat`) with caller-supplied interleaved chunk
+/// layouts (`v_chunks`/`v_rel_offsets` and `audio_tracks[*].chunks`/`a_rel_offsets_all`),
+/// allowing single-pass ascending-offset lossless trims without planar reordering.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_interleaved_av_mp4_with_delay<W, E, F>(
+    writer: &mut W,
+    video_desc: &VideoTrackDescription,
+    v_samples: &[VideoSampleMeta],
+    v_chunks: &[ChunkRun],
+    v_rel_offsets: &[u64],
+    audio_tracks: &[StreamingAudioTrackMeta],
+    a_rel_offsets_all: &[Vec<u64>],
+    total_mdat_payload: u64,
+    video_initial_delay_ticks: u64,
+    write_mdat_payload: F,
+) -> Result<MuxSummary, E>
+where
+    W: Write,
+    E: From<MuxError> + From<io::Error>,
+    F: FnOnce(&mut W) -> Result<(), E>,
+{
+    if v_samples.is_empty() {
+        return Err(MuxError::NoVideoSamples.into());
+    }
+    if let VideoTrackDescription::Codec(c) = video_desc {
+        validate_video_config(c)?;
+    }
+    debug_assert_eq!(v_chunks.len(), v_rel_offsets.len());
+    debug_assert_eq!(audio_tracks.len(), a_rel_offsets_all.len());
+
+    write_fast_start_av_mp4_with_rel_offsets(
+        writer,
+        video_desc,
+        v_samples,
+        v_chunks,
+        v_rel_offsets,
+        audio_tracks,
+        a_rel_offsets_all,
+        total_mdat_payload,
+        video_initial_delay_ticks,
+        write_mdat_payload,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_fast_start_av_mp4_with_rel_offsets<W, E, F>(
+    writer: &mut W,
+    video_desc: &VideoTrackDescription,
+    v_samples: &[VideoSampleMeta],
+    v_chunks: &[ChunkRun],
+    v_rel_offsets: &[u64],
+    audio_tracks: &[StreamingAudioTrackMeta],
+    a_rel_offsets_all: &[Vec<u64>],
+    total_mdat_payload: u64,
+    video_initial_delay_ticks: u64,
+    write_mdat_payload: F,
+) -> Result<MuxSummary, E>
+where
+    W: Write,
+    E: From<MuxError> + From<io::Error>,
+    F: FnOnce(&mut W) -> Result<(), E>,
+{
     let v_duration_ticks: u64 = v_samples.iter().map(|s| u64::from(s.delta_ticks)).sum();
-    let v_payload_bytes: u64 = v_samples.iter().map(|s| u64::from(s.byte_len)).sum();
     let keyframes = v_samples.iter().filter(|s| s.is_keyframe).count();
 
     let mut movie_duration = v_duration_ticks.saturating_add(video_initial_delay_ticks);
-    let mut total_mdat_payload = v_payload_bytes;
     let mut audio_samples = 0_usize;
+    let mut total_chunks = v_chunks.len() as u64;
     for a in audio_tracks {
         movie_duration = movie_duration.max(a.duration_movie_ticks);
-        total_mdat_payload = total_mdat_payload
-            .checked_add(a.payload_bytes)
-            .ok_or_else(|| {
-                MuxError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "MP4 mdat payload size overflows 64-bit offsets",
-                ))
-            })?;
         audio_samples += a.samples.len();
+        total_chunks += a.chunks.len() as u64;
     }
 
     let ftyp = build_ftyp(video_desc.compat_brand());
@@ -530,22 +624,16 @@ where
         16
     };
 
-    // Pass 1: measure `moov` size using placeholder offsets to decide `stco` vs `co64`.
-    let v_placeholder = vec![0_u64; v_chunks.len()];
-    let a_placeholders: Vec<Vec<u64>> = audio_tracks
-        .iter()
-        .map(|a| vec![0_u64; a.chunks.len()])
-        .collect();
-
+    // Pass 1: measure `moov` size using relative offsets as placeholders to decide `stco` vs `co64`.
     let moov_32 = build_moov(
         video_desc,
         v_samples,
-        &v_chunks,
-        &v_placeholder,
+        v_chunks,
+        v_rel_offsets,
         v_duration_ticks,
         video_initial_delay_ticks,
         audio_tracks,
-        &a_placeholders,
+        a_rel_offsets_all,
         movie_duration,
         false,
     );
@@ -562,24 +650,19 @@ where
     let use_co64 = max_offset_32 > u64::from(u32::MAX);
 
     let moov_len = if use_co64 {
-        build_moov(
-            video_desc,
-            v_samples,
-            &v_chunks,
-            &v_placeholder,
-            v_duration_ticks,
-            video_initial_delay_ticks,
-            audio_tracks,
-            &a_placeholders,
-            movie_duration,
-            true,
-        )
-        .len() as u64
+        (moov_32.len() as u64)
+            .checked_add(total_chunks.saturating_mul(4))
+            .ok_or_else(|| {
+                MuxError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MP4 moov size overflows 64-bit offsets",
+                ))
+            })?
     } else {
         moov_32.len() as u64
     };
 
-    // Pass 2: compute exact absolute byte offsets for video chunks followed by audio track chunks.
+    // Pass 2: shift relative chunk offsets by `mdat_data_start` to get exact absolute offsets.
     let mdat_data_start = (ftyp.len() as u64)
         .checked_add(moov_len)
         .and_then(|v| v.checked_add(mdat_header_size))
@@ -589,28 +672,25 @@ where
                 "MP4 mdat offset overflows 64-bit offsets",
             ))
         })?;
-    let mut cursor = mdat_data_start;
-    let mut v_offsets = Vec::with_capacity(v_chunks.len());
-    for c in &v_chunks {
-        v_offsets.push(cursor);
-        cursor = cursor.checked_add(c.byte_len).ok_or_else(|| {
+    let mut v_offsets = Vec::with_capacity(v_rel_offsets.len());
+    for &rel in v_rel_offsets {
+        v_offsets.push(mdat_data_start.checked_add(rel).ok_or_else(|| {
             MuxError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "MP4 chunk offset overflows 64-bit offsets",
             ))
-        })?;
+        })?);
     }
-    let mut a_offsets_all: Vec<Vec<u64>> = Vec::with_capacity(audio_tracks.len());
-    for a in audio_tracks {
-        let mut offs = Vec::with_capacity(a.chunks.len());
-        for c in &a.chunks {
-            offs.push(cursor);
-            cursor = cursor.checked_add(c.byte_len).ok_or_else(|| {
+    let mut a_offsets_all: Vec<Vec<u64>> = Vec::with_capacity(a_rel_offsets_all.len());
+    for rels in a_rel_offsets_all {
+        let mut offs = Vec::with_capacity(rels.len());
+        for &rel in rels {
+            offs.push(mdat_data_start.checked_add(rel).ok_or_else(|| {
                 MuxError::Io(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "MP4 chunk offset overflows 64-bit offsets",
                 ))
-            })?;
+            })?);
         }
         a_offsets_all.push(offs);
     }
@@ -618,7 +698,7 @@ where
     let moov = build_moov(
         video_desc,
         v_samples,
-        &v_chunks,
+        v_chunks,
         &v_offsets,
         v_duration_ticks,
         video_initial_delay_ticks,
@@ -692,9 +772,18 @@ impl StreamingAudioTrackMeta {
         samples: Vec<AudioSampleMeta>,
     ) -> Self {
         let chunks = build_audio_chunks_meta(&samples);
+        Self::new_with_chunks(label, config, samples, chunks)
+    }
+
+    pub(crate) fn new_with_chunks(
+        label: String,
+        config: AudioCodecConfig,
+        samples: Vec<AudioSampleMeta>,
+        chunks: Vec<ChunkRun>,
+    ) -> Self {
         let duration_ticks: u64 = samples.iter().map(|s| u64::from(s.delta_ticks)).sum();
-        let duration_movie_ticks =
-            (duration_ticks * u64::from(VIDEO_TIMESCALE)) / u64::from(config.sample_rate.max(1));
+        let duration_movie_ticks = ((u128::from(duration_ticks) * u128::from(VIDEO_TIMESCALE))
+            / u128::from(config.sample_rate.max(1))) as u64;
         let payload_bytes: u64 = samples.iter().map(|s| u64::from(s.byte_len)).sum();
         Self {
             label,

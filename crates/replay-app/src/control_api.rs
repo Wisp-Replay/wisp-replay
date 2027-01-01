@@ -9,15 +9,19 @@
 //! - **DNS-rebinding & cross-origin defense**: validates `Host` against loopback (`127.0.0.1`,
 //!   `localhost`, `[::1]`) and rejects non-loopback `Origin` headers on `POST /api/v1/action` and
 //!   `GET /api/v1/ws`.
-//! - **Bounded concurrency & coalesced state cache**: caps total concurrent connections at `32`
-//!   (and WS clients at `16`) and shares one revision-keyed serialized snapshot across all WS
-//!   clients instead of 5 Hz per-client JSON string-diffing.
+//! - **Bounded concurrency, worker pool, & coalesced state cache**: caps total concurrent
+//!   connections at `32` (and WS clients at `16`) using a bounded lazy worker pool with
+//!   non-blocking `503` overload rejection, enforces a strict monotonic total HTTP request
+//!   deadline against Slowloris peers, supports HTTP/1.1 `keep-alive`, sets `TCP_NODELAY` with
+//!   single-write coalesced frames, and pushes event-driven WebSocket updates via `Condvar`
+//!   instead of polling timeouts.
 
-use std::collections::HashMap;
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,8 +39,42 @@ const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_WS_CLIENTS: usize = 16;
+/// Reserve at least 4 connection slots for non-keep-alive bursts under heavy concurrency.
+const KEEP_ALIVE_HEADROOM_SLOTS: usize = 4;
+/// Strict monotonic wall-clock deadline to receive a complete HTTP request (headers + body).
+const HTTP_TOTAL_REQUEST_DEADLINE: Duration = Duration::from_secs(2);
+/// Per-`read()` timeout slice while reading HTTP headers/body or waiting idle on keep-alive.
+const HTTP_READ_SLICE_TIMEOUT: Duration = Duration::from_millis(100);
+/// Idle wait between consecutive requests on a persistent HTTP/1.1 keep-alive connection.
+const HTTP_KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum sequential HTTP requests served on a single keep-alive TCP connection.
+const HTTP_KEEP_ALIVE_MAX_REQUESTS: usize = 1000;
+/// Write timeout for normal HTTP JSON responses on loopback.
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Short write timeout for HTTP error responses (e.g. `408`/`400`) so stalled peers cannot
+/// delay worker slot release.
+const HTTP_ERROR_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+/// Idle timeout after which unused pool worker threads retire cleanly back to 0 background workers.
+const WORKER_IDLE_RETIRE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum wall-clock time to finish reading a single WebSocket frame once its first byte arrives.
+const WS_FRAME_READ_DEADLINE: Duration = Duration::from_secs(2);
+/// Idle read slice between WebSocket frames so frozen non-closing peers still release promptly on
+/// server shutdown or writer eviction (Winsock `shutdown(SD_BOTH)` alone does not unblock `recv()`
+/// when the remote peer keeps the socket open). Decoupled from outbound WS push latency.
+const WS_READ_IDLE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Bounded write timeout for loopback WebSocket frames so a stalled non-reading peer is evicted
+/// promptly without delaying healthy subscribers or server shutdown.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_millis(300);
+/// Maximum queued direct replies (`ack`/`error`/`pong`) per WebSocket session before evicting a
+/// flooded or non-reading client.
+const MAX_WS_OUTBOUND_QUEUE: usize = 16;
 const WS_METER_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+const HTTP_503_OVERLOADED_BODY: &str =
+    r#"{"ok":false,"error":"too many concurrent control connections"}"#;
+const _: () = assert!(HTTP_503_OVERLOADED_BODY.len() == 62);
+const HTTP_503_OVERLOADED_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 62\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"too many concurrent control connections\"}";
 
 /// Generate a cryptographically random 128-bit hex token using Windows CSPRNG (`BCryptGenRandom`).
 /// Fails closed if the OS CSPRNG returns an error (never falls back to predictable time/PID values).
@@ -133,10 +171,45 @@ pub struct ControlApiCallbacks {
     pub on_ws_count_changed: Arc<dyn Fn(usize) + Send + Sync>,
 }
 
+#[derive(Clone, Copy)]
+struct ServerLimits {
+    max_conns: usize,
+    max_ws_clients: usize,
+    request_deadline: Duration,
+    keep_alive_idle: Duration,
+    keep_alive_max_requests: usize,
+    ws_write_timeout: Duration,
+    ws_frame_read_deadline: Duration,
+    ws_meter_refresh: Duration,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            max_conns: MAX_CONCURRENT_CONNS,
+            max_ws_clients: MAX_WS_CLIENTS,
+            request_deadline: HTTP_TOTAL_REQUEST_DEADLINE,
+            keep_alive_idle: HTTP_KEEP_ALIVE_IDLE_TIMEOUT,
+            keep_alive_max_requests: HTTP_KEEP_ALIVE_MAX_REQUESTS,
+            ws_write_timeout: WS_WRITE_TIMEOUT,
+            ws_frame_read_deadline: WS_FRAME_READ_DEADLINE,
+            ws_meter_refresh: WS_METER_REFRESH_INTERVAL,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedState {
+    rev: u64,
+    status_json: Arc<String>,
+    http_status_body: Arc<String>,
+    ws_state_frame: Arc<Vec<u8>>,
+}
+
 struct CoalescedStateCache {
     built_rev: u64,
     built_at: Instant,
-    frame_json: Arc<String>,
+    entry: Option<CachedState>,
 }
 
 impl CoalescedStateCache {
@@ -144,64 +217,507 @@ impl CoalescedStateCache {
         Self {
             built_rev: 0,
             built_at: Instant::now() - Duration::from_secs(10),
-            frame_json: Arc::new(String::new()),
+            entry: None,
         }
     }
+}
+
+enum WsOutbound {
+    Preframed {
+        bytes: Vec<u8>,
+        ack_rev: Option<u64>,
+    },
+}
+
+struct WsSessionState {
+    closed: bool,
+    command_in_flight: bool,
+    pending_state_rev: u64,
+    outbound: VecDeque<WsOutbound>,
+    close_code: Option<u16>,
+}
+
+struct WsSessionSignal {
+    id: u64,
+    closed: AtomicBool,
+    mu: Mutex<WsSessionState>,
+    cv: Condvar,
+    shutdown_stream: TcpStream,
+}
+
+struct WsSessionRegistry {
+    closed: bool,
+    next_id: u64,
+    sessions: Vec<Arc<WsSessionSignal>>,
 }
 
 struct ServerShared {
     bound_port: u16,
     token: String,
+    health_body: String,
+    limits: ServerLimits,
     callbacks: ControlApiCallbacks,
     stop: AtomicBool,
-    active_conns: AtomicUsize,
     ws_clients: AtomicUsize,
     state_rev: AtomicU64,
     state_cache: Mutex<CoalescedStateCache>,
+    ws_sessions: Mutex<WsSessionRegistry>,
 }
 
 impl ServerShared {
-    fn bump_state_rev(&self) -> u64 {
+    fn bump_state_rev_raw(&self) -> u64 {
         self.state_rev.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Return a coalesced serialized `{"event":"state",...}` JSON frame shared across all
-    /// connected WebSocket clients, re-serializing only when `state_rev` changed or the
-    /// throttled meter refresh interval elapsed.
-    fn get_coalesced_ws_state(&self, force_refresh: bool) -> (u64, Arc<String>) {
-        let cur_rev = self.state_rev.load(Ordering::Acquire);
+    fn notify_ws_sessions(&self, rev: u64, exclude_id: Option<u64>) {
+        // Clone the tiny session list (<= 16 Arcs) and drop the registry lock BEFORE touching any
+        // per-session mutex so no two locks are ever held simultaneously.
+        let targets: Vec<Arc<WsSessionSignal>> = {
+            let reg = self
+                .ws_sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if reg.sessions.is_empty() {
+                return;
+            }
+            reg.sessions.clone()
+        };
+        for sess in targets {
+            if exclude_id == Some(sess.id) {
+                continue;
+            }
+            let mut st = sess.mu.lock().unwrap_or_else(PoisonError::into_inner);
+            if rev > st.pending_state_rev {
+                st.pending_state_rev = rev;
+            }
+            sess.cv.notify_one();
+        }
+    }
+
+    fn bump_state_rev(&self) -> u64 {
+        let next = self.bump_state_rev_raw();
+        self.notify_ws_sessions(next, None);
+        next
+    }
+
+    fn register_ws_session(&self, shutdown_stream: TcpStream) -> Option<Arc<WsSessionSignal>> {
+        let mut reg = self
+            .ws_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if reg.closed || self.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let id = reg.next_id;
+        reg.next_id = reg.next_id.wrapping_add(1).max(1);
+        let sig = Arc::new(WsSessionSignal {
+            id,
+            closed: AtomicBool::new(false),
+            mu: Mutex::new(WsSessionState {
+                closed: false,
+                command_in_flight: false,
+                pending_state_rev: 0,
+                outbound: VecDeque::with_capacity(4),
+                close_code: None,
+            }),
+            cv: Condvar::new(),
+            shutdown_stream,
+        });
+        reg.sessions.push(Arc::clone(&sig));
+        Some(sig)
+    }
+
+    fn unregister_ws_session(&self, id: u64) {
+        let mut reg = self
+            .ws_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = reg.sessions.iter().position(|s| s.id == id) {
+            reg.sessions.swap_remove(pos);
+        }
+    }
+
+    fn begin_ws_shutdown(&self) {
+        let sessions: Vec<Arc<WsSessionSignal>> = {
+            let mut reg = self
+                .ws_sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            reg.closed = true;
+            std::mem::take(&mut reg.sessions)
+        };
+        for sess in sessions {
+            sess.closed.store(true, Ordering::Release);
+            {
+                let mut st = sess.mu.lock().unwrap_or_else(PoisonError::into_inner);
+                st.closed = true;
+                st.outbound.clear();
+                sess.cv.notify_one();
+            }
+            let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Return a coalesced snapshot shared across HTTP `GET /api/v1/status` and all connected
+    /// WebSocket clients, re-serializing only when `state_rev` changed or the throttled meter
+    /// refresh interval elapsed.
+    fn get_coalesced_state(&self, force_refresh: bool) -> CachedState {
         let mut cache = self
             .state_cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
+        let cur_rev = self.state_rev.load(Ordering::Acquire);
         let stale = force_refresh
-            || cache.frame_json.is_empty()
+            || cache.entry.is_none()
             || cache.built_rev != cur_rev
-            || cache.built_at.elapsed() >= WS_METER_REFRESH_INTERVAL;
+            || cache.built_at.elapsed() >= self.limits.ws_meter_refresh;
         if stale {
             let snap = (self.callbacks.on_get_snapshot)();
-            let raw = serde_json::json!({
-                "event": "state",
-                "rev": cur_rev,
-                "status": snap,
-            })
-            .to_string();
-            let json = bound_outbound_ws_json(raw, "state", Some(cur_rev), None);
+            let status_json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+            let mut http_body = String::with_capacity(status_json.len() + 24);
+            http_body.push_str(r#"{"ok":true,"status":"#);
+            http_body.push_str(&status_json);
+            http_body.push('}');
+
+            let mut ws_raw = String::with_capacity(status_json.len() + 48);
+            {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    ws_raw,
+                    r#"{{"event":"state","rev":{cur_rev},"status":{status_json}}}"#
+                );
+            }
+            let ws_json = bound_outbound_ws_json(ws_raw, "state", Some(cur_rev), None);
+            let mut ws_frame = Vec::with_capacity(ws_json.len() + 4);
+            let _ = encode_ws_frame_into(&mut ws_frame, 0x1, ws_json.as_bytes());
+
             cache.built_rev = cur_rev;
             cache.built_at = Instant::now();
-            cache.frame_json = Arc::new(json);
+            cache.entry = Some(CachedState {
+                rev: cur_rev,
+                status_json: Arc::new(status_json),
+                http_status_body: Arc::new(http_body),
+                ws_state_frame: Arc::new(ws_frame),
+            });
         }
-        (cache.built_rev, Arc::clone(&cache.frame_json))
+        cache
+            .entry
+            .as_ref()
+            .expect("coalesced state cache populated")
+            .clone()
     }
 }
 
-struct ConnSlotGuard {
-    shared: Arc<ServerShared>,
+struct ConnPoolState {
+    closed: bool,
+    pending: VecDeque<TcpStream>,
+    busy_workers: usize,
+    spawned_workers: usize,
+    active_streams: Vec<(u64, TcpStream)>,
+    next_conn_id: u64,
+    next_worker_id: u64,
 }
 
-impl Drop for ConnSlotGuard {
+struct ConnPool {
+    max_conns: usize,
+    shared: Arc<ServerShared>,
+    state: Mutex<ConnPoolState>,
+    available: Condvar,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl ConnPool {
+    fn new(shared: Arc<ServerShared>) -> Arc<Self> {
+        let cap = shared.limits.max_conns.max(1);
+        Arc::new(Self {
+            max_conns: cap,
+            shared,
+            state: Mutex::new(ConnPoolState {
+                closed: false,
+                pending: VecDeque::with_capacity(cap),
+                busy_workers: 0,
+                spawned_workers: 0,
+                active_streams: Vec::with_capacity(cap),
+                next_conn_id: 1,
+                next_worker_id: 1,
+            }),
+            available: Condvar::new(),
+            workers: Mutex::new(Vec::with_capacity(cap)),
+        })
+    }
+
+    fn dispatch(self: &Arc<Self>, stream: TcpStream) -> Result<(), TcpStream> {
+        let worker_id = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.closed {
+                return Ok(());
+            }
+            let in_flight = st.pending.len().saturating_add(st.busy_workers);
+            if in_flight >= self.max_conns {
+                return Err(stream);
+            }
+            st.pending.push_back(stream);
+            let idle_workers = st.spawned_workers.saturating_sub(st.busy_workers);
+            let should_spawn =
+                st.pending.len() > idle_workers && st.spawned_workers < self.max_conns;
+            let id = if should_spawn {
+                st.spawned_workers += 1;
+                let id = st.next_worker_id;
+                st.next_worker_id = st.next_worker_id.wrapping_add(1).max(1);
+                Some(id)
+            } else {
+                None
+            };
+            self.available.notify_one();
+            id
+        };
+
+        if let Some(id) = worker_id {
+            let pool = Arc::clone(self);
+            match thread::Builder::new()
+                .name(format!("wisp-ctrl-worker-{id}"))
+                .spawn(move || run_conn_worker(pool))
+            {
+                Ok(handle) => {
+                    let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+                    workers.retain(|h| !h.is_finished());
+                    workers.push(handle);
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to spawn Control API worker thread");
+                    let orphaned = {
+                        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        st.spawned_workers = st.spawned_workers.saturating_sub(1);
+                        if st.spawned_workers == 0 {
+                            st.pending.pop_back()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(s) = orphaned {
+                        reject_overloaded(s);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Allow HTTP/1.1 keep-alive only when sufficient free slots remain so idle persistent
+    /// connections cannot starve incoming bursts under load.
+    fn should_allow_keep_alive(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.closed {
+            return false;
+        }
+        let in_flight = st.pending.len().saturating_add(st.busy_workers);
+        let headroom = KEEP_ALIVE_HEADROOM_SLOTS.min(self.max_conns / 2);
+        in_flight <= self.max_conns.saturating_sub(headroom)
+    }
+
+    fn begin_shutdown(&self) {
+        let to_close: Vec<TcpStream> = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.closed = true;
+            st.pending.clear();
+            st.active_streams.drain(..).map(|(_, s)| s).collect()
+        };
+        for stream in to_close {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        self.available.notify_all();
+    }
+
+    fn shutdown_and_join(&self) {
+        self.begin_shutdown();
+        let handles: Vec<JoinHandle<()>> = {
+            let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *workers)
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn spawned_workers(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawned_workers
+    }
+}
+
+struct WorkerLifetimeGuard<'a> {
+    pool: &'a ConnPool,
+    disarmed: bool,
+}
+
+impl WorkerLifetimeGuard<'_> {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for WorkerLifetimeGuard<'_> {
     fn drop(&mut self) {
-        self.shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+        if self.disarmed {
+            return;
+        }
+        let orphaned: Vec<TcpStream> = {
+            let mut st = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.spawned_workers = st.spawned_workers.saturating_sub(1);
+            if st.spawned_workers == 0 && !st.closed {
+                st.pending.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for stream in orphaned {
+            reject_overloaded(stream);
+        }
+    }
+}
+
+struct BusyWorkerGuard<'a> {
+    pool: &'a ConnPool,
+}
+
+impl Drop for BusyWorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.busy_workers = st.busy_workers.saturating_sub(1);
+    }
+}
+
+struct ActiveStreamGuard<'a> {
+    pool: &'a ConnPool,
+    conn_id: u64,
+}
+
+impl Drop for ActiveStreamGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = st
+            .active_streams
+            .iter()
+            .position(|(id, _)| *id == self.conn_id)
+        {
+            st.active_streams.swap_remove(pos);
+        }
+    }
+}
+
+fn reject_overloaded(mut stream: TcpStream) {
+    // Non-blocking best-effort 503 so connection floods never block accept().
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_nonblocking(true);
+    let _ = stream.write(HTTP_503_OVERLOADED_RESPONSE);
+    // Drain already-buffered request bytes (bounded, non-blocking) and half-close writes before
+    // dropping so Windows Winsock sends a clean FIN rather than a TCP RST that wipes the 503.
+    let mut drain = [0_u8; 4096];
+    for _ in 0..4 {
+        match stream.read(&mut drain) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
+fn run_conn_worker(pool: Arc<ConnPool>) {
+    let mut lifetime_guard = WorkerLifetimeGuard {
+        pool: &pool,
+        disarmed: false,
+    };
+    let mut bufs = WorkerBuffers::new();
+
+    loop {
+        let (stream, conn_id) = {
+            let mut st = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if st.closed {
+                    return;
+                }
+                if let Some(stream) = st.pending.pop_front() {
+                    st.busy_workers += 1;
+                    let conn_id = st.next_conn_id;
+                    st.next_conn_id = st.next_conn_id.wrapping_add(1).max(1);
+                    if let Ok(cloned) = stream.try_clone() {
+                        st.active_streams.push((conn_id, cloned));
+                    }
+                    break (stream, conn_id);
+                }
+                let (next_st, timeout_res) = pool
+                    .available
+                    .wait_timeout(st, WORKER_IDLE_RETIRE_TIMEOUT)
+                    .unwrap_or_else(PoisonError::into_inner);
+                st = next_st;
+                if timeout_res.timed_out() && st.pending.is_empty() && !st.closed {
+                    st.spawned_workers = st.spawned_workers.saturating_sub(1);
+                    lifetime_guard.disarm();
+                    return;
+                }
+            }
+        };
+
+        let _busy_guard = BusyWorkerGuard { pool: &pool };
+        let _stream_guard = ActiveStreamGuard {
+            pool: &pool,
+            conn_id,
+        };
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            handle_connection(stream, &pool, &mut bufs);
+        }));
+        if outcome.is_err() {
+            warn!("Control API worker recovered from unexpected panic while handling connection");
+        }
+        bufs.shrink_if_oversized();
+    }
+}
+
+struct WorkerBuffers {
+    raw: Vec<u8>,
+    write: Vec<u8>,
+    body: String,
+    chunk: [u8; 4096],
+}
+
+impl WorkerBuffers {
+    fn new() -> Self {
+        Self {
+            raw: Vec::with_capacity(4096),
+            write: Vec::with_capacity(4096),
+            body: String::with_capacity(2048),
+            chunk: [0_u8; 4096],
+        }
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        if self.raw.capacity() > 16 * 1024 {
+            self.raw.clear();
+            self.raw.shrink_to(4096);
+        }
+        if self.write.capacity() > 16 * 1024 {
+            self.write.clear();
+            self.write.shrink_to(4096);
+        }
+        if self.body.capacity() > 16 * 1024 {
+            self.body.clear();
+            self.body.shrink_to(2048);
+        }
     }
 }
 
@@ -211,6 +727,8 @@ pub struct ControlApiServer {
     addr: SocketAddr,
     port_cfg: u16,
     shared: Arc<ServerShared>,
+    pool: Arc<ConnPool>,
+    listener_exited: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -218,6 +736,14 @@ impl ControlApiServer {
     pub fn start(
         cfg: &RemoteControlConfig,
         callbacks: ControlApiCallbacks,
+    ) -> Result<Self, RemoteControlStatus> {
+        Self::start_with_limits(cfg, callbacks, ServerLimits::default())
+    }
+
+    fn start_with_limits(
+        cfg: &RemoteControlConfig,
+        callbacks: ControlApiCallbacks,
+        limits: ServerLimits,
     ) -> Result<Self, RemoteControlStatus> {
         let token = cfg.auth_token.trim().to_string();
         if token.is_empty() {
@@ -243,17 +769,36 @@ impl ControlApiServer {
                 detail: format!("local_addr failed: {err}"),
             })?;
 
+        let health_body = serde_json::json!({
+            "ok": true,
+            "app": "wisp",
+            "version": replay_core::APP_VERSION,
+            "protocol": 1,
+            "auth_required": true,
+        })
+        .to_string();
+
         let shared = Arc::new(ServerShared {
             bound_port: addr.port(),
             token,
+            health_body,
+            limits,
             callbacks,
             stop: AtomicBool::new(false),
-            active_conns: AtomicUsize::new(0),
             ws_clients: AtomicUsize::new(0),
             state_rev: AtomicU64::new(1),
             state_cache: Mutex::new(CoalescedStateCache::new()),
+            ws_sessions: Mutex::new(WsSessionRegistry {
+                closed: false,
+                next_id: 1,
+                sessions: Vec::with_capacity(limits.max_ws_clients.min(MAX_WS_CLIENTS)),
+            }),
         });
+        let pool = ConnPool::new(Arc::clone(&shared));
+        let listener_exited = Arc::new(AtomicBool::new(false));
         let shared_bg = Arc::clone(&shared);
+        let pool_bg = Arc::clone(&pool);
+        let exited_bg = Arc::clone(&listener_exited);
 
         info!(
             port = addr.port(),
@@ -268,32 +813,23 @@ impl ControlApiServer {
                     if shared_bg.stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let Ok(mut stream) = incoming else {
+                    let Ok(stream) = incoming else {
                         continue;
                     };
-                    // Enforce strict global connection cap before spawning any handler thread.
-                    let prev = shared_bg.active_conns.fetch_add(1, Ordering::AcqRel);
-                    if prev >= MAX_CONCURRENT_CONNS {
-                        shared_bg.active_conns.fetch_sub(1, Ordering::AcqRel);
-                        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-                        write_http_json(
-                            &mut stream,
-                            503,
-                            "Service Unavailable",
-                            r#"{"ok":false,"error":"too many concurrent control connections"}"#,
-                        );
-                        continue;
+                    if shared_bg.stop.load(Ordering::Acquire) {
+                        break;
                     }
-                    let guard = ConnSlotGuard {
-                        shared: Arc::clone(&shared_bg),
-                    };
-                    let _ = thread::Builder::new()
-                        .name("wisp-ctrl-conn".into())
-                        .spawn(move || {
-                            let _conn_guard = guard;
-                            handle_connection(stream, &_conn_guard.shared);
-                        });
+                    let _ = stream.set_nodelay(true);
+                    if let Err(excess_stream) = pool_bg.dispatch(stream)
+                        && !shared_bg.stop.load(Ordering::Acquire)
+                    {
+                        reject_overloaded(excess_stream);
+                    }
                 }
+                exited_bg.store(true, Ordering::Release);
+                drop(listener);
+                shared_bg.begin_ws_shutdown();
+                pool_bg.shutdown_and_join();
             })
             .map_err(|err| RemoteControlStatus::Error {
                 detail: format!("spawn control API thread failed: {err}"),
@@ -303,6 +839,8 @@ impl ControlApiServer {
             addr,
             port_cfg: cfg.port,
             shared,
+            pool,
+            listener_exited,
             join: Some(join),
         })
     }
@@ -311,6 +849,11 @@ impl ControlApiServer {
     #[must_use]
     pub const fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    #[cfg(test)]
+    fn spawned_workers(&self) -> usize {
+        self.pool.spawned_workers()
     }
 
     #[must_use]
@@ -338,8 +881,12 @@ impl ControlApiServer {
 
     fn stop_inner(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+        self.shared.begin_ws_shutdown();
+        self.pool.begin_shutdown();
         if let Some(j) = self.join.take() {
+            if !self.listener_exited.load(Ordering::Acquire) {
+                let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+            }
             let _ = j.join();
         }
     }
@@ -419,36 +966,249 @@ fn is_valid_websocket_key(raw: &str) -> bool {
         .is_ok_and(|bytes| bytes.len() == 16)
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, HttpParseError> {
-    let mut raw = Vec::with_capacity(1024);
-    let mut byte = [0_u8; 512];
-    let header_end = loop {
-        let n = stream.read(&mut byte).map_err(|_| HttpParseError {
-            status: 400,
-            reason: "Bad Request",
-            detail: "connection read failed before complete HTTP headers",
-        })?;
-        if n == 0 {
-            return Err(HttpParseError {
-                status: 400,
-                reason: "Bad Request",
-                detail: "unexpected EOF before HTTP headers",
-            });
+enum ReadHttpOutcome {
+    Request(ParsedHttpRequest),
+    CloseQuietly,
+    Error(HttpParseError),
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    bufs: &mut WorkerBuffers,
+    stop: &AtomicBool,
+    request_deadline_dur: Duration,
+    idle_wait_dur: Option<Duration>,
+    current_timeout: &mut Option<Duration>,
+) -> ReadHttpOutcome {
+    bufs.raw.clear();
+
+    // For subsequent requests on a keep-alive connection, wait up to `idle_wait_dur` for the
+    // first byte. Clean EOF or idle expiry closes the connection quietly without a 408 error.
+    let deadline = if let Some(idle_dur) = idle_wait_dur {
+        let idle_deadline = Instant::now() + idle_dur;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return ReadHttpOutcome::CloseQuietly;
+            }
+            let Some(remaining) = idle_deadline.checked_duration_since(Instant::now()) else {
+                return ReadHttpOutcome::CloseQuietly;
+            };
+            if remaining.is_zero() {
+                return ReadHttpOutcome::CloseQuietly;
+            }
+            let slice = remaining
+                .min(HTTP_READ_SLICE_TIMEOUT)
+                .max(Duration::from_millis(1));
+            if *current_timeout != Some(slice) {
+                let _ = stream.set_read_timeout(Some(slice));
+                *current_timeout = Some(slice);
+            }
+            match stream.read(&mut bufs.chunk) {
+                Ok(0) => return ReadHttpOutcome::CloseQuietly,
+                Ok(n) => {
+                    bufs.raw.extend_from_slice(&bufs.chunk[..n]);
+                    break Instant::now() + request_deadline_dur;
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return ReadHttpOutcome::CloseQuietly,
+            }
         }
-        raw.extend_from_slice(&byte[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+    } else {
+        Instant::now() + request_deadline_dur
+    };
+
+    let mut scan_from = 0usize;
+    let header_end = loop {
+        if let Some(rel_pos) = bufs.raw[scan_from..]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+        {
+            let pos = scan_from + rel_pos;
+            if pos > MAX_HTTP_HEADER_BYTES {
+                return ReadHttpOutcome::Error(HttpParseError {
+                    status: 431,
+                    reason: "Request Header Fields Too Large",
+                    detail: "HTTP headers exceed 16 KiB limit",
+                });
+            }
             break pos;
         }
-        if raw.len() > MAX_HTTP_HEADER_BYTES {
-            return Err(HttpParseError {
+        if bufs.raw.len() > MAX_HTTP_HEADER_BYTES {
+            return ReadHttpOutcome::Error(HttpParseError {
                 status: 431,
                 reason: "Request Header Fields Too Large",
                 detail: "HTTP headers exceed 16 KiB limit",
             });
         }
+        scan_from = bufs.raw.len().saturating_sub(3);
+
+        if stop.load(Ordering::Acquire) {
+            return ReadHttpOutcome::CloseQuietly;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return ReadHttpOutcome::Error(HttpParseError {
+                status: 408,
+                reason: "Request Timeout",
+                detail: "HTTP request timed out before complete headers",
+            });
+        };
+        if remaining.is_zero() {
+            return ReadHttpOutcome::Error(HttpParseError {
+                status: 408,
+                reason: "Request Timeout",
+                detail: "HTTP request timed out before complete headers",
+            });
+        }
+        let slice = remaining
+            .min(HTTP_READ_SLICE_TIMEOUT)
+            .max(Duration::from_millis(1));
+        if *current_timeout != Some(slice) {
+            let _ = stream.set_read_timeout(Some(slice));
+            *current_timeout = Some(slice);
+        }
+
+        let n = match stream.read(&mut bufs.chunk) {
+            Ok(0) => {
+                if bufs.raw.is_empty() {
+                    return ReadHttpOutcome::CloseQuietly;
+                }
+                return ReadHttpOutcome::Error(HttpParseError {
+                    status: 400,
+                    reason: "Bad Request",
+                    detail: "unexpected EOF before HTTP headers",
+                });
+            }
+            Ok(n) => n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                if bufs.raw.is_empty() {
+                    return ReadHttpOutcome::CloseQuietly;
+                }
+                return ReadHttpOutcome::Error(HttpParseError {
+                    status: 400,
+                    reason: "Bad Request",
+                    detail: "connection read failed before complete HTTP headers",
+                });
+            }
+        };
+        bufs.raw.extend_from_slice(&bufs.chunk[..n]);
     };
 
-    let head_str = std::str::from_utf8(&raw[..header_end]).map_err(|_| HttpParseError {
+    let (method, path, headers, content_len) = match parse_http_head(&bufs.raw[..header_end]) {
+        Ok(v) => v,
+        Err(err) => return ReadHttpOutcome::Error(err),
+    };
+
+    let body_start = header_end + 4;
+    let Some(expected_total) = body_start.checked_add(content_len) else {
+        return ReadHttpOutcome::Error(HttpParseError {
+            status: 413,
+            reason: "Payload Too Large",
+            detail: "request body exceeds 64 KiB limit",
+        });
+    };
+    if bufs.raw.len() > expected_total {
+        return ReadHttpOutcome::Error(HttpParseError {
+            status: 400,
+            reason: "Bad Request",
+            detail: "request body contains unexpected bytes beyond Content-Length",
+        });
+    }
+    while bufs.raw.len() < expected_total {
+        if stop.load(Ordering::Acquire) {
+            return ReadHttpOutcome::CloseQuietly;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return ReadHttpOutcome::Error(HttpParseError {
+                status: 408,
+                reason: "Request Timeout",
+                detail: "HTTP request timed out before complete body",
+            });
+        };
+        if remaining.is_zero() {
+            return ReadHttpOutcome::Error(HttpParseError {
+                status: 408,
+                reason: "Request Timeout",
+                detail: "HTTP request timed out before complete body",
+            });
+        }
+        let slice = remaining
+            .min(HTTP_READ_SLICE_TIMEOUT)
+            .max(Duration::from_millis(1));
+        if *current_timeout != Some(slice) {
+            let _ = stream.set_read_timeout(Some(slice));
+            *current_timeout = Some(slice);
+        }
+
+        let rem = expected_total - bufs.raw.len();
+        let to_read = rem.min(bufs.chunk.len());
+        let n = match stream.read(&mut bufs.chunk[..to_read]) {
+            Ok(0) => {
+                return ReadHttpOutcome::Error(HttpParseError {
+                    status: 400,
+                    reason: "Bad Request",
+                    detail: "unexpected EOF before Content-Length bytes received",
+                });
+            }
+            Ok(n) => n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                return ReadHttpOutcome::Error(HttpParseError {
+                    status: 400,
+                    reason: "Bad Request",
+                    detail: "truncated request body",
+                });
+            }
+        };
+        bufs.raw.extend_from_slice(&bufs.chunk[..n]);
+    }
+    if method == "GET" && content_len > 0 {
+        return ReadHttpOutcome::Error(HttpParseError {
+            status: 400,
+            reason: "Bad Request",
+            detail: "GET requests must not include a request body",
+        });
+    }
+
+    let body = if content_len == 0 {
+        Vec::new()
+    } else {
+        bufs.raw[body_start..expected_total].to_vec()
+    };
+
+    ReadHttpOutcome::Request(ParsedHttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn parse_http_head(
+    head_bytes: &[u8],
+) -> Result<(String, String, HashMap<String, String>, usize), HttpParseError> {
+    let head_str = std::str::from_utf8(head_bytes).map_err(|_| HttpParseError {
         status: 400,
         reason: "Bad Request",
         detail: "HTTP headers must be valid UTF-8",
@@ -459,17 +1219,23 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, HttpPa
         reason: "Bad Request",
         detail: "missing HTTP request line",
     })?;
-    let parts: Vec<&str> = req_line.split(' ').collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+    let mut parts = req_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(HttpParseError {
+            status: 400,
+            reason: "Bad Request",
+            detail: "malformed HTTP/1.1 request line",
+        });
+    };
+    if method.is_empty() || target.is_empty() || version.is_empty() {
         return Err(HttpParseError {
             status: 400,
             reason: "Bad Request",
             detail: "malformed HTTP/1.1 request line",
         });
     }
-    let method = parts[0];
-    let target = parts[1];
-    let version = parts[2];
 
     if !is_rfc7230_token(method) {
         return Err(HttpParseError {
@@ -584,45 +1350,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, HttpPa
         0
     };
 
-    let mut body = raw[(header_end + 4)..].to_vec();
-    if body.len() > content_len {
-        return Err(HttpParseError {
-            status: 400,
-            reason: "Bad Request",
-            detail: "request body contains unexpected bytes beyond Content-Length",
-        });
-    }
-    while body.len() < content_len {
-        let rem = content_len - body.len();
-        let mut chunk = vec![0_u8; rem.min(4096)];
-        let n = stream.read(&mut chunk).map_err(|_| HttpParseError {
-            status: 400,
-            reason: "Bad Request",
-            detail: "truncated request body",
-        })?;
-        if n == 0 {
-            return Err(HttpParseError {
-                status: 400,
-                reason: "Bad Request",
-                detail: "unexpected EOF before Content-Length bytes received",
-            });
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    if method == "GET" && content_len > 0 {
-        return Err(HttpParseError {
-            status: 400,
-            reason: "Bad Request",
-            detail: "GET requests must not include a request body",
-        });
-    }
-
-    Ok(ParsedHttpRequest {
-        method: method.to_string(),
-        path,
-        headers,
-        body,
-    })
+    Ok((method.to_string(), path, headers, content_len))
 }
 
 /// DNS-rebinding defense: require `Host` to be strictly loopback (`127.0.0.1`, `localhost`, or
@@ -694,247 +1422,440 @@ fn verify_auth(expected_token: &str, req: &ParsedHttpRequest) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+enum KeepAliveHeader {
+    Close,
+    KeepAlive {
+        idle_secs: u64,
+        remaining_reqs: usize,
+    },
+}
+
 fn write_http_json_with_headers(
     stream: &mut TcpStream,
+    write_buf: &mut Vec<u8>,
+    status_code: u16,
+    reason: &str,
+    extra_headers: &str,
+    body_json: &str,
+    keep_alive: KeepAliveHeader,
+) -> io::Result<()> {
+    write_buf.clear();
+    let _ = write!(
+        write_buf,
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n{extra_headers}",
+        body_json.len()
+    );
+    match keep_alive {
+        KeepAliveHeader::KeepAlive {
+            idle_secs,
+            remaining_reqs,
+        } => {
+            let _ = write!(
+                write_buf,
+                "Connection: keep-alive\r\nKeep-Alive: timeout={idle_secs}, max={remaining_reqs}\r\n\r\n"
+            );
+        }
+        KeepAliveHeader::Close => {
+            write_buf.extend_from_slice(b"Connection: close\r\n\r\n");
+        }
+    }
+    write_buf.extend_from_slice(body_json.as_bytes());
+    stream.write_all(write_buf)
+}
+
+fn close_http_stream_gracefully(stream: &mut TcpStream) {
+    // Non-blocking drain of any already-buffered unread bytes + write-side FIN prevents Windows
+    // Winsock from emitting a TCP RST that wipes an error response (`400`/`413`/`431`/`408`).
+    let _ = stream.set_nonblocking(true);
+    let mut drain = [0_u8; 4096];
+    for _ in 0..4 {
+        match stream.read(&mut drain) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
+fn write_http_error_and_close(
+    stream: &mut TcpStream,
+    write_buf: &mut Vec<u8>,
     status_code: u16,
     reason: &str,
     extra_headers: &str,
     body_json: &str,
 ) {
-    let resp = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n{extra_headers}Connection: close\r\n\r\n{body_json}",
-        body_json.len()
+    let _ = stream.set_write_timeout(Some(HTTP_ERROR_WRITE_TIMEOUT));
+    let _ = write_http_json_with_headers(
+        stream,
+        write_buf,
+        status_code,
+        reason,
+        extra_headers,
+        body_json,
+        KeepAliveHeader::Close,
     );
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.flush();
+    close_http_stream_gracefully(stream);
 }
 
-fn write_http_json(stream: &mut TcpStream, status_code: u16, reason: &str, body_json: &str) {
-    write_http_json_with_headers(stream, status_code, reason, "", body_json);
+struct WsClientSlotGuard<'a> {
+    shared: &'a ServerShared,
+    notified_connect: bool,
 }
 
-fn handle_connection(mut stream: TcpStream, shared: &ServerShared) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let req = match read_http_request(&mut stream) {
-        Ok(r) => r,
-        Err(err) => {
-            let extra = if err.status == 405 {
-                "Allow: GET, POST\r\n"
-            } else {
-                ""
-            };
-            let body = serde_json::json!({
-                "ok": false,
-                "error": err.detail,
-            })
-            .to_string();
-            write_http_json_with_headers(&mut stream, err.status, err.reason, extra, &body);
-            return;
-        }
-    };
-
-    // Enforce Host header loopback check on every request (DNS-rebinding defense).
-    if !is_valid_loopback_host(
-        req.headers.get("host").map(String::as_str),
-        shared.bound_port,
-    ) {
-        write_http_json(
-            &mut stream,
-            403,
-            "Forbidden",
-            r#"{"ok":false,"error":"forbidden: Host header must be loopback"}"#,
-        );
-        return;
-    }
-
-    if req.method == "GET" && req.path == "/api/v1/health" {
-        let body = serde_json::json!({
-            "ok": true,
-            "app": "wisp",
-            "version": replay_core::APP_VERSION,
-            "protocol": 1,
-            "auth_required": true,
-        })
-        .to_string();
-        write_http_json(&mut stream, 200, "OK", &body);
-        return;
-    }
-
-    // Reject cross-site browser Origin headers on mutating HTTP actions and WebSocket upgrades.
-    let requires_origin_check = (req.method == "POST" && req.path == "/api/v1/action")
-        || (req.method == "GET" && req.path == "/api/v1/ws");
-    if requires_origin_check
-        && !is_valid_loopback_origin(req.headers.get("origin").map(String::as_str))
-    {
-        write_http_json(
-            &mut stream,
-            403,
-            "Forbidden",
-            r#"{"ok":false,"error":"forbidden: cross-origin browser requests are blocked"}"#,
-        );
-        return;
-    }
-
-    if !verify_auth(&shared.token, &req) {
-        write_http_json(
-            &mut stream,
-            401,
-            "Unauthorized",
-            r#"{"ok":false,"error":"unauthorized: supply Authorization: Bearer <token> or X-Wisp-Token header (query tokens are rejected)"}"#,
-        );
-        return;
-    }
-
-    // Strict RFC 6455 WebSocket upgrade on `GET /api/v1/ws`
-    if req.method == "GET" && req.path == "/api/v1/ws" {
-        let has_ws_upgrade = req
-            .headers
-            .get("upgrade")
-            .is_some_and(|v| header_has_token_ci(v, "websocket"));
-        let has_conn_upgrade = req
-            .headers
-            .get("connection")
-            .is_some_and(|v| header_has_token_ci(v, "upgrade"));
-        if !has_ws_upgrade || !has_conn_upgrade {
-            write_http_json(
-                &mut stream,
-                400,
-                "Bad Request",
-                r#"{"ok":false,"error":"invalid WebSocket handshake: require Upgrade: websocket and Connection: Upgrade"}"#,
-            );
-            return;
-        }
-        match req.headers.get("sec-websocket-version").map(String::as_str) {
-            Some("13") => {}
-            _ => {
-                write_http_json_with_headers(
-                    &mut stream,
-                    426,
-                    "Upgrade Required",
-                    "Sec-WebSocket-Version: 13\r\n",
-                    r#"{"ok":false,"error":"unsupported WebSocket version; require Sec-WebSocket-Version: 13"}"#,
-                );
-                return;
-            }
-        }
-        let Some(ws_key) = req
-            .headers
-            .get("sec-websocket-key")
-            .filter(|k| is_valid_websocket_key(k))
-        else {
-            write_http_json(
-                &mut stream,
-                400,
-                "Bad Request",
-                r#"{"ok":false,"error":"invalid Sec-WebSocket-Key (must be 16-byte base64 nonce)"}"#,
-            );
-            return;
-        };
-
-        let prev_ws = shared.ws_clients.fetch_add(1, Ordering::AcqRel);
-        if prev_ws >= MAX_WS_CLIENTS {
-            shared.ws_clients.fetch_sub(1, Ordering::AcqRel);
-            write_http_json(
-                &mut stream,
-                503,
-                "Service Unavailable",
-                r#"{"ok":false,"error":"maximum concurrent WebSocket clients reached"}"#,
-            );
-            return;
-        }
-        let accept = compute_websocket_accept(ws_key.trim());
-        let handshake = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        if stream.write_all(handshake.as_bytes()).is_err() || stream.flush().is_err() {
-            shared.ws_clients.fetch_sub(1, Ordering::AcqRel);
-            return;
-        }
-        let count = prev_ws + 1;
-        (shared.callbacks.on_ws_count_changed)(count);
-        debug!(
-            ws_clients = count,
-            "localhost Control API WebSocket connected"
-        );
-
-        run_websocket_session(stream, shared);
-
-        let after = shared
+impl Drop for WsClientSlotGuard<'_> {
+    fn drop(&mut self) {
+        let after = self
+            .shared
             .ws_clients
             .fetch_sub(1, Ordering::AcqRel)
             .saturating_sub(1);
-        (shared.callbacks.on_ws_count_changed)(after);
-        debug!(
-            ws_clients = after,
-            "localhost Control API WebSocket disconnected"
-        );
-        return;
-    }
-
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/v1/status") => {
-            let snap = (shared.callbacks.on_get_snapshot)();
-            let body = serde_json::json!({
-                "ok": true,
-                "status": snap,
-            })
-            .to_string();
-            write_http_json(&mut stream, 200, "OK", &body);
+        if self.notified_connect {
+            (self.shared.callbacks.on_ws_count_changed)(after);
+            debug!(
+                ws_clients = after,
+                "localhost Control API WebSocket disconnected"
+            );
         }
-        ("POST", "/api/v1/action") => {
-            let action: RemoteControlAction = match parse_remote_control_action_json(&req.body) {
-                Ok(a) => a,
-                Err(err) => {
-                    let body = serde_json::json!({
-                        "ok": false,
-                        "error": err,
-                    })
-                    .to_string();
-                    write_http_json(&mut stream, 400, "Bad Request", &body);
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, pool: &ConnPool, bufs: &mut WorkerBuffers) {
+    let shared = &pool.shared;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
+
+    let max_reqs = shared.limits.keep_alive_max_requests.max(1);
+    let idle_secs = shared.limits.keep_alive_idle.as_secs().max(1);
+    let mut read_timeout: Option<Duration> = None;
+
+    for req_index in 0..max_reqs {
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let idle_wait = if req_index == 0 {
+            None
+        } else {
+            Some(shared.limits.keep_alive_idle)
+        };
+        let req = match read_http_request(
+            &mut stream,
+            bufs,
+            &shared.stop,
+            shared.limits.request_deadline,
+            idle_wait,
+            &mut read_timeout,
+        ) {
+            ReadHttpOutcome::Request(r) => r,
+            ReadHttpOutcome::CloseQuietly => return,
+            ReadHttpOutcome::Error(err) => {
+                let extra = if err.status == 405 {
+                    "Allow: GET, POST\r\n"
+                } else {
+                    ""
+                };
+                let body = serde_json::json!({
+                    "ok": false,
+                    "error": err.detail,
+                })
+                .to_string();
+                write_http_error_and_close(
+                    &mut stream,
+                    &mut bufs.write,
+                    err.status,
+                    err.reason,
+                    extra,
+                    &body,
+                );
+                return;
+            }
+        };
+
+        // Enforce Host header loopback check on every request (DNS-rebinding defense).
+        if !is_valid_loopback_host(
+            req.headers.get("host").map(String::as_str),
+            shared.bound_port,
+        ) {
+            write_http_error_and_close(
+                &mut stream,
+                &mut bufs.write,
+                403,
+                "Forbidden",
+                "",
+                r#"{"ok":false,"error":"forbidden: Host header must be loopback"}"#,
+            );
+            return;
+        }
+
+        let client_wants_close = req
+            .headers
+            .get("connection")
+            .is_some_and(|v| header_has_token_ci(v, "close"));
+        let remaining_reqs = max_reqs.saturating_sub(req_index + 1);
+        let can_keep_alive = !client_wants_close
+            && remaining_reqs > 0
+            && !shared.stop.load(Ordering::Acquire)
+            && pool.should_allow_keep_alive();
+        let ka_hdr = if can_keep_alive {
+            KeepAliveHeader::KeepAlive {
+                idle_secs,
+                remaining_reqs,
+            }
+        } else {
+            KeepAliveHeader::Close
+        };
+
+        if req.method == "GET" && req.path == "/api/v1/health" {
+            if write_http_json_with_headers(
+                &mut stream,
+                &mut bufs.write,
+                200,
+                "OK",
+                "",
+                &shared.health_body,
+                ka_hdr,
+            )
+            .is_err()
+                || !can_keep_alive
+            {
+                close_http_stream_gracefully(&mut stream);
+                return;
+            }
+            continue;
+        }
+
+        // Reject cross-site browser Origin headers on mutating HTTP actions and WebSocket upgrades.
+        let requires_origin_check = (req.method == "POST" && req.path == "/api/v1/action")
+            || (req.method == "GET" && req.path == "/api/v1/ws");
+        if requires_origin_check
+            && !is_valid_loopback_origin(req.headers.get("origin").map(String::as_str))
+        {
+            write_http_error_and_close(
+                &mut stream,
+                &mut bufs.write,
+                403,
+                "Forbidden",
+                "",
+                r#"{"ok":false,"error":"forbidden: cross-origin browser requests are blocked"}"#,
+            );
+            return;
+        }
+
+        if !verify_auth(&shared.token, &req) {
+            write_http_error_and_close(
+                &mut stream,
+                &mut bufs.write,
+                401,
+                "Unauthorized",
+                "",
+                r#"{"ok":false,"error":"unauthorized: supply Authorization: Bearer <token> or X-Wisp-Token header (query tokens are rejected)"}"#,
+            );
+            return;
+        }
+
+        // Strict RFC 6455 WebSocket upgrade on `GET /api/v1/ws`
+        if req.method == "GET" && req.path == "/api/v1/ws" {
+            let has_ws_upgrade = req
+                .headers
+                .get("upgrade")
+                .is_some_and(|v| header_has_token_ci(v, "websocket"));
+            let has_conn_upgrade = req
+                .headers
+                .get("connection")
+                .is_some_and(|v| header_has_token_ci(v, "upgrade"));
+            if !has_ws_upgrade || !has_conn_upgrade {
+                write_http_error_and_close(
+                    &mut stream,
+                    &mut bufs.write,
+                    400,
+                    "Bad Request",
+                    "",
+                    r#"{"ok":false,"error":"invalid WebSocket handshake: require Upgrade: websocket and Connection: Upgrade"}"#,
+                );
+                return;
+            }
+            match req.headers.get("sec-websocket-version").map(String::as_str) {
+                Some("13") => {}
+                _ => {
+                    write_http_error_and_close(
+                        &mut stream,
+                        &mut bufs.write,
+                        426,
+                        "Upgrade Required",
+                        "Sec-WebSocket-Version: 13\r\n",
+                        r#"{"ok":false,"error":"unsupported WebSocket version; require Sec-WebSocket-Version: 13"}"#,
+                    );
                     return;
                 }
+            }
+            let Some(ws_key) = req
+                .headers
+                .get("sec-websocket-key")
+                .filter(|k| is_valid_websocket_key(k))
+            else {
+                write_http_error_and_close(
+                    &mut stream,
+                    &mut bufs.write,
+                    400,
+                    "Bad Request",
+                    "",
+                    r#"{"ok":false,"error":"invalid Sec-WebSocket-Key (must be 16-byte base64 nonce)"}"#,
+                );
+                return;
             };
-            match (shared.callbacks.on_action)(action) {
-                Ok(effect) => {
-                    shared.bump_state_rev();
-                    let snap = (shared.callbacks.on_get_snapshot)();
-                    let body = serde_json::json!({
-                        "ok": true,
-                        "effect": effect,
-                        "status": snap,
-                    })
-                    .to_string();
-                    write_http_json(&mut stream, 200, "OK", &body);
+
+            let prev_ws = shared.ws_clients.fetch_add(1, Ordering::AcqRel);
+            if prev_ws >= shared.limits.max_ws_clients {
+                shared.ws_clients.fetch_sub(1, Ordering::AcqRel);
+                write_http_error_and_close(
+                    &mut stream,
+                    &mut bufs.write,
+                    503,
+                    "Service Unavailable",
+                    "",
+                    r#"{"ok":false,"error":"maximum concurrent WebSocket clients reached"}"#,
+                );
+                return;
+            }
+            let mut ws_guard = WsClientSlotGuard {
+                shared,
+                notified_connect: false,
+            };
+            let accept = compute_websocket_accept(ws_key.trim());
+            bufs.write.clear();
+            let _ = write!(
+                bufs.write,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            if stream.write_all(&bufs.write).is_err() {
+                return;
+            }
+            let count = prev_ws + 1;
+            ws_guard.notified_connect = true;
+            (shared.callbacks.on_ws_count_changed)(count);
+            debug!(
+                ws_clients = count,
+                "localhost Control API WebSocket connected"
+            );
+
+            run_websocket_session(stream, shared);
+            drop(ws_guard);
+            return;
+        }
+
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/v1/status") => {
+                let cached = shared.get_coalesced_state(false);
+                if write_http_json_with_headers(
+                    &mut stream,
+                    &mut bufs.write,
+                    200,
+                    "OK",
+                    "",
+                    &cached.http_status_body,
+                    ka_hdr,
+                )
+                .is_err()
+                    || !can_keep_alive
+                {
+                    close_http_stream_gracefully(&mut stream);
+                    return;
                 }
-                Err(err) => {
-                    let is_busy = err.contains("queue busy");
-                    let body = serde_json::json!({
-                        "ok": false,
-                        "error": err,
-                    })
-                    .to_string();
-                    if is_busy {
-                        write_http_json_with_headers(
+            }
+            ("POST", "/api/v1/action") => {
+                let action: RemoteControlAction = match parse_remote_control_action_json(&req.body)
+                {
+                    Ok(a) => a,
+                    Err(err) => {
+                        let body = serde_json::json!({
+                            "ok": false,
+                            "error": err,
+                        })
+                        .to_string();
+                        write_http_error_and_close(
                             &mut stream,
-                            503,
-                            "Service Unavailable",
-                            "Retry-After: 1\r\n",
+                            &mut bufs.write,
+                            400,
+                            "Bad Request",
+                            "",
                             &body,
                         );
-                    } else {
-                        write_http_json(&mut stream, 400, "Bad Request", &body);
+                        return;
+                    }
+                };
+                match (shared.callbacks.on_action)(action) {
+                    Ok(effect) => {
+                        let next_rev = shared.bump_state_rev_raw();
+                        let cached = shared.get_coalesced_state(true);
+                        shared.notify_ws_sessions(cached.rev.max(next_rev), None);
+
+                        bufs.body.clear();
+                        let effect_json =
+                            serde_json::to_string(&effect).unwrap_or_else(|_| "\"\"".to_string());
+                        bufs.body.push_str(r#"{"effect":"#);
+                        bufs.body.push_str(&effect_json);
+                        bufs.body.push_str(r#","ok":true,"status":"#);
+                        bufs.body.push_str(&cached.status_json);
+                        bufs.body.push('}');
+
+                        if write_http_json_with_headers(
+                            &mut stream,
+                            &mut bufs.write,
+                            200,
+                            "OK",
+                            "",
+                            &bufs.body,
+                            ka_hdr,
+                        )
+                        .is_err()
+                            || !can_keep_alive
+                        {
+                            close_http_stream_gracefully(&mut stream);
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let is_busy = err.contains("queue busy");
+                        let body = serde_json::json!({
+                            "ok": false,
+                            "error": err,
+                        })
+                        .to_string();
+                        if is_busy {
+                            write_http_error_and_close(
+                                &mut stream,
+                                &mut bufs.write,
+                                503,
+                                "Service Unavailable",
+                                "Retry-After: 1\r\n",
+                                &body,
+                            );
+                        } else {
+                            write_http_error_and_close(
+                                &mut stream,
+                                &mut bufs.write,
+                                400,
+                                "Bad Request",
+                                "",
+                                &body,
+                            );
+                        }
+                        return;
                     }
                 }
             }
-        }
-        _ => {
-            write_http_json(
-                &mut stream,
-                404,
-                "Not Found",
-                r#"{"ok":false,"error":"unknown endpoint; use GET /api/v1/health, GET /api/v1/status, POST /api/v1/action, or GET /api/v1/ws"}"#,
-            );
+            _ => {
+                write_http_error_and_close(
+                    &mut stream,
+                    &mut bufs.write,
+                    404,
+                    "Not Found",
+                    "",
+                    r#"{"ok":false,"error":"unknown endpoint; use GET /api/v1/health, GET /api/v1/status, POST /api/v1/action, or GET /api/v1/ws"}"#,
+                );
+                return;
+            }
         }
     }
 }
@@ -1037,7 +1958,7 @@ fn bound_outbound_ws_json(raw: String, event: &str, rev: Option<u64>, ok: Option
     serde_json::Value::Object(obj).to_string()
 }
 
-fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Result<()> {
+fn encode_ws_frame_into(out: &mut Vec<u8>, opcode: u8, payload: &[u8]) -> io::Result<()> {
     let op = opcode & 0x0F;
     if op >= 0x8 && payload.len() > 125 {
         return Err(io::Error::new(
@@ -1052,26 +1973,36 @@ fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Res
         ));
     }
     let len = payload.len();
+    out.clear();
+    out.reserve(10 + len);
+    out.push(0x80 | op);
     if len <= 125 {
-        let mut frame = Vec::with_capacity(2 + len);
-        frame.push(0x80 | op);
-        frame.push(len as u8);
-        frame.extend_from_slice(payload);
-        stream.write_all(&frame)?;
-        return stream.flush();
-    }
-    let mut hdr = Vec::with_capacity(10);
-    hdr.push(0x80 | op);
-    if len <= 65_535 {
-        hdr.push(126);
-        hdr.extend_from_slice(&(len as u16).to_be_bytes());
+        out.push(len as u8);
+    } else if len <= 65_535 {
+        out.push(126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
-        hdr.push(127);
-        hdr.extend_from_slice(&(len as u64).to_be_bytes());
+        out.push(127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
     }
-    stream.write_all(&hdr)?;
-    stream.write_all(payload)?;
-    stream.flush()
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+fn write_ws_frame_with_buf(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    opcode: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    encode_ws_frame_into(buf, opcode, payload)?;
+    stream.write_all(buf)
+}
+
+#[cfg(test)]
+fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    let mut frame = Vec::with_capacity(10 + payload.len().min(MAX_WS_PAYLOAD_BYTES));
+    write_ws_frame_with_buf(stream, &mut frame, opcode, payload)
 }
 
 const WS_CLOSE_NORMAL: u16 = 1000;
@@ -1091,14 +2022,10 @@ enum WsFrameError {
     Io(io::Error),
 }
 
-/// Write an RFC 6455 Close frame and perform a graceful half-close + bounded unread-buffer drain.
-///
-/// On Windows Winsock, closing a TCP socket while unread bytes remain in its receive buffer (such
-/// as mask key or payload bytes following a rejected 2-byte frame header) emits an immediate TCP
-/// RST (`WSAECONNRESET` 10054) that can race ahead of the peer reading our Close frame.
-fn close_ws_stream_gracefully(stream: &mut TcpStream, code: u16) {
-    let _ = write_ws_frame(stream, 0x8, &code.to_be_bytes());
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+/// Drain bounded unread bytes from a closing WebSocket stream after the writer has sent its Close
+/// frame and half-closed writes. Prevents Windows Winsock TCP RST (`WSAECONNRESET` 10054) from
+/// racing ahead of the peer reading our Close frame.
+fn drain_ws_unread_for_clean_close(stream: &mut TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
     let deadline = Instant::now() + Duration::from_millis(50);
     let mut drain = [0_u8; 512];
@@ -1112,6 +2039,255 @@ fn close_ws_stream_gracefully(stream: &mut TcpStream, code: u16) {
     }
 }
 
+fn read_exact_until(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    stop: &AtomicBool,
+    session_closed: &AtomicBool,
+    deadline: Instant,
+    current_timeout: &mut Option<Duration>,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        if stop.load(Ordering::Acquire) || session_closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "WebSocket session closing",
+            ));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "WebSocket frame read deadline exceeded",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "WebSocket frame read deadline exceeded",
+            ));
+        }
+        let slice = remaining
+            .min(HTTP_READ_SLICE_TIMEOUT)
+            .max(Duration::from_millis(1));
+        if *current_timeout != Some(slice) {
+            let _ = stream.set_read_timeout(Some(slice));
+            *current_timeout = Some(slice);
+        }
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF mid-WebSocket frame",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Server-side WebSocket frame reader: completely decoupled from outbound state pushes, waits
+/// between frames with `WS_READ_IDLE_TIMEOUT` so frozen non-closing peers exit promptly on server
+/// stop or writer eviction, then enforces a strict monotonic `frame_deadline` once the first byte
+/// of a frame arrives.
+fn read_ws_frame_server(
+    stream: &mut TcpStream,
+    stop: &AtomicBool,
+    session_closed: &AtomicBool,
+    frame_deadline: Duration,
+    payload_buf: &mut Vec<u8>,
+) -> Result<(u8, usize), WsFrameError> {
+    let mut current_timeout = Some(WS_READ_IDLE_TIMEOUT);
+    let _ = stream.set_read_timeout(current_timeout);
+    let mut b0 = [0_u8; 1];
+    loop {
+        if stop.load(Ordering::Acquire) || session_closed.load(Ordering::Acquire) {
+            return Err(WsFrameError::Io(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "WebSocket session closing",
+            )));
+        }
+        match stream.read(&mut b0) {
+            Ok(0) => {
+                return Err(WsFrameError::Io(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "WebSocket peer closed connection",
+                )));
+            }
+            Ok(_) => break,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(WsFrameError::Io(err)),
+        }
+    }
+
+    let deadline = Instant::now() + frame_deadline;
+    let mut b1 = [0_u8; 1];
+    read_exact_until(
+        stream,
+        &mut b1,
+        stop,
+        session_closed,
+        deadline,
+        &mut current_timeout,
+    )
+    .map_err(WsFrameError::Io)?;
+
+    let fin = (b0[0] & 0x80) != 0;
+    let rsv = b0[0] & 0x70;
+    let opcode = b0[0] & 0x0F;
+    let masked = (b1[0] & 0x80) != 0;
+
+    // No WebSocket extensions are negotiated; RFC 6455 Section 5.2 mandates RSV1-3 == 0.
+    if rsv != 0 {
+        return Err(WsFrameError::Protocol {
+            code: WS_CLOSE_PROTOCOL_ERROR,
+            reason: "non-zero WebSocket RSV bits without negotiated extension",
+        });
+    }
+    if !masked {
+        return Err(WsFrameError::Protocol {
+            code: WS_CLOSE_PROTOCOL_ERROR,
+            reason: "client WebSocket frames must be masked per RFC 6455",
+        });
+    }
+    if opcode == 0x0 || !fin {
+        return Err(WsFrameError::Protocol {
+            code: WS_CLOSE_PROTOCOL_ERROR,
+            reason: "fragmented or continuation WebSocket frames are not supported",
+        });
+    }
+    match opcode {
+        0x1 | 0x8 | 0x9 | 0xA => {}
+        0x2 => {
+            return Err(WsFrameError::Protocol {
+                code: WS_CLOSE_UNSUPPORTED_DATA,
+                reason: "binary WebSocket frames are unsupported; send UTF-8 JSON text frames",
+            });
+        }
+        _ => {
+            return Err(WsFrameError::Protocol {
+                code: WS_CLOSE_PROTOCOL_ERROR,
+                reason: "reserved or unsupported WebSocket opcode",
+            });
+        }
+    }
+
+    let mut len = u64::from(b1[0] & 0x7F);
+    if len == 126 {
+        let mut ext = [0_u8; 2];
+        read_exact_until(
+            stream,
+            &mut ext,
+            stop,
+            session_closed,
+            deadline,
+            &mut current_timeout,
+        )
+        .map_err(WsFrameError::Io)?;
+        len = u64::from(u16::from_be_bytes(ext));
+    } else if len == 127 {
+        let mut ext = [0_u8; 8];
+        read_exact_until(
+            stream,
+            &mut ext,
+            stop,
+            session_closed,
+            deadline,
+            &mut current_timeout,
+        )
+        .map_err(WsFrameError::Io)?;
+        len = u64::from_be_bytes(ext);
+    }
+    if opcode >= 0x8 && len > 125 {
+        return Err(WsFrameError::Protocol {
+            code: WS_CLOSE_PROTOCOL_ERROR,
+            reason: "WebSocket control frame exceeds 125-byte RFC 6455 limit",
+        });
+    }
+    if len > MAX_WS_PAYLOAD_BYTES as u64 {
+        return Err(WsFrameError::Protocol {
+            code: WS_CLOSE_MESSAGE_TOO_BIG,
+            reason: "websocket frame exceeds max size",
+        });
+    }
+    let mut mask_key = [0_u8; 4];
+    read_exact_until(
+        stream,
+        &mut mask_key,
+        stop,
+        session_closed,
+        deadline,
+        &mut current_timeout,
+    )
+    .map_err(WsFrameError::Io)?;
+
+    let payload_len = len as usize;
+    payload_buf.clear();
+    payload_buf.resize(payload_len, 0);
+    if payload_len > 0 {
+        read_exact_until(
+            stream,
+            payload_buf,
+            stop,
+            session_closed,
+            deadline,
+            &mut current_timeout,
+        )
+        .map_err(WsFrameError::Io)?;
+        for (i, b) in payload_buf.iter_mut().enumerate() {
+            *b ^= mask_key[i & 3];
+        }
+    }
+
+    if opcode == 0x1 && std::str::from_utf8(payload_buf).is_err() {
+        return Err(WsFrameError::Protocol {
+            code: WS_CLOSE_INVALID_PAYLOAD,
+            reason: "WebSocket text frame payload is not valid UTF-8",
+        });
+    }
+    if opcode == 0x8 {
+        if payload_buf.len() == 1 {
+            return Err(WsFrameError::Protocol {
+                code: WS_CLOSE_PROTOCOL_ERROR,
+                reason: "WebSocket Close frame payload length 1 is invalid per RFC 6455",
+            });
+        }
+        if payload_buf.len() >= 2 {
+            let close_code = u16::from_be_bytes([payload_buf[0], payload_buf[1]]);
+            if !is_valid_rfc6455_close_code(close_code) {
+                return Err(WsFrameError::Protocol {
+                    code: WS_CLOSE_PROTOCOL_ERROR,
+                    reason: "WebSocket Close frame carries an invalid RFC 6455 status code",
+                });
+            }
+            if std::str::from_utf8(&payload_buf[2..]).is_err() {
+                return Err(WsFrameError::Protocol {
+                    code: WS_CLOSE_INVALID_PAYLOAD,
+                    reason: "WebSocket Close frame reason is not valid UTF-8",
+                });
+            }
+        }
+    }
+    Ok((opcode, payload_len))
+}
+
+#[cfg(test)]
 fn read_ws_frame(
     stream: &mut TcpStream,
     require_masked: bool,
@@ -1129,7 +2305,6 @@ fn read_ws_frame(
     let opcode = b2[0] & 0x0F;
     let masked = (b2[1] & 0x80) != 0;
 
-    // No WebSocket extensions are negotiated; RFC 6455 Section 5.2 mandates RSV1-3 == 0.
     if rsv != 0 {
         return Err(WsFrameError::Protocol {
             code: WS_CLOSE_PROTOCOL_ERROR,
@@ -1142,8 +2317,6 @@ fn read_ws_frame(
             reason: "client WebSocket frames must be masked per RFC 6455",
         });
     }
-    // Reject continuation frames and fragmented frames (only complete single-frame control & JSON
-    // text messages are accepted on the Control API).
     if opcode == 0x0 || !fin {
         return Err(WsFrameError::Protocol {
             code: WS_CLOSE_PROTOCOL_ERROR,
@@ -1182,7 +2355,7 @@ fn read_ws_frame(
             reason: "WebSocket control frame exceeds 125-byte RFC 6455 limit",
         });
     }
-    if len as usize > MAX_WS_PAYLOAD_BYTES {
+    if len > MAX_WS_PAYLOAD_BYTES as u64 {
         return Err(WsFrameError::Protocol {
             code: WS_CLOSE_MESSAGE_TOO_BIG,
             reason: "websocket frame exceeds max size",
@@ -1236,39 +2409,281 @@ fn read_ws_frame(
     Ok(Some((opcode, payload)))
 }
 
-fn run_websocket_session(mut stream: TcpStream, shared: &ServerShared) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+struct WsSessionRegistrationGuard<'a> {
+    shared: &'a ServerShared,
+    session_id: u64,
+}
+
+impl Drop for WsSessionRegistrationGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.unregister_ws_session(self.session_id);
+    }
+}
+
+fn abort_ws_session(session: &WsSessionSignal) {
+    session.closed.store(true, Ordering::Release);
+    {
+        let mut st = session.mu.lock().unwrap_or_else(PoisonError::into_inner);
+        st.closed = true;
+        st.outbound.clear();
+        session.cv.notify_one();
+    }
+    let _ = session.shutdown_stream.shutdown(Shutdown::Both);
+}
+
+struct WsWriterJoinGuard<'a> {
+    session: &'a WsSessionSignal,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for WsWriterJoinGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(join) = self.join.take() {
+            abort_ws_session(self.session);
+            let _ = join.join();
+        }
+    }
+}
+
+fn run_websocket_writer(
+    mut write_stream: TcpStream,
+    shared: Arc<ServerShared>,
+    session: Arc<WsSessionSignal>,
+) {
+    let _ = write_stream.set_nodelay(true);
+    let _ = write_stream.set_write_timeout(Some(shared.limits.ws_write_timeout));
 
     // Push initial coalesced state immediately so Stream Deck / Touch Portal icons populate on connect.
-    let (mut last_sent_rev, mut last_sent_frame) = shared.get_coalesced_ws_state(false);
-    if write_ws_frame(&mut stream, 0x1, last_sent_frame.as_bytes()).is_err() {
+    let initial = shared.get_coalesced_state(false);
+    if write_stream.write_all(&initial.ws_state_frame).is_err() {
+        abort_ws_session(&session);
         return;
     }
-    let mut last_meter_check = Instant::now();
+    let mut last_sent_rev = initial.rev;
+    let mut last_sent_frame = initial.ws_state_frame;
+    let meter_interval = shared.limits.ws_meter_refresh;
+    let mut next_meter_at = Instant::now() + meter_interval;
+    let mut close_scratch = Vec::with_capacity(8);
 
-    while !shared.stop.load(Ordering::Acquire) {
-        match read_ws_frame(&mut stream, true) {
-            Ok(Some((0x1, payload))) => {
-                let reply = match parse_remote_control_action_json(&payload)
-                    .and_then(|action| (shared.callbacks.on_action)(action))
+    enum WriterAction {
+        SendDirect {
+            bytes: Vec<u8>,
+            ack_rev: Option<u64>,
+        },
+        PushState,
+        MeterTick,
+        SendClose(u16),
+        Exit,
+    }
+
+    loop {
+        let action = {
+            let mut st = session.mu.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if shared.stop.load(Ordering::Acquire) {
+                    break WriterAction::Exit;
+                }
+                if let Some(WsOutbound::Preframed { bytes, ack_rev }) = st.outbound.pop_front() {
+                    break WriterAction::SendDirect { bytes, ack_rev };
+                }
+                if let Some(code) = st.close_code.take() {
+                    st.closed = true;
+                    break WriterAction::SendClose(code);
+                }
+                if st.closed {
+                    break WriterAction::Exit;
+                }
+                if !st.command_in_flight {
+                    if st.pending_state_rev > last_sent_rev {
+                        break WriterAction::PushState;
+                    }
+                    let now = Instant::now();
+                    if now >= next_meter_at {
+                        break WriterAction::MeterTick;
+                    }
+                    let wait_dur = next_meter_at.saturating_duration_since(now);
+                    let (next_st, _) = session
+                        .cv
+                        .wait_timeout(st, wait_dur)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st = next_st;
+                } else {
+                    st = session.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        };
+
+        match action {
+            WriterAction::SendDirect { bytes, ack_rev } => {
+                if write_stream.write_all(&bytes).is_err() {
+                    abort_ws_session(&session);
+                    return;
+                }
+                if let Some(rev) = ack_rev {
+                    last_sent_rev = last_sent_rev.max(rev);
+                    next_meter_at = Instant::now() + meter_interval;
+                }
+            }
+            WriterAction::PushState => {
+                let cached = shared.get_coalesced_state(false);
+                if cached.rev != last_sent_rev
+                    || !Arc::ptr_eq(&cached.ws_state_frame, &last_sent_frame)
                 {
+                    if write_stream.write_all(&cached.ws_state_frame).is_err() {
+                        abort_ws_session(&session);
+                        return;
+                    }
+                    last_sent_rev = cached.rev;
+                    last_sent_frame = cached.ws_state_frame;
+                }
+                next_meter_at = Instant::now() + meter_interval;
+            }
+            WriterAction::MeterTick => {
+                next_meter_at = Instant::now() + meter_interval;
+                let cached = shared.get_coalesced_state(false);
+                if cached.rev != last_sent_rev
+                    || !Arc::ptr_eq(&cached.ws_state_frame, &last_sent_frame)
+                {
+                    if write_stream.write_all(&cached.ws_state_frame).is_err() {
+                        abort_ws_session(&session);
+                        return;
+                    }
+                    last_sent_rev = cached.rev;
+                    last_sent_frame = cached.ws_state_frame;
+                }
+            }
+            WriterAction::SendClose(code) => {
+                let _ = write_ws_frame_with_buf(
+                    &mut write_stream,
+                    &mut close_scratch,
+                    0x8,
+                    &code.to_be_bytes(),
+                );
+                let _ = write_stream.shutdown(Shutdown::Write);
+                return;
+            }
+            WriterAction::Exit => {
+                return;
+            }
+        }
+    }
+}
+
+fn enqueue_ws_outbound(session: &WsSessionSignal, item: WsOutbound) -> bool {
+    let mut st = session.mu.lock().unwrap_or_else(PoisonError::into_inner);
+    if st.closed || st.outbound.len() >= MAX_WS_OUTBOUND_QUEUE {
+        session.closed.store(true, Ordering::Release);
+        st.closed = true;
+        st.outbound.clear();
+        session.cv.notify_one();
+        return false;
+    }
+    st.outbound.push_back(item);
+    session.cv.notify_one();
+    true
+}
+
+fn run_websocket_session(mut read_stream: TcpStream, shared: &Arc<ServerShared>) {
+    let _ = read_stream.set_nodelay(true);
+    let Ok(write_stream) = read_stream.try_clone() else {
+        return;
+    };
+    let Ok(shutdown_stream) = read_stream.try_clone() else {
+        return;
+    };
+    let Some(session) = shared.register_ws_session(shutdown_stream) else {
+        return;
+    };
+    let _reg_guard = WsSessionRegistrationGuard {
+        shared,
+        session_id: session.id,
+    };
+
+    let writer_shared = Arc::clone(shared);
+    let writer_session = Arc::clone(&session);
+    let Ok(writer_join) = thread::Builder::new()
+        .name(format!("wisp-ctrl-ws-tx-{}", session.id))
+        .spawn(move || {
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                run_websocket_writer(write_stream, writer_shared, writer_session);
+            }));
+        })
+    else {
+        return;
+    };
+    let mut writer_guard = WsWriterJoinGuard {
+        session: &session,
+        join: Some(writer_join),
+    };
+
+    let mut payload_buf = Vec::with_capacity(256);
+    let mut graceful_close_code: Option<u16> = None;
+
+    while !shared.stop.load(Ordering::Acquire) && !session.closed.load(Ordering::Acquire) {
+        match read_ws_frame_server(
+            &mut read_stream,
+            &shared.stop,
+            &session.closed,
+            shared.limits.ws_frame_read_deadline,
+            &mut payload_buf,
+        ) {
+            Ok((0x1, _)) => {
+                {
+                    let mut st = session.mu.lock().unwrap_or_else(PoisonError::into_inner);
+                    if st.closed {
+                        break;
+                    }
+                    st.command_in_flight = true;
+                }
+                let action_res = parse_remote_control_action_json(&payload_buf)
+                    .and_then(|action| (shared.callbacks.on_action)(action));
+
+                match action_res {
                     Ok(effect) => {
-                        let next_rev = shared.bump_state_rev();
-                        let (rev, frame) = shared.get_coalesced_ws_state(true);
-                        last_sent_rev = rev.max(next_rev);
-                        last_sent_frame = frame;
-                        last_meter_check = Instant::now();
-                        let snap = (shared.callbacks.on_get_snapshot)();
-                        let raw_ack = serde_json::json!({
-                            "event": "ack",
-                            "ok": true,
-                            "effect": effect,
-                            "rev": last_sent_rev,
-                            "status": snap,
-                        })
-                        .to_string();
-                        bound_outbound_ws_json(raw_ack, "ack", Some(last_sent_rev), Some(true))
+                        let next_rev = shared.bump_state_rev_raw();
+                        let cached = shared.get_coalesced_state(true);
+                        let ack_rev = cached.rev.max(next_rev);
+                        let effect_json =
+                            serde_json::to_string(&effect).unwrap_or_else(|_| "\"\"".to_string());
+                        let mut raw_ack = String::with_capacity(
+                            cached.status_json.len() + effect_json.len() + 64,
+                        );
+                        {
+                            use std::fmt::Write as _;
+                            let _ = write!(
+                                raw_ack,
+                                r#"{{"effect":{effect_json},"event":"ack","ok":true,"rev":{ack_rev},"status":{}}}"#,
+                                cached.status_json
+                            );
+                        }
+                        let ack_json =
+                            bound_outbound_ws_json(raw_ack, "ack", Some(ack_rev), Some(true));
+                        let mut frame = Vec::with_capacity(ack_json.len() + 4);
+                        let _ = encode_ws_frame_into(&mut frame, 0x1, ack_json.as_bytes());
+
+                        let queued = {
+                            let mut st = session.mu.lock().unwrap_or_else(PoisonError::into_inner);
+                            st.command_in_flight = false;
+                            if st.closed || st.outbound.len() >= MAX_WS_OUTBOUND_QUEUE {
+                                session.closed.store(true, Ordering::Release);
+                                st.closed = true;
+                                st.outbound.clear();
+                                session.cv.notify_one();
+                                false
+                            } else {
+                                st.outbound.push_back(WsOutbound::Preframed {
+                                    bytes: frame,
+                                    ack_rev: Some(ack_rev),
+                                });
+                                session.cv.notify_one();
+                                true
+                            }
+                        };
+                        // Wake all OTHER connected WS clients with the already-cached frame.
+                        shared.notify_ws_sessions(ack_rev, Some(session.id));
+                        if !queued {
+                            break;
+                        }
                     }
                     Err(err) => {
                         let raw_err = serde_json::json!({
@@ -1277,25 +2692,54 @@ fn run_websocket_session(mut stream: TcpStream, shared: &ServerShared) {
                             "error": err,
                         })
                         .to_string();
-                        bound_outbound_ws_json(raw_err, "error", None, Some(false))
+                        let err_json = bound_outbound_ws_json(raw_err, "error", None, Some(false));
+                        let mut frame = Vec::with_capacity(err_json.len() + 4);
+                        let _ = encode_ws_frame_into(&mut frame, 0x1, err_json.as_bytes());
+                        let queued = {
+                            let mut st = session.mu.lock().unwrap_or_else(PoisonError::into_inner);
+                            st.command_in_flight = false;
+                            if st.closed || st.outbound.len() >= MAX_WS_OUTBOUND_QUEUE {
+                                session.closed.store(true, Ordering::Release);
+                                st.closed = true;
+                                st.outbound.clear();
+                                session.cv.notify_one();
+                                false
+                            } else {
+                                st.outbound.push_back(WsOutbound::Preframed {
+                                    bytes: frame,
+                                    ack_rev: None,
+                                });
+                                session.cv.notify_one();
+                                true
+                            }
+                        };
+                        if !queued {
+                            break;
+                        }
                     }
-                };
-                if write_ws_frame(&mut stream, 0x1, reply.as_bytes()).is_err() {
+                }
+            }
+            Ok((0x9, _)) => {
+                let mut frame = Vec::with_capacity(2 + payload_buf.len());
+                if encode_ws_frame_into(&mut frame, 0xA, &payload_buf).is_err()
+                    || !enqueue_ws_outbound(
+                        &session,
+                        WsOutbound::Preframed {
+                            bytes: frame,
+                            ack_rev: None,
+                        },
+                    )
+                {
                     break;
                 }
             }
-            Ok(Some((0x9, payload))) => {
-                if write_ws_frame(&mut stream, 0xA, &payload).is_err() {
-                    break;
-                }
-            }
-            Ok(Some((0xA, _))) | Ok(None) => {}
-            Ok(Some((0x8, _))) => {
-                close_ws_stream_gracefully(&mut stream, WS_CLOSE_NORMAL);
+            Ok((0xA, _)) => {}
+            Ok((0x8, _)) => {
+                graceful_close_code = Some(WS_CLOSE_NORMAL);
                 break;
             }
-            Ok(Some(_)) => {
-                close_ws_stream_gracefully(&mut stream, WS_CLOSE_PROTOCOL_ERROR);
+            Ok(_) => {
+                graceful_close_code = Some(WS_CLOSE_PROTOCOL_ERROR);
                 break;
             }
             Err(WsFrameError::Protocol { code, reason }) => {
@@ -1303,28 +2747,34 @@ fn run_websocket_session(mut stream: TcpStream, shared: &ServerShared) {
                     code,
                     reason, "closing WebSocket session on RFC 6455 protocol violation"
                 );
-                close_ws_stream_gracefully(&mut stream, code);
+                graceful_close_code = Some(code);
                 break;
             }
             Err(WsFrameError::Io(err)) => {
-                warn!(error = %err, "control API WebSocket read ended");
+                if !shared.stop.load(Ordering::Acquire) {
+                    debug!(error = %err, "control API WebSocket read ended");
+                }
                 break;
             }
         }
+    }
 
-        // Push immediately on revision change or coalesce meter updates across all WS clients at 2 Hz.
-        let cur_rev = shared.state_rev.load(Ordering::Acquire);
-        if cur_rev != last_sent_rev || last_meter_check.elapsed() >= WS_METER_REFRESH_INTERVAL {
-            last_meter_check = Instant::now();
-            let (rev, frame) = shared.get_coalesced_ws_state(false);
-            if rev != last_sent_rev || !Arc::ptr_eq(&frame, &last_sent_frame) {
-                if write_ws_frame(&mut stream, 0x1, frame.as_bytes()).is_err() {
-                    break;
-                }
-                last_sent_rev = rev;
-                last_sent_frame = frame;
-            }
+    if let Some(code) = graceful_close_code {
+        session.closed.store(true, Ordering::Release);
+        {
+            let mut st = session.mu.lock().unwrap_or_else(PoisonError::into_inner);
+            st.command_in_flight = false;
+            st.close_code = Some(code);
+            st.closed = true;
+            session.cv.notify_one();
         }
+        // Wait for writer to emit the Close frame + half-close writes before draining unread bytes.
+        if let Some(join) = writer_guard.join.take() {
+            let _ = join.join();
+        }
+        drain_ws_unread_for_clean_close(&mut read_stream);
+    } else {
+        drop(writer_guard);
     }
 }
 
@@ -1500,11 +2950,43 @@ mod tests {
 
     fn http_roundtrip(addr: SocketAddr, raw_req: &str) -> String {
         let mut s = TcpStream::connect(addr).expect("connect");
+        let _ = s.set_nodelay(true);
         s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         s.write_all(raw_req.as_bytes()).unwrap();
-        let mut resp = String::new();
-        let _ = s.read_to_string(&mut resp);
-        resp
+        let mut raw = Vec::with_capacity(1024);
+        let mut buf = [0_u8; 2048];
+        let header_end = loop {
+            let n = s.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                return String::from_utf8_lossy(&raw).into_owned();
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]);
+        let content_len = head
+            .split("\r\n")
+            .skip(1)
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let total = header_end + 4 + content_len;
+        while raw.len() < total {
+            let n = s.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&raw[..raw.len().min(total)]).into_owned()
     }
 
     #[test]
@@ -1995,5 +3477,569 @@ mod tests {
             }
             send_raw_and_expect_ws_close(&mut s, &raw, expected_code, label);
         }
+    }
+
+    fn read_http_response(stream: &mut TcpStream) -> io::Result<(u16, bool, Vec<u8>)> {
+        let mut raw = Vec::with_capacity(2048);
+        let mut buf = [0_u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF reading HTTP response headers",
+                ));
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = std::str::from_utf8(&raw[..header_end])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let status_code = status_line
+            .split_ascii_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let mut content_len = 0usize;
+        let mut close_conn = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                } else if k.eq_ignore_ascii_case("connection") && header_has_token_ci(v, "close") {
+                    close_conn = true;
+                }
+            }
+        }
+        let body_start = header_end + 4;
+        while raw.len() < body_start + content_len {
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF reading HTTP response body",
+                ));
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        Ok((
+            status_code,
+            close_conn,
+            raw[body_start..body_start + content_len].to_vec(),
+        ))
+    }
+
+    #[test]
+    fn websocket_instant_push_coalesces_snapshots_and_skips_double_snapshot_on_command() {
+        let snap_calls = Arc::new(AtomicUsize::new(0));
+        let snap_calls_cb = Arc::clone(&snap_calls);
+        let shared_cfg = Arc::new(Mutex::new(AppConfig::default()));
+        let cfg_act = Arc::clone(&shared_cfg);
+        let rc = RemoteControlConfig {
+            enabled: true,
+            port: 0,
+            auth_token: "push-tok".into(),
+            allow_clip_save: true,
+        };
+        let limits = ServerLimits {
+            ws_meter_refresh: Duration::from_secs(10),
+            ..ServerLimits::default()
+        };
+        let srv = ControlApiServer::start_with_limits(
+            &rc,
+            ControlApiCallbacks {
+                on_get_snapshot: Arc::new(move || {
+                    snap_calls_cb.fetch_add(1, Ordering::AcqRel);
+                    ControlApiSnapshot::from_live(&EngineStatus::default(), &AppConfig::default())
+                }),
+                on_action: Arc::new(move |act| {
+                    let mut c = cfg_act.lock().unwrap();
+                    let eff = apply_remote_control_action_with_runtime(&mut c, None, &act)?;
+                    Ok(format!("{eff:?}"))
+                }),
+                on_ws_count_changed: Arc::new(|_| {}),
+            },
+            limits,
+        )
+        .expect("start server");
+
+        let mut clients: Vec<TcpStream> = (0..4)
+            .map(|i| {
+                let s = connect_ws_and_drain_initial(srv.addr(), "push-tok", &format!("ws-{i}"));
+                let _ = s.set_nodelay(true);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                s
+            })
+            .collect();
+
+        // 1. Event-driven Condvar push delivers immediately (far below the old 120 ms read poll)
+        //    and shares a single coalesced snapshot across all subscribers per revision.
+        let snap_before = snap_calls.load(Ordering::Acquire);
+        let mut expected_rev = 1u64;
+        for _ in 0..6 {
+            expected_rev += 1;
+            let t0 = Instant::now();
+            srv.notify_state_changed();
+            for c in &mut clients {
+                let (op, body) = read_ws_frame(c, false)
+                    .expect("read pushed frame")
+                    .expect("pushed frame before timeout");
+                assert_eq!(op, 0x1);
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["event"], "state");
+                assert_eq!(v["rev"], expected_rev);
+            }
+            assert!(
+                t0.elapsed() < Duration::from_millis(80),
+                "WS push took {:?}, expected event-driven delivery well below 120 ms poll",
+                t0.elapsed()
+            );
+        }
+        let snaps_used = snap_calls.load(Ordering::Acquire) - snap_before;
+        assert!(
+            snaps_used <= 8,
+            "expected coalesced snapshots across 4 clients x 6 pushes, got {snaps_used}"
+        );
+
+        // 2. A WS command must invoke `on_get_snapshot()` only ONCE (sharing it between the
+        //    sender's `ack` and the broadcast `state` frame for all other subscribers).
+        let cmd_snaps_before = snap_calls.load(Ordering::Acquire);
+        expected_rev += 1;
+        write_masked_client_ws_frame(&mut clients[0], 0x1, br#"{"cmd":"toggle_mic_mute"}"#);
+        let (ack_op, ack_body) = read_ws_frame(&mut clients[0], false)
+            .expect("read ack")
+            .expect("ack frame");
+        assert_eq!(ack_op, 0x1);
+        let ack_val: serde_json::Value = serde_json::from_slice(&ack_body).unwrap();
+        assert_eq!(ack_val["event"], "ack");
+        assert_eq!(ack_val["ok"], true);
+        assert_eq!(ack_val["rev"], expected_rev);
+
+        for c in &mut clients[1..] {
+            let (op, body) = read_ws_frame(c, false)
+                .expect("read peer state push")
+                .expect("peer state frame");
+            assert_eq!(op, 0x1);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["event"], "state");
+            assert_eq!(v["rev"], expected_rev);
+        }
+        assert_eq!(
+            snap_calls.load(Ordering::Acquire) - cmd_snaps_before,
+            1,
+            "WS command should serialize snapshot exactly once across ack + peer broadcasts"
+        );
+    }
+
+    #[test]
+    fn http_keep_alive_reuses_connection_and_worker_pool_and_honors_close() {
+        let snap_calls = Arc::new(AtomicUsize::new(0));
+        let snap_calls_cb = Arc::clone(&snap_calls);
+        let shared_cfg = Arc::new(Mutex::new(AppConfig::default()));
+        let cfg_act = Arc::clone(&shared_cfg);
+        let rc = RemoteControlConfig {
+            enabled: true,
+            port: 0,
+            auth_token: "ka-tok".into(),
+            allow_clip_save: true,
+        };
+        let srv = ControlApiServer::start_with_limits(
+            &rc,
+            ControlApiCallbacks {
+                on_get_snapshot: Arc::new(move || {
+                    snap_calls_cb.fetch_add(1, Ordering::AcqRel);
+                    ControlApiSnapshot::from_live(&EngineStatus::default(), &AppConfig::default())
+                }),
+                on_action: Arc::new(move |act| {
+                    let mut c = cfg_act.lock().unwrap();
+                    let eff = apply_remote_control_action_with_runtime(&mut c, None, &act)?;
+                    Ok(format!("{eff:?}"))
+                }),
+                on_ws_count_changed: Arc::new(|_| {}),
+            },
+            ServerLimits {
+                ws_meter_refresh: Duration::from_secs(10),
+                ..ServerLimits::default()
+            },
+        )
+        .expect("start server");
+
+        let addr = srv.addr();
+        let port = addr.port();
+        let mut s = TcpStream::connect(addr).expect("connect");
+        let _ = s.set_nodelay(true);
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+
+        let status_req = format!(
+            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer ka-tok\r\n\r\n"
+        );
+        for _ in 0..5 {
+            s.write_all(status_req.as_bytes()).unwrap();
+            let (code, close_conn, body) = read_http_response(&mut s).expect("keep-alive status");
+            assert_eq!(code, 200);
+            assert!(!close_conn, "HTTP/1.1 status should stay keep-alive");
+            assert!(String::from_utf8_lossy(&body).contains("\"ok\":true"));
+        }
+        assert_eq!(
+            snap_calls.load(Ordering::Acquire),
+            1,
+            "consecutive GET /api/v1/status calls should reuse coalesced state cache"
+        );
+
+        let action_body = r#"{"cmd":"toggle_mic_mute"}"#;
+        let action_req = format!(
+            "POST /api/v1/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer ka-tok\r\nContent-Length: {}\r\n\r\n{action_body}",
+            action_body.len()
+        );
+        for _ in 0..3 {
+            s.write_all(action_req.as_bytes()).unwrap();
+            let (code, close_conn, body) = read_http_response(&mut s).expect("keep-alive action");
+            assert_eq!(code, 200);
+            assert!(!close_conn, "HTTP/1.1 action should stay keep-alive");
+            assert!(String::from_utf8_lossy(&body).contains("\"ok\":true"));
+        }
+        assert!(
+            srv.spawned_workers() <= 2,
+            "worker pool should reuse threads instead of spawning per request (got {})",
+            srv.spawned_workers()
+        );
+
+        // Explicit `Connection: close` closes cleanly after sending the response.
+        let close_req = format!(
+            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(close_req.as_bytes()).unwrap();
+        let (code, close_conn, _) = read_http_response(&mut s).expect("explicit close");
+        assert_eq!(code, 200);
+        assert!(close_conn);
+        let mut eof_probe = [0_u8; 1];
+        assert_eq!(s.read(&mut eof_probe).unwrap_or(0), 0);
+        drop(srv);
+
+        // Bounded `keep_alive_max_requests` closes cleanly on the final allowed request.
+        let srv_cap = ControlApiServer::start_with_limits(
+            &rc,
+            ControlApiCallbacks {
+                on_get_snapshot: Arc::new(|| {
+                    ControlApiSnapshot::from_live(&EngineStatus::default(), &AppConfig::default())
+                }),
+                on_action: Arc::new(|_| Ok("ok".into())),
+                on_ws_count_changed: Arc::new(|_| {}),
+            },
+            ServerLimits {
+                keep_alive_max_requests: 2,
+                ..ServerLimits::default()
+            },
+        )
+        .expect("start capped server");
+        let cap_port = srv_cap.addr().port();
+        let mut sc = TcpStream::connect(srv_cap.addr()).expect("connect capped");
+        let _ = sc.set_nodelay(true);
+        let _ = sc.set_read_timeout(Some(Duration::from_secs(2)));
+        let health_req =
+            format!("GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{cap_port}\r\n\r\n");
+
+        sc.write_all(health_req.as_bytes()).unwrap();
+        let (c1, close1, _) = read_http_response(&mut sc).expect("cap req 1");
+        assert_eq!(c1, 200);
+        assert!(!close1);
+
+        sc.write_all(health_req.as_bytes()).unwrap();
+        let (c2, close2, _) = read_http_response(&mut sc).expect("cap req 2");
+        assert_eq!(c2, 200);
+        assert!(close2);
+        assert_eq!(sc.read(&mut eof_probe).unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn slowloris_total_request_deadline_evicts_trickle_peers_and_recovers_slots() {
+        let rc = RemoteControlConfig {
+            enabled: true,
+            port: 0,
+            auth_token: "slow-tok".into(),
+            allow_clip_save: true,
+        };
+        let srv = ControlApiServer::start_with_limits(
+            &rc,
+            ControlApiCallbacks {
+                on_get_snapshot: Arc::new(|| {
+                    ControlApiSnapshot::from_live(&EngineStatus::default(), &AppConfig::default())
+                }),
+                on_action: Arc::new(|_| Ok("ok".into())),
+                on_ws_count_changed: Arc::new(|_| {}),
+            },
+            ServerLimits {
+                max_conns: 4,
+                request_deadline: Duration::from_millis(250),
+                ..ServerLimits::default()
+            },
+        )
+        .expect("start slowloris test server");
+
+        let addr = srv.addr();
+        let port = addr.port();
+        let stop_attackers = Arc::new(AtomicBool::new(false));
+        let got_408_count = Arc::new(AtomicUsize::new(0));
+        let mut attackers = Vec::with_capacity(4);
+
+        // Saturate all 4 slots with trickle peers sending 1 byte every 60 ms (faster than the
+        // 100 ms per-read slice so ONLY the monotonic total request deadline can evict them).
+        let ready = Arc::new(std::sync::Barrier::new(5));
+        for _ in 0..4 {
+            let stop_flag = Arc::clone(&stop_attackers);
+            let got_408 = Arc::clone(&got_408_count);
+            let b = Arc::clone(&ready);
+            attackers.push(thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).expect("slowloris connect");
+                let _ = s.set_nodelay(true);
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
+                let _ = s.write_all(b"G");
+                b.wait();
+                for &byte in b"ET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: aaaaaaaaaa"
+                {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(60));
+                    // Check for a buffered 408 response before writing another byte (writing into
+                    // a closed server socket on Windows elicits a TCP RST that wipes unread bytes).
+                    let _ = s.set_nonblocking(true);
+                    let mut peek_buf = [0_u8; 1];
+                    let peer_replied = s.peek(&mut peek_buf).is_ok();
+                    let _ = s.set_nonblocking(false);
+                    if peer_replied || s.write_all(&[byte]).is_err() {
+                        break;
+                    }
+                }
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                if let Ok((408, _, _)) = read_http_response(&mut s) {
+                    got_408.fetch_add(1, Ordering::AcqRel);
+                }
+            }));
+        }
+        ready.wait();
+
+        let health_req = format!(
+            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        let probe_start = Instant::now();
+        let mut saw_503 = false;
+        let mut saw_200 = false;
+        while probe_start.elapsed() < Duration::from_secs(2) {
+            if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+                let _ = s.set_nodelay(true);
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                if s.write_all(health_req.as_bytes()).is_ok() {
+                    match read_http_response(&mut s) {
+                        Ok((503, _, _)) => saw_503 = true,
+                        Ok((200, _, _)) => {
+                            saw_200 = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        stop_attackers.store(true, Ordering::Release);
+        for h in attackers {
+            let _ = h.join();
+        }
+        assert!(
+            saw_200,
+            "legitimate request must succeed once Slowloris total deadline evicts trickle peers (saw_503={saw_503})"
+        );
+        assert!(
+            got_408_count.load(Ordering::Acquire) >= 1,
+            "evicted Slowloris peers should receive 408 Request Timeout"
+        );
+
+        // Fragmented 1-byte-at-a-time valid HTTP request and WS frame still succeed within deadline.
+        let mut frag_http = TcpStream::connect(addr).unwrap();
+        let _ = frag_http.set_nodelay(true);
+        let _ = frag_http.set_read_timeout(Some(Duration::from_secs(2)));
+        let valid_req = format!(
+            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer slow-tok\r\nConnection: close\r\n\r\n"
+        );
+        for &b in valid_req.as_bytes() {
+            frag_http.write_all(&[b]).unwrap();
+        }
+        let (code, _, _) = read_http_response(&mut frag_http).expect("fragmented HTTP 200");
+        assert_eq!(code, 200);
+
+        let mut frag_ws = connect_ws_and_drain_initial(addr, "slow-tok", "frag-ws");
+        let _ = frag_ws.set_nodelay(true);
+        let payload = br#"{"cmd":"toggle_mic_mute"}"#;
+        let mask = [0x12_u8, 0x34, 0x56, 0x78];
+        let mut raw = vec![0x81, 0x80 | (payload.len() as u8)];
+        raw.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            raw.push(b ^ mask[i & 3]);
+        }
+        for &b in &raw {
+            frag_ws.write_all(&[b]).unwrap();
+        }
+        let (op, body) = read_ws_frame(&mut frag_ws, false)
+            .expect("fragmented WS frame")
+            .expect("fragmented WS ack");
+        assert_eq!(op, 0x1);
+        assert!(String::from_utf8_lossy(&body).contains("\"event\":\"ack\""));
+    }
+
+    #[test]
+    fn stalled_and_dropped_ws_clients_do_not_block_healthy_subscribers_and_evict_cleanly() {
+        let ws_count_updates = Arc::new(AtomicUsize::new(0));
+        let ws_count_cb = Arc::clone(&ws_count_updates);
+        let rc = RemoteControlConfig {
+            enabled: true,
+            port: 0,
+            auth_token: "stalled-tok".into(),
+            allow_clip_save: true,
+        };
+        // ~31 KiB snapshot (safely under 64 KiB WS cap) ensures a non-reading peer fills its
+        // loopback TCP send buffer quickly and triggers write-timeout eviction.
+        let padded_slot = replay_core::Vst3SlotRuntimeStatus {
+            display_name: "p".repeat(30_000),
+            ..replay_core::Vst3SlotRuntimeStatus::default()
+        };
+        let srv = ControlApiServer::start_with_limits(
+            &rc,
+            ControlApiCallbacks {
+                on_get_snapshot: Arc::new(move || {
+                    let mut snap = ControlApiSnapshot::from_live(
+                        &EngineStatus::default(),
+                        &AppConfig::default(),
+                    );
+                    snap.vst3_slots.push(padded_slot.clone());
+                    snap
+                }),
+                on_action: Arc::new(|_| Ok("ok".into())),
+                on_ws_count_changed: Arc::new(move |n| {
+                    ws_count_cb.store(n, Ordering::Release);
+                }),
+            },
+            ServerLimits {
+                ws_write_timeout: Duration::from_millis(120),
+                ws_meter_refresh: Duration::from_secs(10),
+                ..ServerLimits::default()
+            },
+        )
+        .expect("start stalled ws test server");
+
+        let addr = srv.addr();
+        let _stalled = connect_ws_and_drain_initial(addr, "stalled-tok", "stalled-ws");
+        let dropped = connect_ws_and_drain_initial(addr, "stalled-tok", "dropped-ws");
+
+        let stop_readers = Arc::new(AtomicBool::new(false));
+        let mut healthy_revs = Vec::new();
+        let mut reader_handles = Vec::new();
+        for idx in 0..2 {
+            let mut s =
+                connect_ws_and_drain_initial(addr, "stalled-tok", &format!("healthy-{idx}"));
+            let _ = s.set_nodelay(true);
+            let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+            let rev_seen = Arc::new(AtomicU64::new(1));
+            let rev_bg = Arc::clone(&rev_seen);
+            let stop_bg = Arc::clone(&stop_readers);
+            healthy_revs.push(rev_seen);
+            reader_handles.push(thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match read_ws_frame(&mut s, false) {
+                        Ok(Some((0x1, payload))) => {
+                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload)
+                                && let Some(r) = v.get("rev").and_then(|x| x.as_u64())
+                            {
+                                rev_bg.fetch_max(r, Ordering::AcqRel);
+                            }
+                        }
+                        Ok(None) => {}
+                        _ => break,
+                    }
+                }
+            }));
+        }
+
+        // Drop the abrupt client immediately; then drive pushes until the stalled client's socket
+        // buffer saturates and its writer/reader pair evicts cleanly.
+        drop(dropped);
+        let mut latest_rev = 1u64;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while srv.ws_client_count() > 2 && Instant::now() < deadline {
+            latest_rev += 1;
+            srv.notify_state_changed();
+            thread::sleep(Duration::from_millis(8));
+        }
+        assert_eq!(
+            srv.ws_client_count(),
+            2,
+            "abruptly dropped and send-buffer-stalled WS clients must be evicted cleanly"
+        );
+        assert_eq!(ws_count_updates.load(Ordering::Acquire), 2);
+
+        // One final push proves both healthy subscribers remained unaffected throughout.
+        latest_rev += 1;
+        srv.notify_state_changed();
+        let wait_healthy = Instant::now() + Duration::from_secs(1);
+        while healthy_revs
+            .iter()
+            .any(|r| r.load(Ordering::Acquire) < latest_rev)
+            && Instant::now() < wait_healthy
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop_readers.store(true, Ordering::Release);
+        for h in reader_handles {
+            let _ = h.join();
+        }
+        for (idx, r) in healthy_revs.iter().enumerate() {
+            assert!(
+                r.load(Ordering::Acquire) >= latest_rev,
+                "healthy client {idx} missed final rev ({}/{latest_rev})",
+                r.load(Ordering::Acquire)
+            );
+        }
+    }
+
+    #[test]
+    fn server_shutdown_is_prompt_with_idle_keep_alive_and_stalled_ws_clients() {
+        let srv = start_test_ws_server("stop-tok");
+        let addr = srv.addr();
+        let port = addr.port();
+
+        // 1. Open idle HTTP/1.1 keep-alive connection (keeps socket open without sending req #2).
+        let mut ka_idle = TcpStream::connect(addr).expect("ka connect");
+        let _ = ka_idle.set_nodelay(true);
+        let _ = ka_idle.set_read_timeout(Some(Duration::from_secs(2)));
+        let req = format!("GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        ka_idle.write_all(req.as_bytes()).unwrap();
+        let (code, close_conn, _) = read_http_response(&mut ka_idle).expect("ka health");
+        assert_eq!(code, 200);
+        assert!(!close_conn);
+
+        // 2. Open partial HTTP connection stuck mid-header.
+        let mut partial_http = TcpStream::connect(addr).expect("partial connect");
+        let _ = partial_http.set_nodelay(true);
+        partial_http.write_all(b"GET /api/v1/").unwrap();
+
+        // 3. Open stalled WebSocket client that never reads or closes.
+        let _stalled_ws = connect_ws_and_drain_initial(addr, "stop-tok", "stalled-stop-ws");
+        assert_eq!(srv.ws_client_count(), 1);
+
+        // Drop the server WHILE all 3 peer sockets remain open.
+        let stop_start = Instant::now();
+        drop(srv);
+        let stop_elapsed = stop_start.elapsed();
+        assert!(
+            stop_elapsed < Duration::from_millis(500),
+            "server shutdown took {stop_elapsed:?}, expected < 500 ms with open idle/stalled peers"
+        );
+        drop((ka_idle, partial_http, _stalled_ws));
     }
 }

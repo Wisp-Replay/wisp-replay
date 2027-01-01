@@ -1042,6 +1042,12 @@ struct ControlApp {
     clips: TrackedClips,
     clip_library_cache: Option<Arc<CachedClipLibraryView>>,
     library_sidebar_cache: Option<Arc<CachedLibrarySidebarStats>>,
+    /// Measured exact clip card row stride `(card_w_tenths, has_folders, ppp_hundredths, stride_px)`.
+    measured_clip_row_stride: Option<(u32, bool, u32, f32)>,
+    /// Measured exact match-group header stride `(avail_w_tenths, compact_rail, ppp_hundredths, stride_px)`.
+    measured_group_header_stride: Option<(u32, bool, u32, f32)>,
+    /// Measured exact screenshot card row stride `(card_w_tenths, ppp_hundredths, stride_px)`.
+    measured_shot_row_stride: Option<(u32, u32, f32)>,
     screenshots: Vec<ScreenshotEntry>,
     last_clips_scan_dir: Option<PathBuf>,
     last_seen_saved_clip: Option<PathBuf>,
@@ -1281,6 +1287,9 @@ impl ControlApp {
             clips: TrackedClips::new(clips),
             clip_library_cache: None,
             library_sidebar_cache: None,
+            measured_clip_row_stride: None,
+            measured_group_header_stride: None,
+            measured_shot_row_stride: None,
             screenshots,
             last_clips_scan_dir,
             last_seen_saved_clip,
@@ -7520,5 +7529,125 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn virtualized_library_caps_geometry_for_empty_single_and_large_galleries() {
+        let make_app = |clip_count: usize, grouped: bool, shot_count: usize| {
+            let cfg = AppConfig {
+                clips_dir: PathBuf::from("nonexistent_wisp_virtual_gallery_test_dir"),
+                ..AppConfig::default()
+            };
+            let (tx, _rx) = mpsc::sync_channel(4);
+            let handle = EngineHandle::new(
+                tx,
+                Arc::new(Mutex::new(EngineStatus::default())),
+                Arc::new(Mutex::new(cfg.clone())),
+            );
+            let mut app = ControlApp::new(
+                handle,
+                test_ui_callbacks(),
+                InitialTab::Library,
+                Arc::new(Mutex::new(None)),
+                Arc::new(|| {}),
+            );
+            app.last_clips_scan_dir = Some(cfg.clips_dir);
+            app.library_group_by_match = grouped;
+            let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_000_000);
+            let mut clips = Vec::with_capacity(clip_count);
+            let mut meta = LibraryMetadata::default();
+            for i in 0..clip_count {
+                let name = format!("wisp_20261229_{:06}_clip_{i:04}.mp4", 100_000 + i);
+                meta.set_clip_meta(
+                    &name,
+                    ClipEventMeta {
+                        game: Some("Valorant".to_string()),
+                        match_id: Some(format!("match-{:04}", i / 12)),
+                        ..ClipEventMeta::default()
+                    },
+                );
+                clips.push(ClipEntry {
+                    path: PathBuf::from(format!(
+                        "nonexistent_wisp_virtual_gallery_test_dir/{name}"
+                    )),
+                    name,
+                    size_mb: 24.0,
+                    modified: base_time + Duration::from_secs((clip_count - i) as u64 * 10),
+                    bookmarks: Vec::new(),
+                });
+            }
+            if let Some(fid) = meta.create_folder("Highlights")
+                && let Some(first) = clips.first()
+            {
+                meta.set_clip_folder(&first.name, Some(&fid));
+            }
+            app.replace_clips(clips);
+            app.replace_library_meta(meta);
+            app.screenshots = (0..shot_count)
+                .map(|i| ScreenshotEntry {
+                    path: PathBuf::from(format!(
+                        "nonexistent_wisp_virtual_gallery_test_dir/Screenshots/shot_{i:04}.png"
+                    )),
+                    name: format!("shot_{i:04}.png"),
+                    size_kb: 1200.0,
+                    modified: base_time + Duration::from_secs((shot_count - i) as u64 * 10),
+                })
+                .collect();
+            app
+        };
+
+        let status = EngineStatus::default();
+        let render_and_count = |ctx: &egui::Context, app: &mut ControlApp, w: f32, h: f32| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |c| app.render_app_window(c, &status, true));
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let verts: usize = prims
+                .iter()
+                .filter_map(|cp| match &cp.primitive {
+                    egui::epaint::Primitive::Mesh(m) => Some(m.vertices.len()),
+                    _ => None,
+                })
+                .sum();
+            verts
+        };
+
+        // 0 clips and 1 clip render cleanly in both flat and grouped modes.
+        for &(n, grouped) in &[(0, false), (0, true), (1, false), (1, true)] {
+            let ctx = egui::Context::default();
+            let mut app = make_app(n, grouped, 0);
+            let v = render_and_count(&ctx, &mut app, 1280.0, 720.0);
+            assert!(
+                v > 0 && v < 25_000,
+                "unexpected vertex count {v} for n={n} grouped={grouped}"
+            );
+        }
+
+        // Large libraries (500 clips flat/grouped + 500 screenshots) must keep vertex counts
+        // bounded to the visible viewport instead of scaling O(N) with total items.
+        for &grouped in &[false, true] {
+            let ctx = egui::Context::default();
+            let mut app = make_app(500, grouped, 0);
+            let _ = render_and_count(&ctx, &mut app, 1280.0, 720.0);
+            let v = render_and_count(&ctx, &mut app, 1280.0, 720.0);
+            assert!(
+                v < 30_000,
+                "virtualized 500-clip library (grouped={grouped}) emitted {v} vertices"
+            );
+            assert!(app.measured_clip_row_stride.is_some());
+        }
+
+        let ctx = egui::Context::default();
+        let mut shots_app = make_app(0, false, 500);
+        shots_app.media_sub_tab = MediaSubTab::Screenshots;
+        let _ = render_and_count(&ctx, &mut shots_app, 1280.0, 720.0);
+        let v_shots = render_and_count(&ctx, &mut shots_app, 1280.0, 720.0);
+        assert!(
+            v_shots < 25_000,
+            "virtualized 500-screenshot gallery emitted {v_shots} vertices"
+        );
+        assert!(shots_app.measured_shot_row_stride.is_some());
     }
 }

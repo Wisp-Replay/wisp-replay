@@ -2016,19 +2016,105 @@ pub(crate) fn build_clip_groups(clips: &[ClipEntry], lib_meta: &LibraryMetadata)
 
 // ── Obsidian Grid Custom Widgets ──────────────────────────────────────────────────────────────
 
+const DOT_GRID_STEP_PT: f32 = 20.0;
+const DOT_GRID_RADIUS_PT: f32 = 0.9;
+
+#[derive(Clone)]
+struct CachedDotGridTexture {
+    tile_px: usize,
+    handle: egui::TextureHandle,
+}
+
+pub(crate) fn dot_grid_tile_px_for_ppp(ppp: f32) -> usize {
+    (DOT_GRID_STEP_PT * ppp.max(0.5)).round().clamp(10.0, 128.0) as usize
+}
+
+/// Rasterize one DPI-aware `tile_px × tile_px` repeating dot-grid tile in premultiplied white-alpha.
+///
+/// The single dot sits at `(tile_px / 2, tile_px / 2)` (10 pt offset inside a 20 pt tile) with
+/// 1 px anti-aliased edge feathering matching `epaint`'s circle tessellator; vertex tint supplies
+/// the exact `DOT_GRID` color at draw time.
+pub(crate) fn build_dot_grid_tile_image(tile_px: usize) -> ColorImage {
+    let n = tile_px.max(4);
+    let scale = n as f32 / DOT_GRID_STEP_PT;
+    let center = n as f32 * 0.5;
+    let radius = DOT_GRID_RADIUS_PT * scale;
+    let mut rgba = vec![0_u8; n * n * 4];
+    let span = (radius + 1.5).ceil() as isize;
+    let c_idx = (n / 2) as isize;
+    let min_i = (c_idx - span).max(0) as usize;
+    let max_i = (c_idx + span + 1).min(n as isize) as usize;
+    for py in min_i..max_i {
+        let dy = (py as f32 + 0.5) - center;
+        for px in min_i..max_i {
+            let dx = (px as f32 + 0.5) - center;
+            let dist = dx.hypot(dy);
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let a = (cov * 255.0).round() as u8;
+                let off = (py * n + px) * 4;
+                rgba[off] = a;
+                rgba[off + 1] = a;
+                rgba[off + 2] = a;
+                rgba[off + 3] = a;
+            }
+        }
+    }
+    ColorImage::from_rgba_premultiplied([n, n], &rgba)
+}
+
+fn dot_grid_texture(ctx: &egui::Context, tile_px: usize) -> egui::TextureHandle {
+    let id = egui::Id::new("wisp_dot_grid_tile_tex");
+    let options = egui::TextureOptions {
+        magnification: egui::TextureFilter::Linear,
+        minification: egui::TextureFilter::Linear,
+        wrap_mode: egui::TextureWrapMode::Repeat,
+        mipmap_mode: None,
+    };
+    if let Some(mut cached) = ctx.data(|d| d.get_temp::<CachedDotGridTexture>(id)) {
+        if cached.tile_px == tile_px {
+            return cached.handle;
+        }
+        cached
+            .handle
+            .set(build_dot_grid_tile_image(tile_px), options);
+        cached.tile_px = tile_px;
+        ctx.data_mut(|d| d.insert_temp(id, cached.clone()));
+        return cached.handle;
+    }
+    let handle = ctx.load_texture(
+        "wisp_dot_grid_tile",
+        build_dot_grid_tile_image(tile_px),
+        options,
+    );
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            CachedDotGridTexture {
+                tile_px,
+                handle: handle.clone(),
+            },
+        );
+    });
+    handle
+}
+
 pub(crate) fn paint_dot_grid(ui: &egui::Ui) {
     let rect = ui.max_rect();
-    let painter = ui.painter();
-    let step = 20.0_f32;
-    let mut y = rect.top() + 10.0;
-    while y < rect.bottom() {
-        let mut x = rect.left() + 10.0;
-        while x < rect.right() {
-            painter.circle_filled(pos2(x, y), 0.9, DOT_GRID);
-            x += step;
-        }
-        y += step;
+    if !rect.is_positive() || !rect.width().is_finite() || !rect.height().is_finite() {
+        return;
     }
+    let ppp = ui.ctx().pixels_per_point().max(0.5);
+    let tile_px = dot_grid_tile_px_for_ppp(ppp);
+    let tex = dot_grid_texture(ui.ctx(), tile_px);
+    let step_pt = tile_px as f32 / ppp;
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(rect.width() / step_pt, rect.height() / step_pt),
+    );
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    mesh.add_rect_with_uv(rect, uv, DOT_GRID);
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 pub(crate) fn grid_panel(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -2694,4 +2780,98 @@ pub(crate) fn retention_tier_row(
         });
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paint_dot_grid_emits_single_repeating_quad_and_adapts_to_dpi() {
+        let ctx = egui::Context::default();
+        let mut last_tex_id = None;
+
+        for &(w, h, ppp, expected_tile) in &[
+            (1920.0_f32, 1080.0_f32, 1.0_f32, 20_usize),
+            (3840.0, 2160.0, 1.0, 20),
+            (1920.0, 1080.0, 1.5, 30),
+            (1920.0, 1080.0, 2.0, 40),
+        ] {
+            assert_eq!(dot_grid_tile_px_for_ppp(ppp), expected_tile);
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(ppp);
+
+            let out = ctx.run(raw, |c| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(c, |ui| {
+                        paint_dot_grid(ui);
+                    });
+            });
+
+            // Collect the dot-grid mesh (the only textured quad emitted in a frameless panel).
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let mut dot_meshes = Vec::new();
+            for cp in &prims {
+                if let egui::epaint::Primitive::Mesh(mesh) = &cp.primitive {
+                    dot_meshes.push(mesh);
+                }
+            }
+            assert_eq!(
+                dot_meshes.len(),
+                1,
+                "expected 1 quad mesh at {w}x{h} @{ppp}x"
+            );
+            assert_eq!(dot_meshes[0].vertices.len(), 4);
+            assert_eq!(dot_meshes[0].indices.len(), 6);
+            assert_eq!(dot_meshes[0].vertices[0].color, DOT_GRID);
+
+            let max_u = dot_meshes[0]
+                .vertices
+                .iter()
+                .map(|v| v.uv.x)
+                .fold(0.0_f32, f32::max);
+            let max_v = dot_meshes[0]
+                .vertices
+                .iter()
+                .map(|v| v.uv.y)
+                .fold(0.0_f32, f32::max);
+            assert!((max_u - w / 20.0).abs() < 1e-3);
+            assert!((max_v - h / 20.0).abs() < 1e-3);
+
+            if let Some(prev_id) = last_tex_id {
+                assert_eq!(
+                    dot_meshes[0].texture_id, prev_id,
+                    "DPI changes must update the cached texture handle in-place"
+                );
+            }
+            last_tex_id = Some(dot_meshes[0].texture_id);
+
+            // On tile creation or DPI resize, verify texture dimensions, Wrap::Repeat, and
+            // transparent tile border (prevents wrap seam artifacts).
+            if let Some((_, delta)) = out
+                .textures_delta
+                .set
+                .iter()
+                .find(|(id, _)| *id == dot_meshes[0].texture_id)
+            {
+                assert_eq!(delta.options.wrap_mode, egui::TextureWrapMode::Repeat);
+                let egui::ImageData::Color(img) = &delta.image;
+                assert_eq!(img.size, [expected_tile, expected_tile]);
+                let raw_px = img.as_raw();
+                assert_eq!(raw_px[3], 0, "corner pixel must be transparent");
+                let center_off = ((expected_tile / 2) * expected_tile + (expected_tile / 2)) * 4;
+                assert!(
+                    raw_px[center_off + 3] > 0,
+                    "center dot pixel must be visible"
+                );
+            }
+        }
+    }
 }

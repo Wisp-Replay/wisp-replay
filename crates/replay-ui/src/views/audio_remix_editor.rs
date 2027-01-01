@@ -13,6 +13,7 @@
 //! - Single shared Inspector slot (Selected Track FX or Master Mastering) + single compact footer.
 
 use crate::*;
+use std::borrow::Cow;
 
 const TRACK_HEADER_W: f32 = 266.0;
 const TRACK_METER_STRIP_W: f32 = 10.0;
@@ -131,6 +132,91 @@ impl TrackMeterBallistics {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BookmarkMarkerTone {
+    Death,
+    Kill,
+    Other,
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn classify_bookmark_tone(label: &str) -> BookmarkMarkerTone {
+    if contains_ascii_ignore_case(label, "DEATH") {
+        BookmarkMarkerTone::Death
+    } else if contains_ascii_ignore_case(label, "KILL") {
+        BookmarkMarkerTone::Kill
+    } else {
+        BookmarkMarkerTone::Other
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WaveformMeshScalarKey {
+    waveform_rev: u64,
+    peaks_ptr: usize,
+    peaks_len: usize,
+    rms_ptr: usize,
+    rms_len: usize,
+    data_fp: u64,
+    width_bits: u32,
+    height_bits: u32,
+    duration_bits: u32,
+    vis_start_bits: u32,
+    vis_end_bits: u32,
+    visual_scale_bits: u32,
+    delay_ms: i16,
+    dimmed: bool,
+    accent: Color32,
+}
+
+#[derive(Clone, Debug)]
+struct CachedTrackWaveformMesh {
+    key: WaveformMeshScalarKey,
+    regions: Vec<(u32, u32, u32)>,
+    origin: egui::Pos2,
+    mesh: Arc<egui::Mesh>,
+}
+
+fn waveform_data_fingerprint(wf: &TrackWaveformData) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(wf.peaks.len() as u64);
+    mix(wf.rms.len() as u64);
+    mix(u64::from(wf.is_silent));
+    mix(u64::from(wf.peak_db.to_bits()));
+    mix(u64::from(wf.rms_db.to_bits()));
+    for slice in [wf.peaks.as_slice(), wf.rms.as_slice()] {
+        let len = slice.len();
+        if len > 0 {
+            for idx in [0, len / 4, len / 2, (len * 3) / 4, len - 1] {
+                mix(u64::from(slice[idx].to_bits()));
+            }
+        }
+    }
+    h
+}
+
+fn regions_match_cached(cached: &[(u32, u32, u32)], live: &[RemixMuteRegion]) -> bool {
+    cached.len() == live.len()
+        && cached.iter().zip(live).all(|(&(s, e, g), r)| {
+            s == r.start_secs.to_bits() && e == r.end_secs.to_bits() && g == r.gain.to_bits()
+        })
+}
+
 /// Complete UI state for the open post-save Multi-Track Audio Studio panel.
 pub(crate) struct RemixPanelState {
     pub(crate) path: PathBuf,
@@ -145,8 +231,12 @@ pub(crate) struct RemixPanelState {
     pub(crate) zoom: f32,
     pub(crate) view_start_frac: f32,
     pub(crate) waveforms: Option<ClipAudioWaveforms>,
+    pub(crate) waveforms_rev: u64,
     pub(crate) waveform_loading: bool,
     pub(crate) waveform_rx: Option<Receiver<Result<ClipAudioWaveforms, String>>>,
+    waveform_mesh_cache: Vec<Option<CachedTrackWaveformMesh>>,
+    pub(crate) waveform_mesh_rebuilds: u64,
+    visible_bookmarks_scratch: Vec<(f32, BookmarkMarkerTone)>,
     pub(crate) undo_stack: Vec<RemixMixConfig>,
     pub(crate) redo_stack: Vec<RemixMixConfig>,
     pub(crate) drag_undo_snapshot: Option<RemixMixConfig>,
@@ -188,7 +278,11 @@ impl RemixPanelState {
             view_start_frac: 0.0,
             waveform_loading: cached_waveforms.is_none(),
             waveforms: cached_waveforms,
+            waveforms_rev: 0,
             waveform_rx: None,
+            waveform_mesh_cache: vec![None; track_count],
+            waveform_mesh_rebuilds: 0,
+            visible_bookmarks_scratch: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             drag_undo_snapshot: None,
@@ -238,6 +332,8 @@ impl RemixPanelState {
                 self.waveform_rx = None;
                 self.waveform_loading = false;
                 self.waveforms = Some(wf.clone());
+                self.waveforms_rev = self.waveforms_rev.wrapping_add(1);
+                self.waveform_mesh_cache.fill(None);
                 self.recompute_normalize_gain();
                 Some(wf)
             }
@@ -538,20 +634,29 @@ fn is_voice_label(label: &str) -> bool {
     )
 }
 
-fn friendly_track_name(label: &str) -> String {
-    match label.trim().to_ascii_lowercase().as_str() {
-        "game" => "Game".to_string(),
-        "voicechat" | "voice" => "Voice chat".to_string(),
-        "browsers" | "browser" => "Browsers".to_string(),
-        "music" => "Music".to_string(),
-        "microphone" | "mic" => "Microphone".to_string(),
-        "systemsound" | "desktopall" | "desktop" => "System sound".to_string(),
-        other => {
-            let mut chars = other.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => "Track".to_string(),
-            }
+fn friendly_track_name(label: &str) -> Cow<'static, str> {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case("game") {
+        Cow::Borrowed("Game")
+    } else if trimmed.eq_ignore_ascii_case("voicechat") || trimmed.eq_ignore_ascii_case("voice") {
+        Cow::Borrowed("Voice chat")
+    } else if trimmed.eq_ignore_ascii_case("browsers") || trimmed.eq_ignore_ascii_case("browser") {
+        Cow::Borrowed("Browsers")
+    } else if trimmed.eq_ignore_ascii_case("music") {
+        Cow::Borrowed("Music")
+    } else if trimmed.eq_ignore_ascii_case("microphone") || trimmed.eq_ignore_ascii_case("mic") {
+        Cow::Borrowed("Microphone")
+    } else if trimmed.eq_ignore_ascii_case("systemsound")
+        || trimmed.eq_ignore_ascii_case("desktopall")
+        || trimmed.eq_ignore_ascii_case("desktop")
+    {
+        Cow::Borrowed("System sound")
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        let mut chars = lower.chars();
+        match chars.next() {
+            Some(first) => Cow::Owned(format!("{}{}", first.to_uppercase(), chars.as_str())),
+            None => Cow::Borrowed("Track"),
         }
     }
 }
@@ -567,18 +672,18 @@ fn track_visual_identity(label: &str) -> (WispIcon, Color32) {
     }
 }
 
-fn format_gain_db_compact(gain_pct: u16, silenced: bool, muted: bool) -> String {
+fn format_gain_db_compact(gain_pct: u16, silenced: bool, muted: bool) -> Cow<'static, str> {
     if muted {
-        return "Muted".to_string();
+        return Cow::Borrowed("Muted");
     }
     if silenced || gain_pct == 0 {
-        return "-inf".to_string();
+        return Cow::Borrowed("-inf");
     }
     let db = 20.0 * (f32::from(gain_pct) / 100.0).log10();
     if db.abs() < 0.05 {
-        "0.0 dB".to_string()
+        Cow::Borrowed("0.0 dB")
     } else {
-        format!("{db:+.1} dB")
+        Cow::Owned(format!("{db:+.1} dB"))
     }
 }
 
@@ -1019,6 +1124,16 @@ pub(crate) fn render_audio_remix_editor(
                 let t = vis_start_s + frac * vis_span_s;
                 actions.seek_to_secs = Some(f64::from(t.clamp(0.0, dur)));
             }
+            panel.visible_bookmarks_scratch.clear();
+            for bm in bookmarks {
+                let offset_s = bm.offset_secs as f32;
+                if offset_s >= vis_start_s && offset_s <= vis_end_s {
+                    panel
+                        .visible_bookmarks_scratch
+                        .push((offset_s, classify_bookmark_tone(&bm.label)));
+                }
+            }
+
             if ui.is_rect_visible(ruler_rect) {
                 paint_timeline_ruler(
                     ui.painter(),
@@ -1027,7 +1142,7 @@ pub(crate) fn render_audio_remix_editor(
                     vis_end_s,
                     playhead_secs,
                     trim_span,
-                    bookmarks,
+                    &panel.visible_bookmarks_scratch,
                 );
             }
 
@@ -1035,6 +1150,9 @@ pub(crate) fn render_audio_remix_editor(
 
             // ── BAND 3: MULTI-TRACK CHANNEL STRIPS + EDGE-TO-EDGE WAVEFORM LANES ──────────
             let track_count = panel.config.tracks.len();
+            if panel.waveform_mesh_cache.len() != track_count {
+                panel.waveform_mesh_cache.resize(track_count, None);
+            }
             let master_eff = panel.config.master.effective_master_gain();
             let bypass_orig = panel.config.master.bypass_original;
             let fade_in_s = panel.config.master.fade_in_secs() as f32;
@@ -1050,20 +1168,18 @@ pub(crate) fn render_audio_remix_editor(
                     paint_h_hairline(ui, w);
                 }
 
-                let track_label = panel.config.tracks[idx].label.clone();
-                let (track_icon, track_accent) = track_visual_identity(&track_label);
-                let display_name = friendly_track_name(&track_label);
-                let track_info = panel
+                let (track_icon, track_accent) =
+                    track_visual_identity(&panel.config.tracks[idx].label);
+                let display_name = friendly_track_name(&panel.config.tracks[idx].label);
+                let probe_track_idx = panel
                     .probe
                     .tracks
                     .iter()
-                    .find(|t| t.label.eq_ignore_ascii_case(&track_label))
-                    .cloned();
-                let waveform_opt = panel.waveforms.as_ref().and_then(|wfs| {
+                    .position(|t| t.label.eq_ignore_ascii_case(&panel.config.tracks[idx].label));
+                let wf_track_idx = panel.waveforms.as_ref().and_then(|wfs| {
                     wfs.tracks
                         .iter()
-                        .find(|t| t.label.eq_ignore_ascii_case(&track_label))
-                        .cloned()
+                        .position(|t| t.label.eq_ignore_ascii_case(&panel.config.tracks[idx].label))
                 });
                 let is_selected = panel.inspector == Some(RemixInspectorTarget::Track(idx));
 
@@ -1127,23 +1243,28 @@ pub(crate) fn render_audio_remix_editor(
                         };
                         icon_widget(ui, track_icon, 11.5, IconFill::Solid(icon_col));
 
-                        let provenance_tip = build_track_tooltip(
-                            &display_name,
-                            track_info.as_ref(),
-                            waveform_opt.as_ref(),
-                            &panel.config.tracks[idx],
-                        );
                         let name_resp = ui
                             .add(
                                 egui::Label::new(
-                                    RichText::new(&display_name)
+                                    RichText::new(display_name.as_ref())
                                         .font(FontId::proportional(11.5))
                                         .color(if silenced { TEXT_LABEL } else { TEXT_WHITE }),
                                 )
                                 .sense(Sense::click()),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(provenance_tip);
+                            .on_hover_ui(|ui| {
+                                let info_ref = probe_track_idx.map(|i| &panel.probe.tracks[i]);
+                                let wf_ref = wf_track_idx.and_then(|i| {
+                                    panel.waveforms.as_ref().map(|wfs| &wfs.tracks[i])
+                                });
+                                ui.label(build_track_tooltip(
+                                    display_name.as_ref(),
+                                    info_ref,
+                                    wf_ref,
+                                    &panel.config.tracks[idx],
+                                ));
+                            });
                         if name_resp.clicked() {
                             panel.inspector = if is_selected {
                                 None
@@ -1153,7 +1274,7 @@ pub(crate) fn render_audio_remix_editor(
                         }
 
                         // Exception-only provenance indicator
-                        if let Some(ref info) = track_info {
+                        if let Some(info) = probe_track_idx.map(|i| &panel.probe.tracks[i]) {
                             match &info.confidence {
                                 Some(SourceConfidence::SharedProcessAmbiguous { reason }) => {
                                     icon_widget(
@@ -1306,7 +1427,7 @@ pub(crate) fn render_audio_remix_editor(
                             Layout::right_to_left(Align::Center),
                             |ui| {
                                 ui.label(
-                                    RichText::new(db_txt)
+                                    RichText::new(db_txt.as_ref())
                                         .font(FontId::monospace(9.5))
                                         .color(db_col),
                                 );
@@ -1586,10 +1707,15 @@ pub(crate) fn render_audio_remix_editor(
 
                 if ui.is_rect_visible(lane_rect) {
                     let sel_for_lane = panel.selection.filter(|s| s.track_idx == idx);
+                    let waveform_ref =
+                        wf_track_idx.and_then(|i| panel.waveforms.as_ref().map(|wfs| &wfs.tracks[i]));
                     paint_track_waveform_lane(
                         ui.painter(),
                         lane_rect,
-                        waveform_opt.as_ref(),
+                        waveform_ref,
+                        panel.waveforms_rev,
+                        &mut panel.waveform_mesh_cache[idx],
+                        &mut panel.waveform_mesh_rebuilds,
                         panel.waveform_loading,
                         &panel.config.tracks[idx],
                         eff_gain * master_eff,
@@ -1602,7 +1728,7 @@ pub(crate) fn render_audio_remix_editor(
                         major_step,
                         playhead_secs,
                         trim_span,
-                        bookmarks,
+                        &panel.visible_bookmarks_scratch,
                         fade_in_s,
                         fade_out_s,
                         idx == 0,
@@ -3425,7 +3551,7 @@ fn paint_timeline_ruler(
     vis_end_s: f32,
     playhead_secs: f32,
     trim_span: Option<(f32, f32)>,
-    bookmarks: &[ClipBookmark],
+    visible_bookmarks: &[(f32, BookmarkMarkerTone)],
 ) {
     let w = rect.width().max(1.0);
     let span = (vis_end_s - vis_start_s).max(0.05);
@@ -3482,17 +3608,15 @@ fn paint_timeline_ruler(
         t += minor_step;
     }
 
-    for bm in bookmarks {
-        let bx = to_x(bm.offset_secs as f32);
+    for &(offset_s, tone) in visible_bookmarks {
+        let bx = to_x(offset_s);
         if bx < rect.left() || bx > rect.right() {
             continue;
         }
-        let col = if bm.label.to_ascii_uppercase().contains("DEATH") {
-            CRIMSON_BORDER
-        } else if bm.label.to_ascii_uppercase().contains("KILL") {
-            EMERALD
-        } else {
-            AMBER
+        let col = match tone {
+            BookmarkMarkerTone::Death => CRIMSON_BORDER,
+            BookmarkMarkerTone::Kill => EMERALD,
+            BookmarkMarkerTone::Other => AMBER,
         };
         p.rect_filled(
             Rect::from_min_size(pos2(bx - 1.5, rect.top() + 1.0), vec2(3.0, 4.0)),
@@ -3516,10 +3640,116 @@ fn paint_timeline_ruler(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_waveform_bars_mesh(
+    rect: Rect,
+    wf: &TrackWaveformData,
+    gain: &RemixTrackGain,
+    visual_scale: f32,
+    dimmed: bool,
+    accent: Color32,
+    duration_secs: f32,
+    vis_start_s: f32,
+    vis_end_s: f32,
+) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    let bins = wf.peaks.len();
+    if bins == 0 || duration_secs <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return mesh;
+    }
+    let cy = rect.center().y;
+    let w = rect.width().max(1.0);
+    let span = (vis_end_s - vis_start_s).max(0.05);
+    let half_h = (rect.height() * 0.5 - 3.0).max(4.0);
+    let to_x = |t: f32| rect.left() + ((t - vis_start_s) / span) * w;
+
+    let bin_dur = duration_secs / bins as f32;
+    let bar_stride = (bin_dur / span) * w;
+    let bar_w = (bar_stride - 0.6).clamp(1.0, 6.0);
+    let peak_col = if dimmed {
+        Color32::from_rgba_unmultiplied(120, 120, 142, 34)
+    } else {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 88)
+    };
+    let rms_col = if dimmed {
+        Color32::from_rgba_unmultiplied(136, 136, 156, 74)
+    } else {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 215)
+    };
+    let delay_s = f32::from(gain.delay_ms) / 1000.0;
+
+    let first_i = (((vis_start_s - delay_s) / bin_dur - 1.5).floor().max(0.0) as usize).min(bins);
+    let end_i = (((vis_end_s - delay_s) / bin_dur + 1.5).ceil().max(0.0) as usize).min(bins);
+    let est_bars = end_i.saturating_sub(first_i);
+    mesh.vertices.reserve(est_bars * 8);
+    mesh.indices.reserve(est_bars * 12);
+
+    for i in first_i..end_i {
+        let t_secs = (i as f32 + 0.5) * bin_dur + delay_s;
+        if t_secs < vis_start_s - bin_dur || t_secs > vis_end_s + bin_dur {
+            continue;
+        }
+        let x = to_x(t_secs) - bar_w * 0.5;
+        if x + bar_w < rect.left() || x > rect.right() {
+            continue;
+        }
+        let reg_mul = if dimmed {
+            1.0
+        } else {
+            gain.region_gain_at(f64::from(t_secs))
+        };
+        let raw_pk = wf.peaks[i] * visual_scale * reg_mul;
+        if !raw_pk.is_finite() {
+            continue;
+        }
+        let raw_rm = wf.rms.get(i).copied().unwrap_or(0.0) * visual_scale * reg_mul;
+        let pk_amp = raw_pk.min(1.0);
+        let rm_amp = if raw_rm.is_finite() {
+            raw_rm.min(pk_amp)
+        } else {
+            0.0
+        };
+        if pk_amp < 0.004 {
+            continue;
+        }
+        let x0 = x.max(rect.left());
+        let x1 = (x + bar_w).min(rect.right());
+        if x1 <= x0 {
+            continue;
+        }
+        let pk_h = (pk_amp * half_h).max(1.0);
+        mesh.add_colored_rect(
+            Rect::from_min_max(pos2(x0, cy - pk_h), pos2(x1, cy + pk_h)),
+            peak_col,
+        );
+        let rm_h = (rm_amp * half_h).max(1.0);
+        mesh.add_colored_rect(
+            Rect::from_min_max(pos2(x0, cy - rm_h), pos2(x1, cy + rm_h)),
+            rms_col,
+        );
+        if !dimmed && raw_pk > 0.99 {
+            let clip_col = if raw_pk > 1.15 { RED } else { AMBER };
+            mesh.add_colored_rect(
+                Rect::from_min_max(pos2(x0, cy - pk_h), pos2(x1, cy - pk_h + 2.0)),
+                clip_col,
+            );
+            mesh.add_colored_rect(
+                Rect::from_min_max(pos2(x0, cy + pk_h - 2.0), pos2(x1, cy + pk_h)),
+                clip_col,
+            );
+        }
+    }
+
+    mesh
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_track_waveform_lane(
     p: &egui::Painter,
     rect: Rect,
     waveform: Option<&TrackWaveformData>,
+    waveforms_rev: u64,
+    mesh_cache_slot: &mut Option<CachedTrackWaveformMesh>,
+    mesh_rebuilds: &mut u64,
     loading: bool,
     gain: &RemixTrackGain,
     effective_scale: f32,
@@ -3532,7 +3762,7 @@ fn paint_track_waveform_lane(
     major_step: f32,
     playhead_secs: f32,
     trim_span: Option<(f32, f32)>,
-    bookmarks: &[ClipBookmark],
+    visible_bookmarks: &[(f32, BookmarkMarkerTone)],
     fade_in_secs: f32,
     fade_out_secs: f32,
     show_fade_handles: bool,
@@ -3551,7 +3781,6 @@ fn paint_track_waveform_lane(
     let cy = rect.center().y;
     let w = rect.width().max(1.0);
     let span = (vis_end_s - vis_start_s).max(0.05);
-    let half_h = (rect.height() * 0.5 - 3.0).max(4.0);
     let to_x = |t: f32| rect.left() + ((t - vis_start_s) / span) * w;
 
     // Ruler-aligned vertical time gridlines (authentic DAW grid, zero dot-noise)
@@ -3576,18 +3805,16 @@ fn paint_track_waveform_lane(
         Stroke::new(1.0_f32, Color32::from_rgb(25, 25, 35)),
     );
 
-    // Event guide hairlines
-    for bm in bookmarks {
-        let bx = to_x(bm.offset_secs as f32);
+    // Event guide hairlines (pre-classified once per frame outside track loop)
+    for &(offset_s, tone) in visible_bookmarks {
+        let bx = to_x(offset_s);
         if bx < rect.left() || bx > rect.right() {
             continue;
         }
-        let col = if bm.label.to_ascii_uppercase().contains("DEATH") {
-            Color32::from_rgba_unmultiplied(220, 38, 38, 52)
-        } else if bm.label.to_ascii_uppercase().contains("KILL") {
-            Color32::from_rgba_unmultiplied(52, 211, 153, 52)
-        } else {
-            Color32::from_rgba_unmultiplied(251, 191, 36, 48)
+        let col = match tone {
+            BookmarkMarkerTone::Death => Color32::from_rgba_unmultiplied(220, 38, 38, 52),
+            BookmarkMarkerTone::Kill => Color32::from_rgba_unmultiplied(52, 211, 153, 52),
+            BookmarkMarkerTone::Other => Color32::from_rgba_unmultiplied(251, 191, 36, 48),
         };
         p.line_segment(
             [pos2(bx, rect.top()), pos2(bx, rect.bottom())],
@@ -3595,9 +3822,10 @@ fn paint_track_waveform_lane(
         );
     }
 
-    // Waveform bars (peak translucent envelope + solid RMS core + clipping tip highlight)
+    // Waveform bars (cached prebuilt `egui::Mesh`: peak envelope + solid RMS core + clip tips)
     if let Some(wf) = waveform {
         if wf.is_silent {
+            *mesh_cache_slot = None;
             p.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -3606,81 +3834,79 @@ fn paint_track_waveform_lane(
                 Color32::from_rgb(76, 76, 94),
             );
         } else if !wf.peaks.is_empty() {
-            let bins = wf.peaks.len();
-            let bin_dur = duration_secs / bins as f32;
-            let bar_stride = (bin_dur / span) * w;
-            let bar_w = (bar_stride - 0.6).clamp(1.0, 6.0);
             let visual_scale = if dimmed { 1.0 } else { effective_scale };
-            let peak_col = if dimmed {
-                Color32::from_rgba_unmultiplied(120, 120, 142, 34)
-            } else {
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 88)
+            let scalar_key = WaveformMeshScalarKey {
+                waveform_rev: waveforms_rev,
+                peaks_ptr: wf.peaks.as_ptr() as usize,
+                peaks_len: wf.peaks.len(),
+                rms_ptr: wf.rms.as_ptr() as usize,
+                rms_len: wf.rms.len(),
+                data_fp: waveform_data_fingerprint(wf),
+                width_bits: rect.width().to_bits(),
+                height_bits: rect.height().to_bits(),
+                duration_bits: duration_secs.to_bits(),
+                vis_start_bits: vis_start_s.to_bits(),
+                vis_end_bits: vis_end_s.to_bits(),
+                visual_scale_bits: visual_scale.to_bits(),
+                delay_ms: gain.delay_ms,
+                dimmed,
+                accent,
             };
-            let rms_col = if dimmed {
-                Color32::from_rgba_unmultiplied(136, 136, 156, 74)
-            } else {
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 215)
-            };
-            let delay_s = f32::from(gain.delay_ms) / 1000.0;
 
-            for i in 0..bins {
-                let t_secs = (i as f32 + 0.5) * bin_dur + delay_s;
-                if t_secs < vis_start_s - bin_dur || t_secs > vis_end_s + bin_dur {
-                    continue;
-                }
-                let x = to_x(t_secs) - bar_w * 0.5;
-                if x + bar_w < rect.left() || x > rect.right() {
-                    continue;
-                }
-                let reg_mul = if dimmed {
-                    1.0
+            let hit = mesh_cache_slot.as_mut().and_then(|entry| {
+                if entry.key == scalar_key && regions_match_cached(&entry.regions, &gain.regions) {
+                    if entry.origin != rect.min {
+                        let delta = rect.min - entry.origin;
+                        Arc::make_mut(&mut entry.mesh).translate(delta);
+                        entry.origin = rect.min;
+                    }
+                    Some(Arc::clone(&entry.mesh))
                 } else {
-                    gain.region_gain_at(f64::from(t_secs))
-                };
-                let raw_pk = wf.peaks[i] * visual_scale * reg_mul;
-                let raw_rm = wf.rms.get(i).copied().unwrap_or(0.0) * visual_scale * reg_mul;
-                let pk_amp = raw_pk.min(1.0);
-                let rm_amp = raw_rm.min(pk_amp);
-                if pk_amp < 0.004 {
-                    continue;
+                    None
                 }
-                let pk_h = (pk_amp * half_h).max(1.0);
-                p.rect_filled(
-                    Rect::from_min_max(
-                        pos2(x.max(rect.left()), cy - pk_h),
-                        pos2((x + bar_w).min(rect.right()), cy + pk_h),
-                    ),
-                    CornerRadius::ZERO,
-                    peak_col,
-                );
-                let rm_h = (rm_amp * half_h).max(1.0);
-                p.rect_filled(
-                    Rect::from_min_max(
-                        pos2(x.max(rect.left()), cy - rm_h),
-                        pos2((x + bar_w).min(rect.right()), cy + rm_h),
-                    ),
-                    CornerRadius::ZERO,
-                    rms_col,
-                );
-                if !dimmed && raw_pk > 0.99 {
-                    let clip_col = if raw_pk > 1.15 { RED } else { AMBER };
-                    p.rect_filled(
-                        Rect::from_min_size(pos2(x.max(rect.left()), cy - pk_h), vec2(bar_w, 2.0)),
-                        CornerRadius::ZERO,
-                        clip_col,
-                    );
-                    p.rect_filled(
-                        Rect::from_min_size(
-                            pos2(x.max(rect.left()), cy + pk_h - 2.0),
-                            vec2(bar_w, 2.0),
-                        ),
-                        CornerRadius::ZERO,
-                        clip_col,
-                    );
-                }
+            });
+
+            let mesh = if let Some(cached_mesh) = hit {
+                cached_mesh
+            } else {
+                let built = Arc::new(build_waveform_bars_mesh(
+                    rect,
+                    wf,
+                    gain,
+                    visual_scale,
+                    dimmed,
+                    accent,
+                    duration_secs,
+                    vis_start_s,
+                    vis_end_s,
+                ));
+                let regions_key = gain
+                    .regions
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.start_secs.to_bits(),
+                            r.end_secs.to_bits(),
+                            r.gain.to_bits(),
+                        )
+                    })
+                    .collect();
+                *mesh_cache_slot = Some(CachedTrackWaveformMesh {
+                    key: scalar_key,
+                    regions: regions_key,
+                    origin: rect.min,
+                    mesh: Arc::clone(&built),
+                });
+                *mesh_rebuilds = mesh_rebuilds.saturating_add(1);
+                built
+            };
+
+            if !mesh.indices.is_empty() {
+                p.add(egui::Shape::Mesh(mesh));
             }
         }
     } else if loading {
+        *mesh_cache_slot = None;
         p.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -4279,5 +4505,96 @@ mod tests {
             });
         });
         assert!(panel.config.master.bypass_original);
+    }
+
+    #[test]
+    fn waveform_mesh_cache_reuses_across_playhead_and_invalidates_per_lane() {
+        assert_eq!(
+            classify_bookmark_tone("r12 death [awp]"),
+            BookmarkMarkerTone::Death
+        );
+        assert_eq!(
+            classify_bookmark_tone("R4 Kill [HS]"),
+            BookmarkMarkerTone::Kill
+        );
+        assert_eq!(
+            classify_bookmark_tone("Manual marker"),
+            BookmarkMarkerTone::Other
+        );
+
+        let ctx = egui::Context::default();
+        let mut panel = RemixPanelState::from_probe(
+            PathBuf::from("clip.mp4"),
+            sample_7track_probe(),
+            Some(sample_waveforms()),
+        );
+        let bookmarks = vec![
+            ClipBookmark {
+                offset_secs: 4.0,
+                label: "R3 KILL".to_string(),
+                created_label: "18:00:00".to_string(),
+            },
+            ClipBookmark {
+                offset_secs: 9.0,
+                label: "R7 death".to_string(),
+                created_label: "18:01:00".to_string(),
+            },
+        ];
+        let meters = LiveMixMeterSnapshot::default();
+
+        let render_frame = |p: &mut RemixPanelState, playhead: f32, viewport_w: f32| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(viewport_w, 720.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let _ = render_audio_remix_editor(
+                        ui, p, playhead, 30.0, &bookmarks, None, true, false, true, &meters,
+                    );
+                });
+            });
+            let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+        };
+
+        // 4 non-silent lanes in `sample_waveforms()` (Browsers is silent).
+        render_frame(&mut panel, 1.0, 1120.0);
+        assert_eq!(panel.waveform_mesh_rebuilds, 4);
+
+        // Advancing playhead across playback frames must never rebuild cached waveform meshes.
+        for step in 1..=20 {
+            render_frame(&mut panel, 1.0 + step as f32 * 0.5, 1120.0);
+        }
+        assert_eq!(panel.waveform_mesh_rebuilds, 4);
+
+        // Single-track edits invalidate only that track's lane mesh.
+        panel.config.tracks[0]
+            .regions
+            .push(RemixMuteRegion::duck(4.0, 8.0, 0.25));
+        render_frame(&mut panel, 12.0, 1120.0);
+        assert_eq!(panel.waveform_mesh_rebuilds, 5);
+
+        panel.config.tracks[1].delay_ms = 60;
+        render_frame(&mut panel, 12.5, 1120.0);
+        assert_eq!(panel.waveform_mesh_rebuilds, 6);
+
+        panel.config.tracks[3].muted = true;
+        render_frame(&mut panel, 13.0, 1120.0);
+        assert_eq!(panel.waveform_mesh_rebuilds, 7);
+
+        // Zoom, pan, and lane resize invalidate all 4 non-silent lanes, then settle back to hits.
+        panel.set_zoom_around(3.0, 0.4);
+        render_frame(&mut panel, 13.5, 1120.0);
+        assert_eq!(panel.waveform_mesh_rebuilds, 11);
+
+        panel.view_start_frac = 0.2;
+        render_frame(&mut panel, 14.0, 1120.0);
+        assert_eq!(panel.waveform_mesh_rebuilds, 15);
+
+        render_frame(&mut panel, 14.5, 1440.0);
+        assert_eq!(panel.waveform_mesh_rebuilds, 19);
+
+        render_frame(&mut panel, 15.0, 1440.0);
+        assert_eq!(panel.waveform_mesh_rebuilds, 19);
     }
 }

@@ -483,8 +483,44 @@ enum ActiveContinuousRec {
         retention: Option<(u32, u32)>,
         status: Arc<Mutex<EngineStatus>>,
         on_toast: Option<ToastEmitFn>,
+        /// Number of frames submitted to the encoder since requesting the initial IDR keyframe.
+        frames_submitted: u32,
     },
     Writing(ContinuousRecorderSession),
+}
+
+/// Bounded wait duration while waiting for an asynchronous hardware encoder to emit the initial
+/// continuous-recording IDR keyframe after the first priming frame has already been submitted.
+const WAITING_REC_KF_POLL_INTERVAL: Duration = Duration::from_millis(8);
+/// Minimum cadence between duplicate static-desktop priming frames while waiting for an IDR.
+const WAITING_REC_KF_STATIC_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Compute the engine supervisor `Condvar` wait timeout for the next loop iteration.
+///
+/// - When continuous recording just requested its initial keyframe (`waiting_rec_kf_submitted ==
+///   Some(0)`), returns `Duration::ZERO` so frame 0 submits immediately even on a static desktop.
+/// - Once at least one priming frame has been submitted (`Some(n)` with `n > 0`), waits up to 8 ms
+///   (waking immediately on any arriving WGC frame or command) instead of spinning at 100% CPU on
+///   `THREAD_PRIORITY_ABOVE_NORMAL`.
+/// - Otherwise sleeps until the earliest of the 250 ms static heartbeat, 125 ms telemetry deadline,
+///   or 25 ms pending trigger deadline.
+fn engine_wait_timeout(
+    waiting_rec_kf_submitted: Option<u32>,
+    until_heartbeat: Duration,
+    until_telemetry: Duration,
+    has_pending_triggers: bool,
+) -> Duration {
+    match waiting_rec_kf_submitted {
+        Some(0) => Duration::ZERO,
+        Some(_) => WAITING_REC_KF_POLL_INTERVAL.min(until_telemetry),
+        None => {
+            let mut timeout = until_heartbeat.min(until_telemetry);
+            if has_pending_triggers {
+                timeout = timeout.min(Duration::from_millis(25));
+            }
+            timeout
+        }
+    }
 }
 
 fn pipeline_prefers_direct_bgra(
@@ -644,14 +680,16 @@ impl PipelinePerformance {
 }
 
 struct ActivePipeline {
-    _high_res_timer: HighResTimerGuard,
-    d3d11: D3d11Context,
-    latest_slot: LatestFrameSlot,
+    // Drop WGC capture FIRST so WinRT `FrameArrived` callbacks stop and pool handles close before
+    // the hardware encoder, color converter, GPU handoff slots, D3D11 device, and timer drop.
     capture_session: CaptureSessionGuard<LatestFrameTap>,
+    encoder: HardwareVideoEncoder,
     /// Present only in direct-BGRA mode (for dynamic resize fallback). In non-direct-BGRA mode
     /// (AMD AMF, Intel QSV, scaled, HDR), conversion runs single-pass directly inside `latest_slot`.
     converter: Option<GpuColorConverter>,
-    encoder: HardwareVideoEncoder,
+    latest_slot: LatestFrameSlot,
+    d3d11: D3d11Context,
+    _high_res_timer: HighResTimerGuard,
     available_codecs: AvailableCodecs,
     active_codec: VideoCodec,
     hdr_active: bool,
@@ -1260,6 +1298,7 @@ impl ActivePipeline {
             retention,
             status,
             on_toast,
+            frames_submitted: 0,
         });
     }
 
@@ -1346,6 +1385,7 @@ impl ActivePipeline {
                     retention,
                     status,
                     on_toast,
+                    ..
                 }) = self.continuous_rec.take()
             {
                 let v_start_qpc = pkt.pts_hns;
@@ -1444,23 +1484,38 @@ impl ActivePipeline {
         want_replay: bool,
     ) -> Result<QpcTimestamp, String> {
         let now_qpc = query_qpc_timestamp().map_err(|e| e.to_string())?;
-        let waiting_rec_kf = matches!(
-            self.continuous_rec,
-            Some(ActiveContinuousRec::WaitingForKeyframe { .. })
-        );
+        let waiting_rec_kf_submitted = match self.continuous_rec {
+            Some(ActiveContinuousRec::WaitingForKeyframe {
+                frames_submitted, ..
+            }) => Some(frames_submitted),
+            _ => None,
+        };
         if let Some(pinned) = self.latest_slot.pin_latest().map_err(|e| e.to_string())? {
             let meta = pinned.meta();
             let now = Instant::now();
             let frame_changed = self.last_encoded_frame_index != Some(meta.frame_index);
-            if frame_changed {
+            let skip_static_submit = if frame_changed {
                 self.last_encoded_frame_index = Some(meta.frame_index);
-            } else if !waiting_rec_kf
-                && now.saturating_duration_since(self.last_encoded_at) < Duration::from_millis(250)
-            {
+                false
+            } else {
+                match waiting_rec_kf_submitted {
+                    None => {
+                        now.saturating_duration_since(self.last_encoded_at)
+                            < Duration::from_millis(250)
+                    }
+                    Some(0) => false,
+                    Some(_) => {
+                        now.saturating_duration_since(self.last_encoded_at)
+                            < WAITING_REC_KF_STATIC_FRAME_INTERVAL
+                    }
+                }
+            };
+            if skip_static_submit {
                 // Event-driven VFR: never duplicate unchanged frames during active capture or idle
-                // desktop screens. Emit only a 4 FPS heartbeat when static so MP4 seek tables stay
-                // responsive while every active frame is a real unique rendered frame with zero
-                // wasted bitrate or pulldown judder.
+                // desktop screens (and pace static priming frames while waiting for an async IDR).
+                // Emit only a 4 FPS heartbeat when static so MP4 seek tables stay responsive while
+                // every active frame is a real unique rendered frame with zero wasted bitrate or
+                // pulldown judder.
                 drop(pinned);
                 scratch.clear();
                 self.encoder
@@ -1603,6 +1658,13 @@ impl ActivePipeline {
             self.encoder
                 .submit_texture(&input_texture, pts_hns, self.frame_duration_hns)
                 .map_err(|e| e.to_string())?;
+            if let Some(ActiveContinuousRec::WaitingForKeyframe {
+                ref mut frames_submitted,
+                ..
+            }) = self.continuous_rec
+            {
+                *frames_submitted = frames_submitted.saturating_add(1);
+            }
             drop(pinned);
             self.last_encoded_at = now;
             scratch.clear();
@@ -4710,23 +4772,23 @@ fn run_engine_supervisor(
             // immediately, so static desktop ticks sleep up to the exact next due deadline
             // (telemetry 125 ms / static heartbeat 250 ms / pending trigger 25 ms) instead of
             // waking at 100 Hz (10 ms) to poll empty queues and COM event loops.
-            let waiting_rec_kf = matches!(
-                active.continuous_rec,
-                Some(ActiveContinuousRec::WaitingForKeyframe { .. })
-            );
-            let wait_timeout = if waiting_rec_kf {
-                Duration::ZERO
-            } else {
-                let until_heartbeat =
-                    Duration::from_millis(250).saturating_sub(active.last_encoded_at.elapsed());
-                let until_telemetry = Duration::from_millis(125)
-                    .saturating_sub(active.last_telemetry_update.elapsed());
-                let mut timeout = until_heartbeat.min(until_telemetry);
-                if !trigger_queue.is_empty() {
-                    timeout = timeout.min(Duration::from_millis(25));
-                }
-                timeout
+            let waiting_rec_kf_submitted = match active.continuous_rec {
+                Some(ActiveContinuousRec::WaitingForKeyframe {
+                    frames_submitted, ..
+                }) => Some(frames_submitted),
+                _ => None,
             };
+            let waiting_rec_kf = waiting_rec_kf_submitted.is_some();
+            let until_heartbeat =
+                Duration::from_millis(250).saturating_sub(active.last_encoded_at.elapsed());
+            let until_telemetry =
+                Duration::from_millis(125).saturating_sub(active.last_telemetry_update.elapsed());
+            let wait_timeout = engine_wait_timeout(
+                waiting_rec_kf_submitted,
+                until_heartbeat,
+                until_telemetry,
+                !trigger_queue.is_empty(),
+            );
             let expected_wake_gen =
                 pre_drain_wake_gen.unwrap_or_else(|| active.latest_slot.wake_generation());
             let got_new_frame = active.latest_slot.wait_for_new_frame_since_wake(
@@ -5955,6 +6017,37 @@ mod tests {
             (1920, 1080),
             (1920, 1080),
         ));
+    }
+
+    #[test]
+    fn engine_wait_timeout_bounds_keyframe_wait_without_busy_spin() {
+        let heartbeat = Duration::from_millis(200);
+        let telemetry = Duration::from_millis(100);
+
+        // Frame 0 submits immediately after requesting an IDR keyframe.
+        assert_eq!(
+            engine_wait_timeout(Some(0), heartbeat, telemetry, false),
+            Duration::ZERO
+        );
+        // Once frame 0 is in flight, never busy-spin at Duration::ZERO while waiting for the IDR.
+        assert_eq!(
+            engine_wait_timeout(Some(1), heartbeat, telemetry, false),
+            WAITING_REC_KF_POLL_INTERVAL
+        );
+        // Still honors an earlier telemetry deadline while waiting for the IDR.
+        assert_eq!(
+            engine_wait_timeout(Some(2), heartbeat, Duration::from_millis(3), false),
+            Duration::from_millis(3)
+        );
+        // Normal idle mode sleeps until the earliest of heartbeat, telemetry, or pending triggers.
+        assert_eq!(
+            engine_wait_timeout(None, heartbeat, telemetry, false),
+            telemetry
+        );
+        assert_eq!(
+            engine_wait_timeout(None, heartbeat, telemetry, true),
+            Duration::from_millis(25)
+        );
     }
 
     #[test]

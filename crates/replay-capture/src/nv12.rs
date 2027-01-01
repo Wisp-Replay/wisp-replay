@@ -4,6 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use replay_core::FrameMeta;
+use tracing::warn;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEX2D_VPIV,
@@ -396,17 +397,19 @@ impl GpuColorConverter {
         }
     }
 
-    fn get_or_create_input_view(
+    fn prepare_input_view(
         &mut self,
         bgra_texture: &ID3D11Texture2D,
         source_size: Option<(u32, u32)>,
+        cache_view: bool,
     ) -> Result<(ID3D11VideoProcessorInputView, (u32, u32)), CaptureError> {
         let key = bgra_texture.as_raw() as usize;
-        if let Some((_, _, view, tex_w, tex_h)) = self
-            .cached_input_views
-            .iter()
-            .find(|(k, _, _, _, _)| *k == key)
-            .cloned()
+        if cache_view
+            && let Some((_, _, view, tex_w, tex_h)) = self
+                .cached_input_views
+                .iter()
+                .find(|(k, _, _, _, _)| *k == key)
+                .cloned()
         {
             let eff_src = match source_size {
                 Some((cw, ch)) if cw > 0 && ch > 0 => (cw.min(tex_w), ch.min(tex_h)),
@@ -484,17 +487,19 @@ impl GpuColorConverter {
         })?;
         let in_view = in_view_opt.ok_or(CaptureError::MissingD3d11Device)?;
 
-        // Bound cache to 4 textures so window resizes never retain old BGRA textures.
-        if self.cached_input_views.len() >= 4 {
-            self.cached_input_views.remove(0);
+        if cache_view {
+            // Bound cache to 4 textures so window resizes never retain old BGRA textures.
+            if self.cached_input_views.len() >= 4 {
+                self.cached_input_views.remove(0);
+            }
+            self.cached_input_views.push((
+                key,
+                bgra_texture.clone(),
+                in_view.clone(),
+                desc.Width,
+                desc.Height,
+            ));
         }
-        self.cached_input_views.push((
-            key,
-            bgra_texture.clone(),
-            in_view.clone(),
-            desc.Width,
-            desc.Height,
-        ));
         Ok((in_view, eff_src))
     }
 
@@ -525,14 +530,39 @@ impl GpuColorConverter {
         self.last_converted = None;
     }
 
-    /// Convert `bgra_texture` directly into a caller-selected `slot` in this converter's YUV ring.
+    /// Convert a persistent owned `bgra_texture` into a caller-selected `slot`, caching its
+    /// `ID3D11VideoProcessorInputView` across frames.
     pub fn convert_into_slot(
         &mut self,
         bgra_texture: &ID3D11Texture2D,
         slot: usize,
         source_size: Option<(u32, u32)>,
     ) -> Result<(ID3D11Texture2D, (u32, u32)), CaptureError> {
-        let (in_view, eff_src) = self.get_or_create_input_view(bgra_texture, source_size)?;
+        self.convert_into_slot_inner(bgra_texture, slot, source_size, true)
+    }
+
+    /// Convert an ephemeral `bgra_texture` (such as a WGC frame-pool surface) into `slot` using a
+    /// transient `ID3D11VideoProcessorInputView` that drops immediately after `VideoProcessorBlt`.
+    ///
+    /// Never retains COM references to `bgra_texture` in `cached_input_views`, preventing WGC
+    /// pool texture pinning when `Direct3D11CaptureFrame::Close()` returns the surface to DWM.
+    pub fn convert_ephemeral_into_slot(
+        &mut self,
+        bgra_texture: &ID3D11Texture2D,
+        slot: usize,
+        source_size: Option<(u32, u32)>,
+    ) -> Result<(ID3D11Texture2D, (u32, u32)), CaptureError> {
+        self.convert_into_slot_inner(bgra_texture, slot, source_size, false)
+    }
+
+    fn convert_into_slot_inner(
+        &mut self,
+        bgra_texture: &ID3D11Texture2D,
+        slot: usize,
+        source_size: Option<(u32, u32)>,
+        cache_view: bool,
+    ) -> Result<(ID3D11Texture2D, (u32, u32)), CaptureError> {
+        let (in_view, eff_src) = self.prepare_input_view(bgra_texture, source_size, cache_view)?;
 
         let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: BOOL(1),
@@ -686,6 +716,7 @@ struct DirectYuvState {
     last_src_size: (u32, u32),
     last_src_format: DXGI_FORMAT,
     last_conversion_us: u64,
+    conversion_errors: u64,
     /// Legacy full-frame lazy BGRA copy flag (kept for compatibility; Valorant auto-clip uses
     /// `pending_roi_copy` below so direct-YUV allocates 0 full-screen BGRA textures).
     want_bgra_tap: bool,
@@ -845,13 +876,15 @@ impl LatestFrameSlot {
         // before dropping the 3 BGRA handoff textures.
         if let (Some(meta), Some(bgra_ref)) = (guard.latest_meta, &guard.slots[guard.active_slot]) {
             let started = Instant::now();
-            let (_, eff_src) =
-                converter.convert_into_slot(&bgra_ref.0, 0, Some((meta.width, meta.height)))?;
+            let (_, eff_src) = converter.convert_ephemeral_into_slot(
+                &bgra_ref.0,
+                0,
+                Some((meta.width, meta.height)),
+            )?;
             last_conversion_us = started.elapsed().as_micros() as u64;
             if last_src_size == (0, 0) {
                 last_src_size = eff_src;
             }
-            // Clear the temporary startup BGRA slot from `cached_input_views` before dropping it.
             converter.clear_input_view_cache();
             guard.active_slot = 0;
         } else {
@@ -874,6 +907,7 @@ impl LatestFrameSlot {
             last_src_size,
             last_src_format,
             last_conversion_us,
+            conversion_errors: 0,
             want_bgra_tap: false,
             bgra_tap_slot: None,
             bgra_tap_size: (0, 0),
@@ -1291,15 +1325,25 @@ impl GpuFrameTap for LatestFrameTap {
                 meta.height.min(dims.1).max(1),
             );
             let started = Instant::now();
-            if yuv
-                .converter
-                .0
-                .convert_into_slot(texture, back_idx, Some(content_size))
-                .is_err()
+            if let Err(err) =
+                yuv.converter
+                    .0
+                    .convert_ephemeral_into_slot(texture, back_idx, Some(content_size))
             {
+                yuv.conversion_errors = yuv.conversion_errors.saturating_add(1);
+                if yuv.conversion_errors == 1 || yuv.conversion_errors.is_multiple_of(120) {
+                    warn!(
+                        error = %err,
+                        failures = yuv.conversion_errors,
+                        width = dims.0,
+                        height = dims.1,
+                        "direct-YUV WGC frame conversion failed"
+                    );
+                }
                 return;
             }
             yuv.last_conversion_us = started.elapsed().as_micros() as u64;
+            let mut flushed_context = false;
 
             // Gated one-shot ROI sub-rect staging copy (5 Hz Valorant killfeed ROI = 9.3% of
             // screen): runs ONLY on the single WGC frame after `request_direct_yuv_roi_copy`,
@@ -1316,9 +1360,6 @@ impl GpuFrameTap for LatestFrameTap {
                     // SAFETY: `req.src_box` lies strictly within `dims`, `req.dst_staging` matches
                     // `(right - left, bottom - top, src_desc.Format)` on the same multithread-
                     // protected device, and `req` is dropped right after submitting the copy.
-                    // Flushing here runs at most 5 times/sec (gated to the ROI request cadence)
-                    // and ensures the DMA starts immediately even on static/low-FPS frames so the
-                    // next 200 ms `DO_NOT_WAIT` map succeeds without waiting.
                     unsafe {
                         context_clone.CopySubresourceRegion(
                             &req.dst_staging.0,
@@ -1332,6 +1373,7 @@ impl GpuFrameTap for LatestFrameTap {
                         );
                         context_clone.Flush();
                     }
+                    flushed_context = true;
                     let roi_w = u64::from(req.src_box.right - req.src_box.left);
                     let roi_h = u64::from(req.src_box.bottom - req.src_box.top);
                     let bpp = if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
@@ -1423,6 +1465,16 @@ impl GpuFrameTap for LatestFrameTap {
                 yuv.one_shot_raw_requested = false;
             }
 
+            if !flushed_context {
+                // Submit the queued `VideoProcessorBlt` (and any optional copies reading the
+                // ephemeral WGC pool texture) before `wgc.rs` calls `frame.Close()` to return
+                // the surface to DWM. `Flush` is strictly non-blocking on the CPU.
+                // SAFETY: `context_clone` is a multithread-protected immediate device context.
+                unsafe {
+                    context_clone.Flush();
+                }
+            }
+
             guard.active_slot = back_idx;
             guard.latest_meta = Some(*meta);
             drop(guard);
@@ -1496,5 +1548,67 @@ impl GpuFrameTap for LatestFrameTap {
         guard.latest_meta = Some(*meta);
         drop(guard);
         self.frame_notify.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires local D3D11 VideoProcessor GPU"]
+    fn ephemeral_conversion_never_retains_wgc_textures_in_input_view_cache() {
+        let d3d11 = D3d11Context::new_for_monitor(None).expect("D3D11 hardware device");
+        let mut converter = GpuColorConverter::new_scaled_with_format(
+            &d3d11,
+            256,
+            256,
+            256,
+            256,
+            60,
+            2,
+            YuvOutputFormat::Nv12,
+        )
+        .expect("GpuColorConverter");
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 256,
+            Height: 256,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex_opt: Option<ID3D11Texture2D> = None;
+        unsafe {
+            d3d11
+                .device()
+                .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+        }
+        .expect("CreateTexture2D");
+        let bgra = tex_opt.expect("texture");
+
+        // Ephemeral conversion (used by direct-YUV WGC handoff) must NOT retain the texture.
+        converter
+            .convert_ephemeral_into_slot(&bgra, 0, Some((256, 256)))
+            .expect("convert_ephemeral_into_slot");
+        assert_eq!(
+            converter.cached_input_views.len(),
+            0,
+            "ephemeral WGC conversion must never pin input textures in cached_input_views"
+        );
+
+        // Persistent slot conversion (owned handoff ring) still populates the view cache.
+        converter
+            .convert_into_slot(&bgra, 1, Some((256, 256)))
+            .expect("convert_into_slot");
+        assert_eq!(converter.cached_input_views.len(), 1);
     }
 }

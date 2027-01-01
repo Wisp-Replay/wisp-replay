@@ -6,25 +6,32 @@
 //! and generic extension manifest discovery (`%LOCALAPPDATA%\Wisp\extensions\<id>.json`) with
 //! zero hardcoded proprietary references.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use replay_capture::query_qpc_timestamp;
-use replay_core::{EngineCommand, EngineHandle, LibraryMetadata, ReplayTrigger};
+use replay_core::{
+    EngineCommand, EngineHandle, LEGACY_WISP_LIBRARY_META_FILENAME, ReplayTrigger,
+    library_meta_path,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 use wisp_ipc::{
     ClipClockMeta, ClipSidecar, ClipSummary, CompanionAction, CompanionEnvelopeReq, CompanionEvent,
     CompanionRequest, CompanionResponse, ErrorCode, InstallFlavor, IpcError, PROTOCOL_VERSION,
-    constant_time_eq, discover_extensions, encode_json_frame, find_clip_sidecar_path,
-    read_json_frame, read_sidecar, write_json_frame,
+    SIDECARS_SUBDIR_NAME, WISP_METADATA_DIR_NAME, clip_sidecar_path, constant_time_eq,
+    discover_extensions, encode_json_frame, legacy_clip_sidecar_path, read_json_frame,
+    write_json_frame,
 };
 
 /// Callback invoked when a companion asks Wisp to open or seek a clip in its player UI.
@@ -70,6 +77,39 @@ const CRITICAL_QUEUE_CAPACITY: usize = 16;
 
 /// Hard cap on concurrent RPC connections so a misbehaving local process cannot spawn unbounded threads.
 const MAX_CONCURRENT_RPC_CONNS: usize = 64;
+
+/// Legacy fallback library metadata filename checked after `.wisp/library.toml` and
+/// `.wisp-library.toml` (matches `LibraryMetadata::try_load`).
+const LEGACY_REPLAY_LIBRARY_META_FILENAME: &str = ".replay-library.toml";
+
+/// Filesystem timestamp settle windows that eliminate racy same-tick misses:
+/// - Fine (NTFS / sub-second clocks): Windows system clock ticks at up to 15.625 ms, so 40 ms
+///   (>2.5x quantum) ensures same-tick adds, edits, and deletes are always rechecked.
+/// - Coarse (FAT32 / exFAT / 1s-2s clocks with zero sub-second component): 2.5 s window.
+const RACY_SETTLE_FINE: Duration = Duration::from_millis(40);
+const RACY_SETTLE_COARSE: Duration = Duration::from_millis(2_500);
+
+/// Periodic safety recheck interval for the zero-scan paginated `ListClips` hot path.
+///
+/// Adding/deleting clips, atomic sidecar writes (`write_sidecar_atomic`), `ClipSaved` events, and
+/// `library.toml` edits are observed immediately (0 ms delay). This short safety TTL also catches
+/// external in-place sidecar overwrites (which do not update `.wisp/sidecars` directory mtime on
+/// NTFS) without holding any open OS directory handle that could block Explorer rename/delete.
+const HOT_CACHE_SAFETY_RECHECK: Duration = Duration::from_millis(500);
+
+/// Upper bound on retained clip index entries per `clips_dir` so pathological directories cannot
+/// grow daemon RAM unboundedly.
+const MAX_CACHED_CLIPS: usize = 50_000;
+
+/// Upper bound on cached full `ClipSidecar` payloads for repeated `GetClipMeta` lookups.
+const MAX_CACHED_FULL_SIDECARS: usize = 128;
+
+/// Minimum number of uncached sidecar files before fanning reads across scoped worker threads.
+const PARALLEL_SIDECAR_PARSE_THRESHOLD: usize = 64;
+
+/// Maximum worker threads used during cold/bulk sidecar reads (`std::thread::scope`, joined before
+/// the RPC returns — zero persistent background threads).
+const MAX_SIDECAR_PARSE_WORKERS: usize = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FramePriority {
@@ -301,7 +341,9 @@ struct BusInner {
 
 struct BusState {
     seq: AtomicU64,
+    clip_index_epoch: AtomicU64,
     inner: Mutex<BusInner>,
+    clip_index: RwLock<ClipIndexCache>,
     writer_done_mu: Mutex<()>,
     writer_done_cv: Condvar,
 }
@@ -310,6 +352,7 @@ impl BusState {
     fn new(queue_capacity: usize, queue_max_bytes: usize) -> Self {
         Self {
             seq: AtomicU64::new(0),
+            clip_index_epoch: AtomicU64::new(0),
             inner: Mutex::new(BusInner {
                 subscribers: Vec::new(),
                 retired_writers: Vec::new(),
@@ -317,6 +360,7 @@ impl BusState {
                 queue_capacity: queue_capacity.max(1),
                 queue_max_bytes: queue_max_bytes.max(1024),
             }),
+            clip_index: RwLock::new(ClipIndexCache::new()),
             writer_done_mu: Mutex::new(()),
             writer_done_cv: Condvar::new(),
         }
@@ -350,6 +394,14 @@ impl BusState {
     }
 
     fn shutdown_subscribers(&self) {
+        {
+            let mut cache = self
+                .clip_index
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.clear();
+        }
+
         let (active, retired) = {
             let mut guard = self
                 .inner
@@ -606,6 +658,13 @@ impl CompanionEventBus {
     /// `PlayheadTick` backlog and use a dedicated priority lane so saturated queues never miss a
     /// shutdown signal; permanently stalled peers are disconnected immediately.
     pub fn publish(&self, event: CompanionEvent) {
+        if matches!(
+            event,
+            CompanionEvent::ClipSaved { .. } | CompanionEvent::BookmarkAdded { .. }
+        ) {
+            self.state.clip_index_epoch.fetch_add(1, Ordering::Release);
+        }
+
         let mut streams_to_abort: Vec<TcpStream> = Vec::new();
         let mut finished_joins: Vec<JoinHandle<()>>;
 
@@ -780,6 +839,40 @@ impl CompanionEventBus {
     /// every subscriber writer thread cleanly.
     pub fn shutdown(&self) {
         self.state.shutdown_subscribers();
+    }
+
+    fn list_clips(
+        &self,
+        clips_dir: &Path,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> (Vec<ClipSummary>, usize) {
+        ClipIndexCache::list_clips_locked(
+            &self.state.clip_index,
+            clips_dir,
+            limit,
+            offset,
+            &self.state.clip_index_epoch,
+            HOT_CACHE_SAFETY_RECHECK,
+        )
+    }
+
+    fn resolve_clip_meta(
+        &self,
+        clips_dir: &Path,
+        clip_id_or_path: &str,
+    ) -> Result<(PathBuf, ClipSidecar), String> {
+        resolve_clip_meta_with_cache(&self.state.clip_index, clips_dir, clip_id_or_path)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn cached_clip_count(&self) -> usize {
+        self.state
+            .clip_index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cached_clip_count()
     }
 
     fn add_subscriber(&self, filter: Vec<String>, stream: TcpStream, initial_ack_frame: Vec<u8>) {
@@ -1273,12 +1366,12 @@ fn handle_companion_request(
         }
         CompanionRequest::ListClips { limit, offset } => {
             let cfg = handle.config();
-            let (clips, total) = scan_clips_for_ipc(&cfg.clips_dir, limit, offset);
+            let (clips, total) = bus.list_clips(&cfg.clips_dir, limit, offset);
             CompanionResponse::ClipList { clips, total }
         }
         CompanionRequest::GetClipMeta { clip_id_or_path } => {
             let cfg = handle.config();
-            match resolve_clip_meta(&cfg.clips_dir, &clip_id_or_path) {
+            match bus.resolve_clip_meta(&cfg.clips_dir, &clip_id_or_path) {
                 Ok((clip_path, sidecar)) => CompanionResponse::ClipMeta {
                     clip_path,
                     sidecar: Box::new(sidecar),
@@ -1465,103 +1558,1036 @@ pub(crate) fn dispatch_or_spawn_companion(
     Ok(())
 }
 
-fn scan_clips_for_ipc(
-    clips_dir: &Path,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
+    len: u64,
+    mtime: Option<SystemTime>,
+    ctime: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+            ctime: meta.created().ok(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DirStamp {
+    mtime: Option<SystemTime>,
+    ctime: Option<SystemTime>,
+}
+
+impl DirStamp {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        Some(Self {
+            mtime: meta.modified().ok(),
+            ctime: meta.created().ok(),
+        })
+    }
+}
+
+fn is_mtime_settled(mtime: Option<SystemTime>, now: SystemTime) -> bool {
+    let Some(t) = mtime else {
+        return false;
+    };
+    let Ok(age) = now.duration_since(t) else {
+        return false;
+    };
+    let subsec_nanos = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let window = if subsec_nanos == 0 {
+        RACY_SETTLE_COARSE
+    } else {
+        RACY_SETTLE_FINE
+    };
+    age >= window
+}
+
+fn system_time_to_unix_ms(t: Option<SystemTime>) -> Option<i64> {
+    t.and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LibMetaSource {
+    Canonical,
+    LegacyWisp,
+    LegacyReplay,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LibMetaFingerprint {
+    source: LibMetaSource,
+    stamp: FileStamp,
+}
+
+fn probe_library_meta_fingerprint(clips_dir: &Path) -> Option<(PathBuf, LibMetaFingerprint)> {
+    let candidates = [
+        (LibMetaSource::Canonical, library_meta_path(clips_dir)),
+        (
+            LibMetaSource::LegacyWisp,
+            clips_dir.join(LEGACY_WISP_LIBRARY_META_FILENAME),
+        ),
+        (
+            LibMetaSource::LegacyReplay,
+            clips_dir.join(LEGACY_REPLAY_LIBRARY_META_FILENAME),
+        ),
+    ];
+    for (source, path) in candidates {
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+        {
+            return Some((
+                path,
+                LibMetaFingerprint {
+                    source,
+                    stamp: FileStamp::from_metadata(&meta),
+                },
+            ));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct CachedLibClipMeta {
+    game: Option<String>,
+    game_mode: Option<String>,
+    map_name: Option<String>,
+    tags: Vec<String>,
+    match_id: Option<String>,
+    round: Option<u32>,
+    clip_start_unix_ms: Option<i64>,
+    local_agent: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CachedLibraryClips {
+    clips: HashMap<String, CachedLibClipMeta>,
+}
+
+fn parse_library_clips_bytes(bytes: &[u8]) -> CachedLibraryClips {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| toml::from_str::<CachedLibraryClips>(text).ok())
+        .unwrap_or_default()
+}
+
+fn load_library_clips_uncached(clips_dir: &Path) -> CachedLibraryClips {
+    let Some((path, _)) = probe_library_meta_fingerprint(clips_dir) else {
+        return CachedLibraryClips::default();
+    };
+    fs::read(&path)
+        .map(|bytes| parse_library_clips_bytes(&bytes))
+        .unwrap_or_default()
+}
+
+struct CachedLibMetaState {
+    fingerprint: Option<LibMetaFingerprint>,
+    stamp_settled: bool,
+    content_hash: Option<[u8; 32]>,
+    data: Arc<CachedLibraryClips>,
+}
+
+impl Default for CachedLibMetaState {
+    fn default() -> Self {
+        Self {
+            fingerprint: None,
+            stamp_settled: true,
+            content_hash: None,
+            data: Arc::new(CachedLibraryClips::default()),
+        }
+    }
+}
+
+impl CachedLibMetaState {
+    /// Refresh cached `library.toml` entries only if missing, moved, changed, or previously
+    /// captured while within the racy timestamp settle window. Returns `true` iff the parsed clip
+    /// map actually changed.
+    fn refresh(
+        &mut self,
+        probed: Option<&(PathBuf, LibMetaFingerprint)>,
+        now_wall: SystemTime,
+    ) -> bool {
+        let Some((path, fp)) = probed else {
+            if self.fingerprint.is_none() {
+                return false;
+            }
+            self.fingerprint = None;
+            self.stamp_settled = true;
+            self.content_hash = None;
+            self.data = Arc::new(CachedLibraryClips::default());
+            return true;
+        };
+
+        let settled_now = is_mtime_settled(fp.stamp.mtime, now_wall);
+        if self.fingerprint == Some(*fp) && self.stamp_settled && settled_now {
+            return false;
+        }
+
+        let Ok(bytes) = fs::read(path) else {
+            if self.fingerprint.is_none() {
+                return false;
+            }
+            self.fingerprint = None;
+            self.stamp_settled = true;
+            self.content_hash = None;
+            self.data = Arc::new(CachedLibraryClips::default());
+            return true;
+        };
+
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if self.fingerprint == Some(*fp) && self.content_hash == Some(digest) {
+            self.stamp_settled = settled_now;
+            return false;
+        }
+
+        self.fingerprint = Some(*fp);
+        self.stamp_settled = settled_now;
+        self.content_hash = Some(digest);
+        self.data = Arc::new(parse_library_clips_bytes(&bytes));
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SidecarFingerprint {
+    is_canonical: bool,
+    stamp: FileStamp,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedSidecarSummary {
+    recorded_utc_ms: Option<i64>,
+    duration_ms: u64,
+    game: Option<String>,
+    tags: Vec<String>,
+}
+
+fn read_sidecar_summary(path: &Path) -> Option<ParsedSidecarSummary> {
+    let bytes = fs::read(path).ok()?;
+    let sc: ClipSidecar = serde_json::from_slice(&bytes).ok()?;
+    Some(ParsedSidecarSummary {
+        recorded_utc_ms: sc.recorded_utc_ms.or(sc.clock.clip_start_unix_ms),
+        duration_ms: sc.duration_ms,
+        game: sc.game,
+        tags: sc.tags,
+    })
+}
+
+fn read_full_sidecar(path: &Path) -> Option<ClipSidecar> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice::<ClipSidecar>(&bytes).ok()
+}
+
+struct CachedClipEntry {
+    mp4_stamp: FileStamp,
+    mp4_mtime_ms: Option<i64>,
+    sidecar_fp: Option<SidecarFingerprint>,
+    sidecar_stamp_settled: bool,
+    raw_sidecar_name: Option<OsString>,
+    raw_sidecar_path: Option<PathBuf>,
+    parsed_sidecar: Option<ParsedSidecarSummary>,
+    sort_ts: i64,
+    summary: ClipSummary,
+}
+
+struct PopulatedClipIndex {
+    clips_dir_stamp: DirStamp,
+    sidecars_dir_stamp: Option<DirStamp>,
+    stamps_were_settled: bool,
+    epoch: u64,
+    last_reconciled: Instant,
+    clips: Vec<CachedClipEntry>,
+}
+
+struct CachedDirIndex {
+    clips_dir: PathBuf,
+    lib_meta: CachedLibMetaState,
+    populated: Option<PopulatedClipIndex>,
+    full_sidecars: HashMap<PathBuf, (FileStamp, bool, ClipSidecar)>,
+}
+
+impl CachedDirIndex {
+    fn new(clips_dir: PathBuf) -> Self {
+        Self {
+            clips_dir,
+            lib_meta: CachedLibMetaState::default(),
+            populated: None,
+            full_sidecars: HashMap::new(),
+        }
+    }
+}
+
+struct DirProbe {
+    clips_dir: DirStamp,
+    sidecars_dir: Option<DirStamp>,
+    lib_meta: Option<(PathBuf, LibMetaFingerprint)>,
+}
+
+impl DirProbe {
+    fn capture(clips_dir: &Path) -> Option<Self> {
+        let clips_dir_stamp = DirStamp::from_path(clips_dir)?;
+        let sidecars_dir = DirStamp::from_path(
+            &clips_dir
+                .join(WISP_METADATA_DIR_NAME)
+                .join(SIDECARS_SUBDIR_NAME),
+        );
+        let lib_meta = probe_library_meta_fingerprint(clips_dir);
+        Some(Self {
+            clips_dir: clips_dir_stamp,
+            sidecars_dir,
+            lib_meta,
+        })
+    }
+
+    fn lib_meta_fp(&self) -> Option<LibMetaFingerprint> {
+        self.lib_meta.as_ref().map(|(_, fp)| *fp)
+    }
+
+    fn all_stamps_settled(&self, now_wall: SystemTime) -> bool {
+        is_mtime_settled(self.clips_dir.mtime, now_wall)
+            && self
+                .sidecars_dir
+                .is_none_or(|d| is_mtime_settled(d.mtime, now_wall))
+            && self
+                .lib_meta_fp()
+                .is_none_or(|l| is_mtime_settled(l.stamp.mtime, now_wall))
+    }
+}
+
+struct DiscoveredMp4 {
+    raw_name: OsString,
+    filename: String,
+    stem_key: String,
+    stamp: FileStamp,
+    mtime_ms: Option<i64>,
+}
+
+struct DiscoveredSidecar {
+    raw_name: OsString,
+    stamp: FileStamp,
+    is_canonical: bool,
+}
+
+fn strip_wisp_json_stem(filename: &str) -> Option<&str> {
+    const SUFFIX: &str = ".wisp.json";
+    if filename.len() > SUFFIX.len()
+        && filename[filename.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+    {
+        Some(&filename[..filename.len() - SUFFIX.len()])
+    } else {
+        None
+    }
+}
+
+fn sidecar_stem_key(stem: &str) -> String {
+    #[cfg(windows)]
+    {
+        if stem.is_ascii() {
+            stem.to_ascii_lowercase()
+        } else {
+            stem.to_lowercase()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        stem.to_string()
+    }
+}
+
+fn clip_id_from_filename(filename: &str) -> String {
+    Path::new(filename)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| filename.to_string())
+}
+
+fn entry_file_metadata_lazy(
+    entry: &fs::DirEntry,
+    parent_dir: &Path,
+    raw_name: &OsStr,
+) -> Option<fs::Metadata> {
+    let ft = entry.file_type().ok()?;
+    if ft.is_dir() {
+        return None;
+    }
+    if ft.is_file() {
+        return entry.metadata().ok();
+    }
+    // Symlink or reparse point (e.g. OneDrive placeholder): resolve target to check regular file.
+    let meta = fs::metadata(parent_dir.join(raw_name)).ok()?;
+    meta.is_file().then_some(meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_clip_entry(
+    filename: String,
+    clip_id: String,
+    clip_path: PathBuf,
+    mp4_stamp: FileStamp,
+    mp4_mtime_ms: Option<i64>,
+    sidecar_fp: Option<SidecarFingerprint>,
+    sidecar_stamp_settled: bool,
+    raw_sidecar_name: Option<OsString>,
+    raw_sidecar_path: Option<PathBuf>,
+    parsed_sidecar: Option<ParsedSidecarSummary>,
+    lib_clips: &CachedLibraryClips,
+) -> CachedClipEntry {
+    let lib_clip = lib_clips.clips.get(&filename);
+    let recorded_utc_ms = parsed_sidecar
+        .as_ref()
+        .and_then(|s| s.recorded_utc_ms)
+        .or_else(|| lib_clip.and_then(|c| c.clip_start_unix_ms))
+        .or(mp4_mtime_ms);
+    let duration_ms = parsed_sidecar.as_ref().map_or(0, |s| s.duration_ms);
+    let game = parsed_sidecar
+        .as_ref()
+        .and_then(|s| s.game.clone())
+        .or_else(|| lib_clip.and_then(|c| c.game.clone()));
+    let tags = parsed_sidecar
+        .as_ref()
+        .map(|s| s.tags.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| lib_clip.map(|c| c.tags.clone()))
+        .unwrap_or_default();
+    let sidecar_path = parsed_sidecar.as_ref().and(raw_sidecar_path.clone());
+    let sort_ts = recorded_utc_ms.unwrap_or(0);
+    let size_bytes = mp4_stamp.len;
+
+    CachedClipEntry {
+        mp4_stamp,
+        mp4_mtime_ms,
+        sidecar_fp,
+        sidecar_stamp_settled,
+        raw_sidecar_name,
+        raw_sidecar_path,
+        parsed_sidecar,
+        sort_ts,
+        summary: ClipSummary {
+            clip_id,
+            filename,
+            clip_path,
+            sidecar_path,
+            game,
+            recorded_utc_ms,
+            duration_ms,
+            size_bytes,
+            tags,
+        },
+    }
+}
+
+fn page_cached_clips(
+    clips: &[CachedClipEntry],
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> (Vec<ClipSummary>, usize) {
-    let Ok(entries) = fs::read_dir(clips_dir) else {
-        return (Vec::new(), 0);
-    };
-    let lib_meta = LibraryMetadata::try_load(clips_dir).unwrap_or_default();
-    let mut items: Vec<(i64, ClipSummary)> = Vec::new();
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let is_mp4 = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-        if !is_mp4 {
-            continue;
-        }
-        let Some(filename) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-            continue;
-        };
-        let clip_id = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| filename.clone());
-        let meta = entry.metadata().ok();
-        let size_bytes = meta.as_ref().map_or(0, fs::Metadata::len);
-        let mtime_ms = meta
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64);
-
-        let sidecar_path = find_clip_sidecar_path(&path);
-        let sidecar = sidecar_path.as_deref().and_then(|sp| read_sidecar(sp).ok());
-        let lib_clip = lib_meta.clips.get(&filename);
-
-        let recorded_utc_ms = sidecar
-            .as_ref()
-            .and_then(|s| s.recorded_utc_ms.or(s.clock.clip_start_unix_ms))
-            .or_else(|| lib_clip.and_then(|c| c.clip_start_unix_ms))
-            .or(mtime_ms);
-        let duration_ms = sidecar.as_ref().map_or(0, |s| s.duration_ms);
-        let game = sidecar
-            .as_ref()
-            .and_then(|s| s.game.clone())
-            .or_else(|| lib_clip.and_then(|c| c.game.clone()));
-        let tags = sidecar
-            .as_ref()
-            .map(|s| s.tags.clone())
-            .filter(|t| !t.is_empty())
-            .or_else(|| lib_clip.map(|c| c.tags.clone()))
-            .unwrap_or_default();
-
-        items.push((
-            recorded_utc_ms.unwrap_or(0),
-            ClipSummary {
-                clip_id,
-                filename,
-                clip_path: path,
-                sidecar_path: sidecar.as_ref().and(sidecar_path),
-                game,
-                recorded_utc_ms,
-                duration_ms,
-                size_bytes,
-                tags,
-            },
-        ));
-    }
-
-    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.filename.cmp(&b.1.filename)));
-    let total = items.len();
+    let total = clips.len();
     let start = offset.unwrap_or(0).min(total);
     let end = match limit {
         Some(lim) => start.saturating_add(lim).min(total),
         None => total,
     };
-    let page = items
-        .into_iter()
-        .skip(start)
-        .take(end - start)
-        .map(|(_, s)| s)
+    let page = clips[start..end]
+        .iter()
+        .map(|entry| entry.summary.clone())
         .collect();
     (page, total)
 }
 
-fn resolve_clip_meta(
+fn scan_sidecars_dir(sidecars_dir: &Path) -> HashMap<String, DiscoveredSidecar> {
+    let Ok(entries) = fs::read_dir(sidecars_dir) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for entry in entries.flatten() {
+        let raw_name = entry.file_name();
+        let filename = raw_name.to_string_lossy();
+        let Some(stem) = strip_wisp_json_stem(&filename) else {
+            continue;
+        };
+        let Some(meta) = entry_file_metadata_lazy(&entry, sidecars_dir, &raw_name) else {
+            continue;
+        };
+        let stem_key = sidecar_stem_key(stem);
+        drop(filename);
+        map.insert(
+            stem_key,
+            DiscoveredSidecar {
+                raw_name,
+                stamp: FileStamp::from_metadata(&meta),
+                is_canonical: true,
+            },
+        );
+    }
+    map
+}
+
+fn scan_clips_root(
+    clips_dir: &Path,
+) -> Option<(Vec<DiscoveredMp4>, HashMap<String, DiscoveredSidecar>)> {
+    let entries = fs::read_dir(clips_dir).ok()?;
+    let mut mp4s = Vec::new();
+    let mut legacy_sidecars = HashMap::new();
+
+    for entry in entries.flatten() {
+        let raw_name = entry.file_name();
+        let name_cow = raw_name.to_string_lossy();
+        let name_path = Path::new(name_cow.as_ref());
+        let is_mp4 = name_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+        if is_mp4 {
+            let Some(meta) = entry_file_metadata_lazy(&entry, clips_dir, &raw_name) else {
+                continue;
+            };
+            let stem_key = {
+                let stem_cow = name_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy())
+                    .filter(|s| !s.is_empty());
+                sidecar_stem_key(stem_cow.as_deref().unwrap_or("clip"))
+            };
+            let filename = name_cow.into_owned();
+            let stamp = FileStamp::from_metadata(&meta);
+            let mtime_ms = system_time_to_unix_ms(stamp.mtime);
+            mp4s.push(DiscoveredMp4 {
+                raw_name,
+                filename,
+                stem_key,
+                stamp,
+                mtime_ms,
+            });
+            continue;
+        }
+
+        if let Some(stem) = strip_wisp_json_stem(name_cow.as_ref()) {
+            let Some(meta) = entry_file_metadata_lazy(&entry, clips_dir, &raw_name) else {
+                continue;
+            };
+            let stem_key = sidecar_stem_key(stem);
+            drop(name_cow);
+            legacy_sidecars.insert(
+                stem_key,
+                DiscoveredSidecar {
+                    raw_name,
+                    stamp: FileStamp::from_metadata(&meta),
+                    is_canonical: false,
+                },
+            );
+        }
+    }
+
+    Some((mp4s, legacy_sidecars))
+}
+
+fn parse_sidecars_batch(tasks: &[(usize, PathBuf)]) -> Vec<(usize, Option<ParsedSidecarSummary>)> {
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    if tasks.len() < PARALLEL_SIDECAR_PARSE_THRESHOLD {
+        return tasks
+            .iter()
+            .map(|(idx, path)| (*idx, read_sidecar_summary(path)))
+            .collect();
+    }
+
+    let workers = thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, MAX_SIDECAR_PARSE_WORKERS)
+        .min(tasks.len());
+    let chunk_size = tasks.len().div_ceil(workers);
+
+    thread::scope(|scope| {
+        let handles: Vec<_> = tasks
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(idx, path)| (*idx, read_sidecar_summary(path)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        let mut results = Vec::with_capacity(tasks.len());
+        for handle in handles {
+            if let Ok(mut chunk_res) = handle.join() {
+                results.append(&mut chunk_res);
+            }
+        }
+        results
+    })
+}
+
+/// Thread-safe, bounded incremental clip index cache owned by `CompanionEventBus` (`BusState`).
+///
+/// Allocates zero heap memory while unused (`dir: None`). Resets automatically whenever `clips_dir`
+/// changes, serves unchanged paginated `ListClips` calls in O(limit) with zero directory scans,
+/// incrementally reconciles only changed/added sidecars on mutations, and caches `library.toml`
+/// for O(1) `GetClipMeta` legacy fallbacks.
+struct ClipIndexCache {
+    dir: Option<CachedDirIndex>,
+}
+
+impl ClipIndexCache {
+    const fn new() -> Self {
+        Self { dir: None }
+    }
+
+    fn clear(&mut self) {
+        self.dir = None;
+    }
+
+    #[cfg(test)]
+    fn cached_clip_count(&self) -> usize {
+        self.dir
+            .as_ref()
+            .and_then(|d| d.populated.as_ref())
+            .map_or(0, |p| p.clips.len())
+    }
+
+    fn is_hot_valid(
+        &self,
+        clips_dir: &Path,
+        probe: &DirProbe,
+        epoch: u64,
+        now_wall: SystemTime,
+        now_mono: Instant,
+        safety_recheck: Duration,
+    ) -> bool {
+        let Some(dir_state) = self.dir.as_ref() else {
+            return false;
+        };
+        if dir_state.clips_dir != clips_dir {
+            return false;
+        }
+        let Some(pop) = dir_state.populated.as_ref() else {
+            return false;
+        };
+        pop.stamps_were_settled
+            && pop.epoch == epoch
+            && pop.clips_dir_stamp == probe.clips_dir
+            && pop.sidecars_dir_stamp == probe.sidecars_dir
+            && dir_state.lib_meta.fingerprint == probe.lib_meta_fp()
+            && dir_state.lib_meta.stamp_settled
+            && now_mono.saturating_duration_since(pop.last_reconciled) < safety_recheck
+            && probe.all_stamps_settled(now_wall)
+    }
+
+    fn list_clips_locked(
+        lock: &RwLock<Self>,
+        clips_dir: &Path,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        epoch_counter: &AtomicU64,
+        safety_recheck: Duration,
+    ) -> (Vec<ClipSummary>, usize) {
+        let Some(probe) = DirProbe::capture(clips_dir) else {
+            let mut guard = lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.dir.as_ref().is_some_and(|d| d.clips_dir == clips_dir) {
+                guard.clear();
+            }
+            return (Vec::new(), 0);
+        };
+        let epoch = epoch_counter.load(Ordering::Acquire);
+        let now_wall = SystemTime::now();
+        let now_mono = Instant::now();
+
+        // Fast zero-scan hot path under shared read lock.
+        {
+            let guard = lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_hot_valid(clips_dir, &probe, epoch, now_wall, now_mono, safety_recheck)
+                && let Some(pop) = guard.dir.as_ref().and_then(|d| d.populated.as_ref())
+            {
+                return page_cached_clips(&pop.clips, limit, offset);
+            }
+        }
+
+        // Upgrade to exclusive write lock and double-check in case a concurrent RPC just reconciled.
+        let mut guard = lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(probe) = DirProbe::capture(clips_dir) else {
+            if guard.dir.as_ref().is_some_and(|d| d.clips_dir == clips_dir) {
+                guard.clear();
+            }
+            return (Vec::new(), 0);
+        };
+        let epoch = epoch_counter.load(Ordering::Acquire);
+        let now_wall = SystemTime::now();
+        let now_mono = Instant::now();
+
+        if guard.is_hot_valid(clips_dir, &probe, epoch, now_wall, now_mono, safety_recheck)
+            && let Some(pop) = guard.dir.as_ref().and_then(|d| d.populated.as_ref())
+        {
+            return page_cached_clips(&pop.clips, limit, offset);
+        }
+
+        guard.reconcile_and_page(clips_dir, limit, offset, probe, epoch, now_wall, now_mono)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_and_page(
+        &mut self,
+        clips_dir: &Path,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        probe: DirProbe,
+        epoch: u64,
+        scan_start_wall: SystemTime,
+        scan_start_mono: Instant,
+    ) -> (Vec<ClipSummary>, usize) {
+        if self.dir.as_ref().is_none_or(|d| d.clips_dir != clips_dir) {
+            self.dir = Some(CachedDirIndex::new(clips_dir.to_path_buf()));
+        }
+        let dir_state = self
+            .dir
+            .as_mut()
+            .expect("cached dir state initialized above");
+
+        let lib_changed = dir_state
+            .lib_meta
+            .refresh(probe.lib_meta.as_ref(), scan_start_wall);
+        let lib_clips = Arc::clone(&dir_state.lib_meta.data);
+        let sidecars_dir = clips_dir
+            .join(WISP_METADATA_DIR_NAME)
+            .join(SIDECARS_SUBDIR_NAME);
+
+        let Some((mp4s, legacy_sidecars)) = scan_clips_root(clips_dir) else {
+            self.dir = None;
+            return (Vec::new(), 0);
+        };
+        let canonical_sidecars = if probe.sidecars_dir.is_some() {
+            scan_sidecars_dir(&sidecars_dir)
+        } else {
+            HashMap::new()
+        };
+
+        // Move prior entries into a filename-keyed map with zero key clones by swapping `filename`
+        // out and back in when an entry survives.
+        let mut old_map: HashMap<String, CachedClipEntry> = match dir_state.populated.take() {
+            Some(pop) => {
+                let mut map = HashMap::with_capacity(pop.clips.len());
+                for mut entry in pop.clips {
+                    let key = std::mem::take(&mut entry.summary.filename);
+                    map.insert(key, entry);
+                }
+                map
+            }
+            None => HashMap::new(),
+        };
+
+        struct PendingClip {
+            mp4: DiscoveredMp4,
+            sidecar_fp: SidecarFingerprint,
+            sidecar_stamp_settled: bool,
+            raw_sidecar_name: OsString,
+            sidecar_path: PathBuf,
+        }
+
+        let mut next_clips: Vec<CachedClipEntry> = Vec::with_capacity(mp4s.len());
+        let mut pending: Vec<PendingClip> = Vec::new();
+        let mut parse_tasks: Vec<(usize, PathBuf)> = Vec::new();
+
+        for mp4 in mp4s {
+            let chosen_sc = canonical_sidecars
+                .get(&mp4.stem_key)
+                .or_else(|| legacy_sidecars.get(&mp4.stem_key));
+            let sc_fp = chosen_sc.map(|sc| SidecarFingerprint {
+                is_canonical: sc.is_canonical,
+                stamp: sc.stamp,
+            });
+            let sc_settled_now =
+                chosen_sc.is_none_or(|sc| is_mtime_settled(sc.stamp.mtime, scan_start_wall));
+
+            if let Some((key, mut old)) = old_map.remove_entry(&mp4.filename) {
+                let sidecar_unchanged = old.sidecar_fp == sc_fp
+                    && old.raw_sidecar_name.as_deref()
+                        == chosen_sc.map(|sc| sc.raw_name.as_os_str())
+                    && old.sidecar_stamp_settled
+                    && sc_settled_now;
+
+                if sidecar_unchanged {
+                    if !lib_changed
+                        && old.mp4_stamp.len == mp4.stamp.len
+                        && old.mp4_mtime_ms == mp4.mtime_ms
+                    {
+                        old.summary.filename = key;
+                        old.mp4_stamp = mp4.stamp;
+                        next_clips.push(old);
+                    } else {
+                        next_clips.push(assemble_clip_entry(
+                            key,
+                            old.summary.clip_id,
+                            old.summary.clip_path,
+                            mp4.stamp,
+                            mp4.mtime_ms,
+                            old.sidecar_fp,
+                            old.sidecar_stamp_settled,
+                            old.raw_sidecar_name,
+                            old.raw_sidecar_path,
+                            old.parsed_sidecar,
+                            &lib_clips,
+                        ));
+                    }
+                    continue;
+                }
+            }
+
+            if let Some(sc) = chosen_sc {
+                let sidecar_path = if sc.is_canonical {
+                    sidecars_dir.join(&sc.raw_name)
+                } else {
+                    clips_dir.join(&sc.raw_name)
+                };
+                let pending_idx = pending.len();
+                parse_tasks.push((pending_idx, sidecar_path.clone()));
+                pending.push(PendingClip {
+                    mp4,
+                    sidecar_fp: SidecarFingerprint {
+                        is_canonical: sc.is_canonical,
+                        stamp: sc.stamp,
+                    },
+                    sidecar_stamp_settled: sc_settled_now,
+                    raw_sidecar_name: sc.raw_name.clone(),
+                    sidecar_path,
+                });
+            } else {
+                let clip_id = clip_id_from_filename(&mp4.filename);
+                let clip_path = clips_dir.join(&mp4.raw_name);
+                next_clips.push(assemble_clip_entry(
+                    mp4.filename,
+                    clip_id,
+                    clip_path,
+                    mp4.stamp,
+                    mp4.mtime_ms,
+                    None,
+                    true,
+                    None,
+                    None,
+                    None,
+                    &lib_clips,
+                ));
+            }
+        }
+
+        if !parse_tasks.is_empty() {
+            let parsed_results = parse_sidecars_batch(&parse_tasks);
+            let mut parsed_by_idx: Vec<Option<ParsedSidecarSummary>> = vec![None; pending.len()];
+            for (idx, parsed) in parsed_results {
+                if let Some(slot) = parsed_by_idx.get_mut(idx) {
+                    *slot = parsed;
+                }
+            }
+            for (item, parsed_sidecar) in pending.into_iter().zip(parsed_by_idx) {
+                let clip_id = clip_id_from_filename(&item.mp4.filename);
+                let clip_path = clips_dir.join(&item.mp4.raw_name);
+                next_clips.push(assemble_clip_entry(
+                    item.mp4.filename,
+                    clip_id,
+                    clip_path,
+                    item.mp4.stamp,
+                    item.mp4.mtime_ms,
+                    Some(item.sidecar_fp),
+                    item.sidecar_stamp_settled,
+                    Some(item.raw_sidecar_name),
+                    Some(item.sidecar_path),
+                    parsed_sidecar,
+                    &lib_clips,
+                ));
+            }
+        }
+
+        next_clips.sort_unstable_by(|a, b| {
+            b.sort_ts
+                .cmp(&a.sort_ts)
+                .then_with(|| a.summary.filename.cmp(&b.summary.filename))
+        });
+
+        let result = page_cached_clips(&next_clips, limit, offset);
+        if next_clips.len() <= MAX_CACHED_CLIPS {
+            dir_state.populated = Some(PopulatedClipIndex {
+                clips_dir_stamp: probe.clips_dir,
+                sidecars_dir_stamp: probe.sidecars_dir,
+                stamps_were_settled: probe.all_stamps_settled(scan_start_wall),
+                epoch,
+                last_reconciled: scan_start_mono,
+                clips: next_clips,
+            });
+        } else {
+            dir_state.populated = None;
+        }
+        result
+    }
+
+    fn get_or_load_library_clips(lock: &RwLock<Self>, clips_dir: &Path) -> Arc<CachedLibraryClips> {
+        let probed = probe_library_meta_fingerprint(clips_dir);
+        let now_wall = SystemTime::now();
+
+        // Fast read-lock hit when library.toml stamp is unchanged and settled.
+        {
+            let guard = lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(dir_state) = guard.dir.as_ref()
+                && dir_state.clips_dir == clips_dir
+            {
+                let matches = match probed.as_ref() {
+                    None => dir_state.lib_meta.fingerprint.is_none(),
+                    Some((_, fp)) => {
+                        dir_state.lib_meta.fingerprint == Some(*fp)
+                            && dir_state.lib_meta.stamp_settled
+                            && is_mtime_settled(fp.stamp.mtime, now_wall)
+                    }
+                };
+                if matches {
+                    return Arc::clone(&dir_state.lib_meta.data);
+                }
+            }
+        }
+
+        let mut guard = lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.dir.as_ref().is_none_or(|d| d.clips_dir != clips_dir) {
+            guard.dir = Some(CachedDirIndex::new(clips_dir.to_path_buf()));
+        }
+        let dir_state = guard
+            .dir
+            .as_mut()
+            .expect("cached dir state initialized above");
+        let probed = probe_library_meta_fingerprint(clips_dir);
+        let now_wall = SystemTime::now();
+        let changed = dir_state.lib_meta.refresh(probed.as_ref(), now_wall);
+        if changed {
+            // Invalidate populated `ClipSummary` list if `library.toml` changed via `GetClipMeta`
+            // so the next `ListClips` re-derives fallback fields immediately.
+            dir_state.populated = None;
+        }
+        Arc::clone(&dir_state.lib_meta.data)
+    }
+
+    fn get_cached_full_sidecar(
+        lock: &RwLock<Self>,
+        clips_dir: &Path,
+        sidecar_path: &Path,
+        stamp: FileStamp,
+        now_wall: SystemTime,
+    ) -> Option<ClipSidecar> {
+        if !is_mtime_settled(stamp.mtime, now_wall) {
+            return None;
+        }
+        let guard = lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir_state = guard.dir.as_ref()?;
+        if dir_state.clips_dir != clips_dir {
+            return None;
+        }
+        let (cached_stamp, stamp_settled, sidecar) = dir_state.full_sidecars.get(sidecar_path)?;
+        (*cached_stamp == stamp && *stamp_settled).then(|| sidecar.clone())
+    }
+
+    fn put_cached_full_sidecar(
+        lock: &RwLock<Self>,
+        clips_dir: &Path,
+        sidecar_path: PathBuf,
+        stamp: FileStamp,
+        stamp_settled: bool,
+        sidecar: ClipSidecar,
+    ) {
+        let mut guard = lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.dir.as_ref().is_none_or(|d| d.clips_dir != clips_dir) {
+            guard.dir = Some(CachedDirIndex::new(clips_dir.to_path_buf()));
+        }
+        let dir_state = guard
+            .dir
+            .as_mut()
+            .expect("cached dir state initialized above");
+        if dir_state.full_sidecars.len() >= MAX_CACHED_FULL_SIDECARS
+            && !dir_state.full_sidecars.contains_key(&sidecar_path)
+        {
+            dir_state.full_sidecars.clear();
+        }
+        dir_state
+            .full_sidecars
+            .insert(sidecar_path, (stamp, stamp_settled, sidecar));
+    }
+
+    fn remove_cached_full_sidecar(lock: &RwLock<Self>, clips_dir: &Path, sidecar_path: &Path) {
+        let needs_remove = {
+            let guard = lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.dir.as_ref().is_some_and(|d| {
+                d.clips_dir == clips_dir && d.full_sidecars.contains_key(sidecar_path)
+            })
+        };
+        if needs_remove {
+            let mut guard = lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(dir_state) = guard.dir.as_mut()
+                && dir_state.clips_dir == clips_dir
+            {
+                dir_state.full_sidecars.remove(sidecar_path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn scan_clips_for_ipc(
+    clips_dir: &Path,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> (Vec<ClipSummary>, usize) {
+    let Some(probe) = DirProbe::capture(clips_dir) else {
+        return (Vec::new(), 0);
+    };
+    let mut cache = ClipIndexCache::new();
+    cache.reconcile_and_page(
+        clips_dir,
+        limit,
+        offset,
+        probe,
+        0,
+        SystemTime::now(),
+        Instant::now(),
+    )
+}
+
+fn resolve_clip_meta_with_cache(
+    cache_lock: &RwLock<ClipIndexCache>,
     clips_dir: &Path,
     clip_id_or_path: &str,
 ) -> Result<(PathBuf, ClipSidecar), String> {
     let candidate = PathBuf::from(clip_id_or_path);
-    let clip_path = if candidate.is_absolute() && candidate.is_file() {
-        candidate
+    let (clip_path, size_bytes) = if candidate.is_absolute()
+        && let Ok(meta) = fs::metadata(&candidate)
+        && meta.is_file()
+    {
+        (candidate, Some(meta.len()))
     } else {
         // Reject path traversal when resolving by clip ID / filename inside `clips_dir`.
         if clip_id_or_path.contains("..")
@@ -1571,22 +2597,67 @@ fn resolve_clip_meta(
             return Err("invalid clip identifier".into());
         }
         let direct = clips_dir.join(clip_id_or_path);
-        if direct.is_file() {
-            direct
+        if let Ok(meta) = fs::metadata(&direct)
+            && meta.is_file()
+        {
+            (direct, Some(meta.len()))
         } else {
             let with_mp4 = clips_dir.join(format!("{clip_id_or_path}.mp4"));
-            if with_mp4.is_file() {
-                with_mp4
+            if let Ok(meta) = fs::metadata(&with_mp4)
+                && meta.is_file()
+            {
+                (with_mp4, Some(meta.len()))
             } else {
                 return Err(format!("clip '{clip_id_or_path}' not found"));
             }
         }
     };
 
-    if let Some(sidecar_path) = find_clip_sidecar_path(&clip_path)
-        && let Ok(sidecar) = read_sidecar(&sidecar_path)
+    let in_clips_dir = clip_path.parent() == Some(clips_dir);
+    let canonical = clip_sidecar_path(&clip_path);
+    let sidecar_target = if let Ok(meta) = fs::metadata(&canonical)
+        && meta.is_file()
     {
-        return Ok((clip_path, sidecar));
+        Some((canonical, FileStamp::from_metadata(&meta)))
+    } else {
+        let legacy = legacy_clip_sidecar_path(&clip_path);
+        if let Ok(meta) = fs::metadata(&legacy)
+            && meta.is_file()
+        {
+            Some((legacy, FileStamp::from_metadata(&meta)))
+        } else {
+            None
+        }
+    };
+
+    if let Some((sidecar_path, stamp)) = sidecar_target {
+        let now_wall = SystemTime::now();
+        if in_clips_dir
+            && let Some(cached) = ClipIndexCache::get_cached_full_sidecar(
+                cache_lock,
+                clips_dir,
+                &sidecar_path,
+                stamp,
+                now_wall,
+            )
+        {
+            return Ok((clip_path, cached));
+        }
+        if let Some(sidecar) = read_full_sidecar(&sidecar_path) {
+            if in_clips_dir {
+                ClipIndexCache::put_cached_full_sidecar(
+                    cache_lock,
+                    clips_dir,
+                    sidecar_path,
+                    stamp,
+                    is_mtime_settled(stamp.mtime, now_wall),
+                    sidecar.clone(),
+                );
+            }
+            return Ok((clip_path, sidecar));
+        } else if in_clips_dir {
+            ClipIndexCache::remove_cached_full_sidecar(cache_lock, clips_dir, &sidecar_path);
+        }
     }
 
     // Synthesize a minimal open sidecar for legacy clips saved before `<clip>.wisp.json`.
@@ -1598,12 +2669,17 @@ fn resolve_clip_meta(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| filename.clone());
-    let size_bytes = fs::metadata(&clip_path).ok().map(|m| m.len());
-    let lib_meta = clip_path
-        .parent()
-        .and_then(|dir| LibraryMetadata::try_load(dir).ok())
-        .unwrap_or_default();
-    let lib_clip = lib_meta.clips.get(&filename);
+    let lib_clips = if in_clips_dir {
+        ClipIndexCache::get_or_load_library_clips(cache_lock, clips_dir)
+    } else {
+        Arc::new(
+            clip_path
+                .parent()
+                .map(load_library_clips_uncached)
+                .unwrap_or_default(),
+        )
+    };
+    let lib_clip = lib_clips.clips.get(&filename);
 
     let sidecar = ClipSidecar {
         clip_id,
@@ -1629,9 +2705,8 @@ fn resolve_clip_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use replay_core::{AppConfig, EngineStatus};
+    use replay_core::{AppConfig, EngineStatus, LibraryMetadata};
     use std::sync::mpsc;
-    use std::time::SystemTime;
     use wisp_ipc::{CompanionClient, write_sidecar_atomic};
 
     fn test_handle_with_rx(clips_dir: PathBuf) -> (EngineHandle, mpsc::Receiver<EngineCommand>) {
@@ -2390,5 +3465,327 @@ mod tests {
         assert_eq!(bus.retired_writer_count(), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clip_index_cache_exact_pagination_parity_and_invalidation() {
+        use replay_core::ClipEventMeta;
+
+        let dir = unique_tmp_dir("index_parity_invalidation");
+        let mut lib_meta = LibraryMetadata::default();
+
+        // Mix canonical sidecars (including equal timestamps to verify filename tie-break),
+        // legacy library.toml-only clips, and clock.clip_start_unix_ms fallback.
+        for i in 0..7_usize {
+            let stem = format!("clip_{i:02}");
+            let filename = format!("{stem}.mp4");
+            let clip_path = dir.join(&filename);
+            fs::write(&clip_path, format!("payload-{i:02}")).unwrap();
+            let ts = match i {
+                0 | 1 => 1_760_000_100_000, // tie: clip_00.mp4 must sort before clip_01.mp4
+                2 => 1_760_000_200_000,
+                3 => 1_760_000_300_000,
+                4 => 1_760_000_400_000,
+                5 => 1_760_000_500_000,
+                _ => 1_760_000_600_000,
+            };
+            lib_meta.clips.insert(
+                filename.clone(),
+                ClipEventMeta {
+                    game: Some("LegacyGame".into()),
+                    tags: vec!["LIB_TAG".into()],
+                    clip_start_unix_ms: Some(ts),
+                    map_name: Some("Mirage".into()),
+                    ..ClipEventMeta::default()
+                },
+            );
+            if i != 3 && i != 5 {
+                let sc = ClipSidecar {
+                    clip_id: stem.clone(),
+                    filename: filename.clone(),
+                    game: if i == 2 {
+                        None
+                    } else {
+                        Some("Valorant".into())
+                    },
+                    recorded_utc_ms: if i == 4 { None } else { Some(ts) },
+                    duration_ms: (i as u64 + 1) * 5_000,
+                    tags: if i == 2 {
+                        Vec::new()
+                    } else {
+                        vec![format!("TAG_{i}")]
+                    },
+                    clock: ClipClockMeta {
+                        clip_start_unix_ms: Some(ts),
+                        ..ClipClockMeta::default()
+                    },
+                    ..ClipSidecar::default()
+                };
+                write_sidecar_atomic(&clip_sidecar_path(&clip_path), &sc).unwrap();
+            }
+        }
+        lib_meta.save(&dir).unwrap();
+
+        let bus = CompanionEventBus::new();
+        assert_eq!(
+            bus.cached_clip_count(),
+            0,
+            "idle bus must allocate no index"
+        );
+        let handle = test_handle(dir.clone());
+        let token = "paritytoken0123456789abcdef01234".to_string();
+        let mut server = CompanionServerGuard::start(
+            token.clone(),
+            InstallFlavor::Oss,
+            handle,
+            bus.clone(),
+            None,
+        )
+        .unwrap();
+        let client = CompanionClient::new(server.port(), token);
+        let mut session = client.connect_session().unwrap();
+
+        // Exact full-list and paginated parity against cold direct scan.
+        let (expected_all, expected_total) = scan_clips_for_ipc(&dir, None, None);
+        assert_eq!(expected_total, 7);
+        for offset in 0..=8 {
+            for limit in [1, 2, 3, 10] {
+                let (got, tot) = session.list_clips(Some(limit), Some(offset)).unwrap();
+                let (want, want_tot) = scan_clips_for_ipc(&dir, Some(limit), Some(offset));
+                assert_eq!(tot, want_tot);
+                assert_eq!(got, want, "mismatch at offset={offset}, limit={limit}");
+            }
+        }
+        assert_eq!(bus.cached_clip_count(), 7);
+        // Tie-break check: clip_00.mp4 precedes clip_01.mp4 for identical recorded_utc_ms.
+        assert_eq!(expected_all[5].filename, "clip_00.mp4");
+        assert_eq!(expected_all[6].filename, "clip_01.mp4");
+        // Sidecar with empty game/tags falls back to library.toml.
+        let clip_02 = expected_all
+            .iter()
+            .find(|c| c.clip_id == "clip_02")
+            .unwrap();
+        assert_eq!(clip_02.game.as_deref(), Some("LegacyGame"));
+        assert_eq!(clip_02.tags, vec!["LIB_TAG"]);
+
+        // Same-millisecond add -> edit -> delete -> rapid add+delete must all be visible immediately.
+        let added_mp4 = dir.join("clip_99.mp4");
+        fs::write(&added_mp4, b"new-clip").unwrap();
+        let added_sc = ClipSidecar {
+            clip_id: "clip_99".into(),
+            filename: "clip_99.mp4".into(),
+            game: Some("CS2".into()),
+            recorded_utc_ms: Some(1_900_000_000_000),
+            duration_ms: 12_000,
+            tags: vec!["ACE".into()],
+            ..ClipSidecar::default()
+        };
+        write_sidecar_atomic(&clip_sidecar_path(&added_mp4), &added_sc).unwrap();
+        let (page, total) = session.list_clips(Some(2), Some(0)).unwrap();
+        assert_eq!(total, 8);
+        assert_eq!(page[0].clip_id, "clip_99");
+        assert_eq!(page[0].game.as_deref(), Some("CS2"));
+
+        // Edit sidecar immediately (same tick) and verify both ListClips and GetClipMeta observe it.
+        let mut edited_sc = added_sc;
+        edited_sc.game = Some("Apex".into());
+        edited_sc.tags = vec!["CLUTCH".into()];
+        write_sidecar_atomic(&clip_sidecar_path(&added_mp4), &edited_sc).unwrap();
+        let (page, total) = session.list_clips(Some(2), Some(0)).unwrap();
+        assert_eq!(total, 8);
+        assert_eq!(page[0].game.as_deref(), Some("Apex"));
+        assert_eq!(page[0].tags, vec!["CLUTCH"]);
+        let (_, meta_sc) = session.get_clip_meta("clip_99").unwrap();
+        assert_eq!(meta_sc.game.as_deref(), Some("Apex"));
+
+        // Edit library.toml for legacy clip_05 (no sidecar) and verify both ListClips & GetClipMeta.
+        lib_meta.clips.get_mut("clip_05.mp4").unwrap().game = Some("UpdatedLegacy".into());
+        lib_meta.clips.get_mut("clip_05.mp4").unwrap().tags = vec!["NEW_LIB_TAG".into()];
+        lib_meta.save(&dir).unwrap();
+        let (all_after_lib, _) = session.list_clips(None, None).unwrap();
+        let clip_05 = all_after_lib
+            .iter()
+            .find(|c| c.clip_id == "clip_05")
+            .unwrap();
+        assert_eq!(clip_05.game.as_deref(), Some("UpdatedLegacy"));
+        assert_eq!(clip_05.tags, vec!["NEW_LIB_TAG"]);
+        let (_, legacy_meta) = session.get_clip_meta("clip_05").unwrap();
+        assert_eq!(legacy_meta.game.as_deref(), Some("UpdatedLegacy"));
+        assert_eq!(legacy_meta.map_name.as_deref(), Some("Mirage"));
+
+        // Rapid delete + add + delete within the same tick.
+        fs::remove_file(&added_mp4).unwrap();
+        let _ = fs::remove_file(clip_sidecar_path(&added_mp4));
+        let (page_after_del, total_after_del) = session.list_clips(Some(3), Some(0)).unwrap();
+        assert_eq!(total_after_del, 7);
+        assert_eq!(page_after_del[0].clip_id, "clip_06");
+
+        let flash_mp4 = dir.join("clip_flash.mp4");
+        fs::write(&flash_mp4, b"flash").unwrap();
+        assert_eq!(session.list_clips(Some(1), Some(0)).unwrap().1, 8);
+        fs::remove_file(&flash_mp4).unwrap();
+        assert_eq!(session.list_clips(Some(1), Some(0)).unwrap().1, 7);
+
+        server.stop();
+        assert_eq!(
+            bus.cached_clip_count(),
+            0,
+            "server shutdown must release cached clip index memory"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clip_index_cache_handles_clips_dir_switch_legacy_and_corrupted_sidecars() {
+        use replay_core::ClipEventMeta;
+
+        let dir_a = unique_tmp_dir("index_switch_a");
+        let dir_b = unique_tmp_dir("index_switch_b");
+
+        // dir_a: canonical sidecar, legacy root sidecar, corrupted canonical sidecar (with
+        // library.toml fallback), and corrupted legacy root sidecar.
+        let mut lib_a = LibraryMetadata::default();
+        lib_a.clips.insert(
+            "corrupt_canon.mp4".into(),
+            ClipEventMeta {
+                game: Some("FallbackGame".into()),
+                tags: vec!["FALLBACK".into()],
+                clip_start_unix_ms: Some(1_760_000_200_000),
+                ..ClipEventMeta::default()
+            },
+        );
+        lib_a.save(&dir_a).unwrap();
+
+        let canon_mp4 = dir_a.join("canon.mp4");
+        fs::write(&canon_mp4, b"canon-bytes").unwrap();
+        write_sidecar_atomic(
+            &clip_sidecar_path(&canon_mp4),
+            &ClipSidecar {
+                clip_id: "canon".into(),
+                filename: "canon.mp4".into(),
+                game: Some("Valorant".into()),
+                recorded_utc_ms: Some(1_760_000_300_000),
+                duration_ms: 15_000,
+                ..ClipSidecar::default()
+            },
+        )
+        .unwrap();
+
+        let legacy_mp4 = dir_a.join("legacy_root.mp4");
+        fs::write(&legacy_mp4, b"legacy-bytes").unwrap();
+        write_sidecar_atomic(
+            &legacy_clip_sidecar_path(&legacy_mp4),
+            &ClipSidecar {
+                clip_id: "legacy_root".into(),
+                filename: "legacy_root.mp4".into(),
+                game: Some("CS2".into()),
+                recorded_utc_ms: Some(1_760_000_250_000),
+                duration_ms: 10_000,
+                tags: vec!["LEGACY_ROOT".into()],
+                ..ClipSidecar::default()
+            },
+        )
+        .unwrap();
+
+        let corrupt_canon_mp4 = dir_a.join("corrupt_canon.mp4");
+        fs::write(&corrupt_canon_mp4, b"corrupt-bytes").unwrap();
+        let corrupt_canon_sc = clip_sidecar_path(&corrupt_canon_mp4);
+        fs::create_dir_all(corrupt_canon_sc.parent().unwrap()).unwrap();
+        fs::write(&corrupt_canon_sc, b"{broken json!!!").unwrap();
+        // Also place a valid legacy root sidecar to prove canonical precedence matches original
+        // `find_clip_sidecar_path` semantics (corrupt canonical does NOT silently read legacy).
+        write_sidecar_atomic(
+            &legacy_clip_sidecar_path(&corrupt_canon_mp4),
+            &ClipSidecar {
+                clip_id: "corrupt_canon".into(),
+                filename: "corrupt_canon.mp4".into(),
+                game: Some("ShouldNotBeUsed".into()),
+                recorded_utc_ms: Some(1_760_000_999_000),
+                ..ClipSidecar::default()
+            },
+        )
+        .unwrap();
+
+        // dir_b: completely separate clips directory.
+        let b_mp4 = dir_b.join("dir_b_clip.mp4");
+        fs::write(&b_mp4, b"dir-b-bytes").unwrap();
+        write_sidecar_atomic(
+            &clip_sidecar_path(&b_mp4),
+            &ClipSidecar {
+                clip_id: "dir_b_clip".into(),
+                filename: "dir_b_clip.mp4".into(),
+                game: Some("Dota 2".into()),
+                recorded_utc_ms: Some(1_770_000_000_000),
+                duration_ms: 25_000,
+                ..ClipSidecar::default()
+            },
+        )
+        .unwrap();
+
+        let cfg = AppConfig {
+            clips_dir: dir_a.clone(),
+            ..AppConfig::default()
+        };
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let status = Arc::new(Mutex::new(EngineStatus::default()));
+        let config = Arc::new(Mutex::new(cfg));
+        let handle = EngineHandle::new(tx, status, Arc::clone(&config));
+        let bus = CompanionEventBus::new();
+        let token = "switchtoken0123456789abcdef01234".to_string();
+        let mut server = CompanionServerGuard::start(
+            token.clone(),
+            InstallFlavor::Oss,
+            handle,
+            bus.clone(),
+            None,
+        )
+        .unwrap();
+        let client = CompanionClient::new(server.port(), token);
+        let mut session = client.connect_session().unwrap();
+
+        // Verify dir_a ordering, legacy root sidecar, and corrupt canonical fallback.
+        let (clips_a, total_a) = session.list_clips(None, None).unwrap();
+        assert_eq!(total_a, 3);
+        assert_eq!(clips_a[0].clip_id, "canon");
+        assert_eq!(clips_a[1].clip_id, "legacy_root");
+        assert_eq!(clips_a[1].game.as_deref(), Some("CS2"));
+        assert_eq!(
+            clips_a[1].sidecar_path.as_deref(),
+            Some(legacy_clip_sidecar_path(&legacy_mp4).as_path())
+        );
+        assert_eq!(clips_a[2].clip_id, "corrupt_canon");
+        assert_eq!(clips_a[2].sidecar_path, None);
+        assert_eq!(clips_a[2].game.as_deref(), Some("FallbackGame"));
+        assert_eq!(clips_a[2].tags, vec!["FALLBACK"]);
+
+        // GetClipMeta on corrupt canonical also falls back cleanly to library.toml.
+        let (_, corrupt_meta) = session.get_clip_meta("corrupt_canon").unwrap();
+        assert_eq!(corrupt_meta.game.as_deref(), Some("FallbackGame"));
+
+        // Mid-pagination delete + dropped/reconnecting session.
+        let (p0, tot0) = session.list_clips(Some(1), Some(0)).unwrap();
+        assert_eq!(tot0, 3);
+        assert_eq!(p0[0].clip_id, "canon");
+        fs::remove_file(&legacy_mp4).unwrap();
+        drop(session);
+        let mut session2 = client.connect_session().unwrap();
+        let (p1, tot1) = session2.list_clips(Some(1), Some(1)).unwrap();
+        assert_eq!(tot1, 2);
+        assert_eq!(p1[0].clip_id, "corrupt_canon");
+
+        // Runtime switch of clips_dir must immediately evict dir_a and serve dir_b.
+        config.lock().unwrap().clips_dir = dir_b.clone();
+        let (clips_b, total_b) = session2.list_clips(None, None).unwrap();
+        assert_eq!(total_b, 1);
+        assert_eq!(clips_b[0].clip_id, "dir_b_clip");
+        assert_eq!(clips_b[0].game.as_deref(), Some("Dota 2"));
+        assert_eq!(bus.cached_clip_count(), 1);
+        assert!(session2.get_clip_meta("canon").is_err());
+        let (_, meta_b) = session2.get_clip_meta("dir_b_clip").unwrap();
+        assert_eq!(meta_b.game.as_deref(), Some("Dota 2"));
+
+        server.stop();
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

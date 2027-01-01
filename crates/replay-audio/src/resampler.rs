@@ -4,14 +4,17 @@
 //! endpoints and guarantees drift-free QPC alignment across sparse silence intervals and
 //! silent `audiodg.exe` process-loopback reconfiguration gaps.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
-use replay_core::{AudioTrackCategory, HNS_PER_SECOND, StemFrame, StemFrameFlags};
+use replay_core::{
+    AudioTrackCategory, HNS_PER_SECOND, SILENCE_STEM_FRAME, StemFrame, StemFrameFlags,
+};
 
 /// Canonical internal stem sample rate (48 kHz).
 pub const STEM_SAMPLE_RATE: u32 = 48_000;
 /// Exact 10 ms frame count at 48 kHz.
-pub const STEM_FRAME_SAMPLES: usize = 480;
+pub const STEM_FRAME_SAMPLES: usize = replay_core::audio_routing::STEM_FRAME_SAMPLES;
 /// Exact 10 ms duration in 100-nanosecond QPC units.
 pub const STEM_FRAME_HNS: i64 = HNS_PER_SECOND / 100; // 100_000
 
@@ -282,16 +285,19 @@ impl QpcStemAligner {
             slot.flags.insert(extra_flags);
             if !is_silent {
                 let chunk = &frames[src_idx..src_idx + n];
-                if slot.samples.is_none() && offset == 0 && n == STEM_FRAME_SAMPLES {
-                    slot.samples = Some(chunk.to_vec());
-                } else {
-                    let buf = slot
-                        .samples
-                        .get_or_insert_with(|| vec![[0.0, 0.0]; STEM_FRAME_SAMPLES]);
-                    buf[offset..offset + n].copy_from_slice(chunk);
-                }
-                if !slot.has_non_silent_audio && chunk.iter().any(|&[l, r]| l != 0.0 || r != 0.0) {
+                let chunk_has_audio = chunk.iter().any(|&[l, r]| l != 0.0 || r != 0.0);
+                if chunk_has_audio {
+                    if slot.samples.is_none() && offset == 0 && n == STEM_FRAME_SAMPLES {
+                        slot.samples = Some(chunk.to_vec());
+                    } else {
+                        let buf = slot
+                            .samples
+                            .get_or_insert_with(|| vec![[0.0, 0.0]; STEM_FRAME_SAMPLES]);
+                        buf[offset..offset + n].copy_from_slice(chunk);
+                    }
                     slot.has_non_silent_audio = true;
+                } else if let Some(buf) = slot.samples.as_mut() {
+                    buf[offset..offset + n].fill([0.0, 0.0]);
                 }
             } else if let Some(buf) = slot.samples.as_mut() {
                 buf[offset..offset + n].fill([0.0, 0.0]);
@@ -349,24 +355,26 @@ impl QpcStemAligner {
                 }
                 if !slot.has_non_silent_audio {
                     flags.insert(StemFrameFlags::SILENT);
-                }
-                StemFrame {
-                    category: self.category,
-                    pts_qpc_hns,
-                    duration_hns: STEM_FRAME_HNS,
-                    pcm_48k_stereo_f32: slot
-                        .samples
-                        .unwrap_or_else(|| vec![[0.0, 0.0]; STEM_FRAME_SAMPLES]),
-                    flags,
+                    StemFrame::silent(self.category, pts_qpc_hns, STEM_FRAME_HNS, flags)
+                } else {
+                    StemFrame {
+                        category: self.category,
+                        pts_qpc_hns,
+                        duration_hns: STEM_FRAME_HNS,
+                        pcm_48k_stereo_f32: match slot.samples {
+                            Some(samples) => Cow::Owned(samples),
+                            None => Cow::Borrowed(&SILENCE_STEM_FRAME),
+                        },
+                        flags,
+                    }
                 }
             } else {
-                StemFrame {
-                    category: self.category,
+                StemFrame::silent(
+                    self.category,
                     pts_qpc_hns,
-                    duration_hns: STEM_FRAME_HNS,
-                    pcm_48k_stereo_f32: vec![[0.0, 0.0]; STEM_FRAME_SAMPLES],
-                    flags: StemFrameFlags::SILENT.union(StemFrameFlags::GAP_FILLED),
-                }
+                    STEM_FRAME_HNS,
+                    StemFrameFlags::SILENT.union(StemFrameFlags::GAP_FILLED),
+                )
             };
             out.push(frame);
         }
@@ -719,5 +727,53 @@ mod tests {
         aligner.advance_to_qpc(origin + 1_000 * STEM_FRAME_HNS);
         assert!(aligner.staged.is_empty());
         assert_eq!(aligner.next_emit_tick, 1_000);
+    }
+
+    #[test]
+    fn aligner_silent_and_gap_frames_borrow_static_silence_zero_alloc() {
+        let origin = 9_000_000_000_i64;
+        let mut aligner = QpcStemAligner::new(AudioTrackCategory::VoiceChat, origin);
+
+        // Tick 0: explicit WASAPI silent packet.
+        aligner.push_packet(origin, &[], STEM_FRAME_SAMPLES, true, false, false);
+        // Tick 1: untouched gap -> GAP_FILLED | SILENT.
+        // Tick 2: non-flagged all-zero PCM packet -> still borrows static silence without alloc.
+        aligner.push_packet(
+            origin + 2 * STEM_FRAME_HNS,
+            &[[0.0, 0.0]; STEM_FRAME_SAMPLES],
+            STEM_FRAME_SAMPLES,
+            false,
+            true,
+            false,
+        );
+        // Tick 3: active audio -> Owned buffer.
+        aligner.push_packet(
+            origin + 3 * STEM_FRAME_HNS,
+            &[[0.35, -0.35]; STEM_FRAME_SAMPLES],
+            STEM_FRAME_SAMPLES,
+            false,
+            false,
+            false,
+        );
+
+        let mut out = Vec::new();
+        aligner.drain_ready(origin + 4 * STEM_FRAME_HNS, &mut out);
+        assert_eq!(out.len(), 4);
+
+        for (idx, frame) in out[..3].iter().enumerate() {
+            assert!(
+                frame.flags.contains(StemFrameFlags::SILENT),
+                "tick {idx} must be SILENT"
+            );
+            assert!(
+                matches!(frame.pcm_48k_stereo_f32, Cow::Borrowed(slice) if std::ptr::eq(slice, &SILENCE_STEM_FRAME[..])),
+                "tick {idx} must borrow static SILENCE_STEM_FRAME without heap allocation"
+            );
+        }
+        assert!(out[1].flags.contains(StemFrameFlags::GAP_FILLED));
+        assert!(out[2].flags.contains(StemFrameFlags::DISCONTINUITY));
+        assert!(!out[3].flags.contains(StemFrameFlags::SILENT));
+        assert!(matches!(out[3].pcm_48k_stereo_f32, Cow::Owned(_)));
+        assert_eq!(out[3].pcm_48k_stereo_f32[0], [0.35, -0.35]);
     }
 }

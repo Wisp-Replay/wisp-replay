@@ -6,6 +6,7 @@
 //! ambiguity detection, and selective-export invariants stay fast and deterministic
 //! under `cargo test`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -228,7 +229,18 @@ impl StemFrameFlags {
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
+
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
+
+/// Exact 10 ms stereo sample frame count at 48 kHz for one [`StemFrame`].
+pub const STEM_FRAME_SAMPLES: usize = 480;
+
+/// Shared static silence buffer backing zero-allocation silent and gap-filled [`StemFrame`]s.
+pub static SILENCE_STEM_FRAME: [[f32; 2]; STEM_FRAME_SAMPLES] = [[0.0, 0.0]; STEM_FRAME_SAMPLES];
 
 /// One fixed 10 ms (480 stereo frames @ 48 kHz) QPC-aligned audio stem chunk.
 #[derive(Clone, Debug, PartialEq)]
@@ -236,8 +248,27 @@ pub struct StemFrame {
     pub category: AudioTrackCategory,
     pub pts_qpc_hns: i64,
     pub duration_hns: i64,
-    pub pcm_48k_stereo_f32: Vec<[f32; 2]>,
+    pub pcm_48k_stereo_f32: Cow<'static, [[f32; 2]]>,
     pub flags: StemFrameFlags,
+}
+
+impl StemFrame {
+    /// Construct a zero-allocation silent 10 ms [`StemFrame`] borrowing [`SILENCE_STEM_FRAME`].
+    #[must_use]
+    pub const fn silent(
+        category: AudioTrackCategory,
+        pts_qpc_hns: i64,
+        duration_hns: i64,
+        flags: StemFrameFlags,
+    ) -> Self {
+        Self {
+            category,
+            pts_qpc_hns,
+            duration_hns,
+            pcm_48k_stereo_f32: Cow::Borrowed(&SILENCE_STEM_FRAME),
+            flags,
+        }
+    }
 }
 
 /// Metadata for an active Windows audio render endpoint observed during capture.
@@ -282,7 +313,7 @@ pub struct CategoryManifestEntry {
 }
 
 /// Lifecycle & sync telemetry counters accumulated during a capture session.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LifecycleTelemetry {
     pub restarts_recovered: u64,

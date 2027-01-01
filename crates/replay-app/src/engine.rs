@@ -27,11 +27,11 @@ use replay_core::{
     BufferStorageMode, CaptureManifest, CaptureTarget, CategoryManifestEntry, CategoryPolicy,
     ClipBookmark, ClipEventMeta, Cs2GsiStatus, DEFAULT_TOAST_DURATION_MS, ENGINE_COMMAND_QUEUE_CAP,
     EncodedAudioPacket, EncodedVideoPacket, EngineCommand, EngineHandle, EngineState, EngineStatus,
-    GopRingBuffer, HNS_PER_SECOND, LibraryMetadata, MIXER_CHANNEL_COUNT,
+    GopRingBuffer, HNS_PER_SECOND, LibraryMetadata, LifecycleTelemetry, MIXER_CHANNEL_COUNT,
     MaintenanceShutdownResponse, MicInputMode, PendingTriggerQueue, ProcessKey, QpcTimestamp,
     RemoteControlEffect, RemoteControlStatus, ReplayTrigger, RuntimeBackendCapabilities,
     RuntimePerformanceCounters, SUBMIX_BUS_COUNT, SavedClipInfo, SavedScreenshotInfo,
-    SourceConfidence, ToastAction, ToastMessage, ToastTone, VideoCodec,
+    SourceConfidence, StemFrame, StemFrameFlags, ToastAction, ToastMessage, ToastTone, VideoCodec,
     apply_remote_control_action_with_runtime, audio_manifest_sidecar_path, bookmarks_sidecar_path,
     cleanup_stale_ring_cache, organize_clips_directory_if_needed, run_storage_retention,
     write_bytes_atomic,
@@ -175,14 +175,44 @@ struct StemSilenceTracker {
 }
 
 impl StemSilenceTracker {
+    /// Inspect one 10 ms [`StemFrame`] without allocating a per-tick `Vec<i64>`, fast-pathing
+    /// frames already marked [`StemFrameFlags::SILENT`] so the static silence buffer is never
+    /// rescanned. Returns `true` when silence-skip is active (with any ready 1024-sample AAC PTS
+    /// timestamps written into `out_pts`), or `false` when real AAC encoding should run.
+    fn observe_stem_frame(&mut self, frame: &StemFrame, out_pts: &mut Vec<i64>) -> bool {
+        let is_silent = if frame.flags.contains(StemFrameFlags::SILENT) {
+            true
+        } else {
+            let max_abs = frame
+                .pcm_48k_stereo_f32
+                .iter()
+                .fold(0.0_f32, |acc, &[l, r]| acc.max(l.abs()).max(r.abs()));
+            max_abs < STEM_SILENCE_THRESHOLD
+        };
+        self.record_silence_block_into(
+            is_silent,
+            frame.pcm_48k_stereo_f32.len(),
+            frame.pts_qpc_hns,
+            out_pts,
+        )
+    }
+
     /// Inspect one 10 ms (480-frame) stereo `f32` stem block. Returns `Some(pts_list)` when
     /// silence has lasted `> 100 ms` (caller emits cached `silent_aac_frame` packets and skips
     /// `rusty_aac`), or `None` when real AAC encoding should run.
+    #[cfg(test)]
     fn observe_10ms(&mut self, frames: &[[f32; 2]], pts_hns: i64) -> Option<Vec<i64>> {
         let max_abs = frames
             .iter()
             .fold(0.0_f32, |acc, &[l, r]| acc.max(l.abs()).max(r.abs()));
-        self.record_silence_block(max_abs < STEM_SILENCE_THRESHOLD, frames.len(), pts_hns)
+        let mut emit_pts = Vec::new();
+        self.record_silence_block_into(
+            max_abs < STEM_SILENCE_THRESHOLD,
+            frames.len(),
+            pts_hns,
+            &mut emit_pts,
+        )
+        .then_some(emit_pts)
     }
 
     /// Inspect one 10 ms stereo interleaved 16-bit little-endian PCM chunk (`4 bytes/frame`).
@@ -196,15 +226,19 @@ impl StemSilenceTracker {
             .0
             .iter()
             .all(|&b| i16::from_le_bytes(b).saturating_abs() <= STEM_SILENCE_I16_THRESHOLD);
-        self.record_silence_block(is_silent, frames, pts_hns)
+        let mut emit_pts = Vec::new();
+        self.record_silence_block_into(is_silent, frames, pts_hns, &mut emit_pts)
+            .then_some(emit_pts)
     }
 
-    fn record_silence_block(
+    fn record_silence_block_into(
         &mut self,
         is_silent: bool,
         sample_frames: usize,
         pts_hns: i64,
-    ) -> Option<Vec<i64>> {
+        out_pts: &mut Vec<i64>,
+    ) -> bool {
+        out_pts.clear();
         if is_silent {
             self.silent_ticks = self.silent_ticks.saturating_add(1);
             if self.silent_ticks > STEM_SILENCE_SKIP_TICKS {
@@ -212,19 +246,18 @@ impl StemSilenceTracker {
                     self.next_silent_pts_hns = pts_hns;
                 }
                 self.skipped_samples += sample_frames;
-                let mut emit_pts = Vec::new();
                 while self.skipped_samples >= 1024 {
                     self.skipped_samples -= 1024;
-                    emit_pts.push(self.next_silent_pts_hns);
+                    out_pts.push(self.next_silent_pts_hns);
                     self.next_silent_pts_hns += AAC_FRAME_DURATION_HNS;
                 }
-                return Some(emit_pts);
+                return true;
             }
-            None
+            false
         } else {
             self.silent_ticks = 0;
             self.skipped_samples = 0;
-            None
+            false
         }
     }
 }
@@ -1708,10 +1741,10 @@ impl ActivePipeline {
             Some(now_utc_ms.saturating_sub(age_ms))
         });
 
-        let mut audio_snapshots: Vec<(String, AudioCodecConfig, Vec<EncodedAudioPacket>)> =
-            Vec::new();
-        let mut audio_manifest: Option<CaptureManifest> = None;
-        if let Some(ref acfg) = self.audio_config {
+        // Take only fast `O(log N + K)` raw ring snapshots synchronously before any buffer drain;
+        // perform AAC timeline alignment and 7-track manifest assembly off `replay-engine` on the
+        // background `clip-flush` thread so clip saves never stall capture/encode pacing.
+        let pending_audio = if let Some(ref acfg) = self.audio_config {
             if self.audio_track_mode == AudioTrackMode::SevenTrackPerApp {
                 let raw_by_category: BTreeMap<AudioTrackCategory, Vec<EncodedAudioPacket>> =
                     AudioTrackCategory::ALL
@@ -1761,26 +1794,21 @@ impl ActivePipeline {
                     .as_ref()
                     .map(SevenTrackPerAppGuard::snapshot_manifest)
                     .unwrap_or_default();
-                let (tracks, manifest, align_stats) = assemble_seven_track_clip_bundle_with_stats(
-                    acfg,
-                    &raw_by_category,
-                    base_manifest,
-                    v_start_qpc,
-                    v_end_qpc,
-                    self.silent_aac_frame.as_ref(),
-                    self.desktop_audio_ring.is_some(),
-                    self.mic_audio_ring.is_some(),
-                );
-                record_alignment_telemetry(&status, align_stats);
-                audio_snapshots = tracks;
-                audio_manifest = Some(manifest);
+                PendingFlushAudio::SevenTrack {
+                    acfg: acfg.clone(),
+                    raw_by_category,
+                    base_manifest: Box::new(base_manifest),
+                    silent_aac_frame: self.silent_aac_frame.clone(),
+                    desktop_captured: self.desktop_audio_ring.is_some(),
+                    mic_captured: self.mic_audio_ring.is_some(),
+                }
             } else {
                 let sys_label = if self.mic_audio_ring.is_some() {
                     "SystemSound"
                 } else {
                     "SoundHandler"
                 };
-                let mut total_align = AudioAlignmentStats::default();
+                let mut raw_tracks = Vec::with_capacity(2);
                 for (ring_opt, label) in [
                     (&self.audio_ring, sys_label),
                     (&self.mic_audio_ring, "Microphone"),
@@ -1793,20 +1821,18 @@ impl ActivePipeline {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .snapshot_range(v_start_qpc, v_end_qpc);
                     if !raw_pkts.is_empty() {
-                        let (aligned, stats) = align_audio_packets_to_video_with_stats(
-                            &raw_pkts,
-                            v_start_qpc,
-                            Some(v_end_qpc),
-                            self.silent_aac_frame.as_ref(),
-                            false,
-                        );
-                        total_align.merge(stats);
-                        audio_snapshots.push((label.to_string(), acfg.clone(), aligned));
+                        raw_tracks.push((label, raw_pkts));
                     }
                 }
-                record_alignment_telemetry(&status, total_align);
+                PendingFlushAudio::Standard {
+                    acfg: acfg.clone(),
+                    raw_tracks,
+                    silent_aac_frame: self.silent_aac_frame.clone(),
+                }
             }
-        }
+        } else {
+            PendingFlushAudio::None
+        };
 
         let clip_bookmarks = self.bookmarks.snapshot_for_clip(v_start_qpc, v_end_qpc);
         let bookmark_count = clip_bookmarks.len();
@@ -1871,6 +1897,8 @@ impl ActivePipeline {
                 warn!("empty video snapshot during clip flush");
                 return;
             }
+            let (audio_snapshots, audio_manifest) =
+                resolve_pending_flush_audio(pending_audio, v_start_qpc, v_end_qpc, &status);
             let has_audio = !audio_snapshots.is_empty();
             let fps_nom = video_config.fps();
             let resolution = [video_config.width(), video_config.height()];
@@ -2226,6 +2254,78 @@ fn record_alignment_telemetry(status: &Arc<Mutex<EngineStatus>>, stats: AudioAli
 }
 
 type AssembledAudioTrack = (String, AudioCodecConfig, Vec<EncodedAudioPacket>);
+
+enum PendingFlushAudio {
+    None,
+    SevenTrack {
+        acfg: AudioCodecConfig,
+        raw_by_category: BTreeMap<AudioTrackCategory, Vec<EncodedAudioPacket>>,
+        base_manifest: Box<CaptureManifest>,
+        silent_aac_frame: Option<Arc<[u8]>>,
+        desktop_captured: bool,
+        mic_captured: bool,
+    },
+    Standard {
+        acfg: AudioCodecConfig,
+        raw_tracks: Vec<(&'static str, Vec<EncodedAudioPacket>)>,
+        silent_aac_frame: Option<Arc<[u8]>>,
+    },
+}
+
+fn resolve_pending_flush_audio(
+    pending: PendingFlushAudio,
+    v_start_qpc: QpcTimestamp,
+    v_end_qpc: QpcTimestamp,
+    status: &Arc<Mutex<EngineStatus>>,
+) -> (Vec<AssembledAudioTrack>, Option<CaptureManifest>) {
+    match pending {
+        PendingFlushAudio::None => (Vec::new(), None),
+        PendingFlushAudio::SevenTrack {
+            acfg,
+            raw_by_category,
+            base_manifest,
+            silent_aac_frame,
+            desktop_captured,
+            mic_captured,
+        } => {
+            let (tracks, manifest, align_stats) = assemble_seven_track_clip_bundle_with_stats(
+                &acfg,
+                &raw_by_category,
+                *base_manifest,
+                v_start_qpc,
+                v_end_qpc,
+                silent_aac_frame.as_ref(),
+                desktop_captured,
+                mic_captured,
+            );
+            record_alignment_telemetry(status, align_stats);
+            (tracks, Some(manifest))
+        }
+        PendingFlushAudio::Standard {
+            acfg,
+            raw_tracks,
+            silent_aac_frame,
+        } => {
+            let mut audio_snapshots = Vec::with_capacity(raw_tracks.len());
+            let mut total_align = AudioAlignmentStats::default();
+            for (label, raw_pkts) in raw_tracks {
+                if !raw_pkts.is_empty() {
+                    let (aligned, stats) = align_audio_packets_to_video_with_stats(
+                        &raw_pkts,
+                        v_start_qpc,
+                        Some(v_end_qpc),
+                        silent_aac_frame.as_ref(),
+                        false,
+                    );
+                    total_align.merge(stats);
+                    audio_snapshots.push((label.to_string(), acfg.clone(), aligned));
+                }
+            }
+            record_alignment_telemetry(status, total_align);
+            (audio_snapshots, None)
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn assemble_seven_track_clip_bundle_with_stats(
@@ -2602,6 +2702,7 @@ impl SevenTrackPerAppGuard {
                     BTreeMap::new();
                 let mut pcm_scratch: Vec<u8> = Vec::with_capacity(1920);
                 let mut aac_scratch: Vec<EncodedAudioPacket> = Vec::with_capacity(8);
+                let mut silent_pts_scratch: Vec<i64> = Vec::with_capacity(4);
                 let mut stem_scratch = Vec::with_capacity(32);
                 let mut topo_events: Vec<AudioTopologyEvent> = Vec::with_capacity(16);
                 let mut last_reconcile = Instant::now() - Duration::from_secs(2);
@@ -2697,18 +2798,18 @@ impl SevenTrackPerAppGuard {
                             // active encoder (so stale pre-silence partial PCM can never flush out
                             // of order on speech resume) and emit cached zero-copy `silent_aac_frame`.
                             if let Some(ref silent_pkt) = silent_aac_frame
-                                && let Some(silent_pts_list) = silence_trackers
+                                && silence_trackers
                                     .entry(cat)
                                     .or_default()
-                                    .observe_10ms(&frame.pcm_48k_stereo_f32, frame.pts_qpc_hns)
+                                    .observe_stem_frame(&frame, &mut silent_pts_scratch)
                             {
                                 encoders.remove(&cat);
-                                if !silent_pts_list.is_empty() {
+                                if !silent_pts_scratch.is_empty() {
                                     let ring_arc = get_or_create_stem_ring(cat);
                                     let mut ring = ring_arc
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    for pts in silent_pts_list {
+                                    for pts in silent_pts_scratch.drain(..) {
                                         ring.push(EncodedAudioPacket {
                                             pts_hns: QpcTimestamp::from_hns(pts),
                                             duration_hns: AAC_FRAME_DURATION_HNS,
@@ -2844,6 +2945,13 @@ impl SevenTrackPerAppGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn snapshot_telemetry(&self) -> LifecycleTelemetry {
+        self.manifest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .telemetry
     }
 
     fn stop(mut self) {
@@ -4897,7 +5005,7 @@ fn run_engine_supervisor(
                         // Sample heavy OS/DXGI telemetry (`GetProcessMemoryInfo`, `QueryVideoMemoryInfo`,
                         // `GetProcessTimes`) and O(N) capture/pipeline p95/p99 summaries at 1 Hz instead
                         // of 8 Hz, leaving live audio VU meters and buffer counters at 8 Hz.
-                        let (snap, capture_summary, perf_snapshot) = if active
+                        let (snap, capture_summary, perf_snapshot, loopback_telemetry) = if active
                             .last_os_telemetry_update
                             .elapsed()
                             >= Duration::from_secs(1)
@@ -4908,9 +5016,18 @@ fn run_engine_supervisor(
                                 .capture_session
                                 .live_summary_with_scratch(&mut active.capture_summary_scratch);
                             let perf_snapshot = active.performance.snapshot();
-                            (snap, Some(capture_summary), Some(perf_snapshot))
+                            let loopback_telemetry = active
+                                .seven_track_guard
+                                .as_ref()
+                                .map(SevenTrackPerAppGuard::snapshot_telemetry);
+                            (
+                                snap,
+                                Some(capture_summary),
+                                Some(perf_snapshot),
+                                loopback_telemetry,
+                            )
                         } else {
-                            (None, None, None)
+                            (None, None, None, None)
                         };
                         let sys_audio_bytes = active
                             .audio_ring
@@ -5046,8 +5163,7 @@ fn run_engine_supervisor(
                             queue_saturated.load(Ordering::Relaxed);
                         st.runtime_telemetry.remote_action_backpressure =
                             remote_backpressure.load(Ordering::Relaxed);
-                        if let Some(ref seven_track) = active.seven_track_guard {
-                            let lt = seven_track.snapshot_manifest().telemetry;
+                        if let Some(lt) = loopback_telemetry {
                             st.runtime_telemetry.loopback_dropped_packets = lt.dropped_packets;
                             st.runtime_telemetry.loopback_invalidations = lt.invalidation_count;
                             st.runtime_telemetry.loopback_discontinuities = lt.discontinuity_count;
@@ -6660,5 +6776,119 @@ mod tests {
 
         engine.shutdown();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stem_silence_tracker_silent_flag_fast_path_matches_scan_and_resumes() {
+        let mut fast_tracker = StemSilenceTracker::default();
+        let mut scan_tracker = StemSilenceTracker::default();
+        let mut scratch = Vec::with_capacity(4);
+        let silent_slice = [[0.0_f32, 0.0_f32]; 480];
+
+        for tick in 0..40_i64 {
+            let pts = tick * STEM_FRAME_HNS;
+            let frame = StemFrame::silent(
+                AudioTrackCategory::VoiceChat,
+                pts,
+                STEM_FRAME_HNS,
+                StemFrameFlags::SILENT,
+            );
+            let fast_skipped = fast_tracker.observe_stem_frame(&frame, &mut scratch);
+            let scan_opt = scan_tracker.observe_10ms(&silent_slice, pts);
+            assert_eq!(fast_skipped, scan_opt.is_some(), "mismatch at tick {tick}");
+            if let Some(expected_pts) = scan_opt {
+                assert_eq!(scratch, expected_pts, "PTS mismatch at tick {tick}");
+            }
+        }
+
+        // Active frame immediately exits silence-skip mode cleanly.
+        let loud_frame = StemFrame {
+            category: AudioTrackCategory::VoiceChat,
+            pts_qpc_hns: 40 * STEM_FRAME_HNS,
+            duration_hns: STEM_FRAME_HNS,
+            pcm_48k_stereo_f32: std::borrow::Cow::Owned(vec![[0.2, -0.2]; 480]),
+            flags: StemFrameFlags::NONE,
+        };
+        assert!(!fast_tracker.observe_stem_frame(&loud_frame, &mut scratch));
+        assert!(scratch.is_empty());
+    }
+
+    #[test]
+    fn resolve_pending_flush_audio_off_engine_matches_seven_track_bundle_and_telemetry() {
+        let acfg = AudioCodecConfig {
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+            bitrate_bps: 192_000,
+            audio_specific_config: vec![0x11, 0x90],
+        };
+        let silent_aac: Arc<[u8]> = Arc::from(vec![0x21_u8; 8]);
+        let v_start = QpcTimestamp::from_hns(10 * HNS_PER_SECOND);
+        let v_end = QpcTimestamp::from_hns(12 * HNS_PER_SECOND);
+
+        // Leave a 1 s gap in Game packets so alignment padding + recovery telemetry are non-zero.
+        let mut raw_by_category = BTreeMap::new();
+        raw_by_category.insert(
+            AudioTrackCategory::Game,
+            vec![
+                EncodedAudioPacket {
+                    pts_hns: v_start,
+                    duration_hns: AAC_FRAME_DURATION_HNS,
+                    data: Arc::from(vec![0xAA; 16]),
+                },
+                EncodedAudioPacket {
+                    pts_hns: QpcTimestamp::from_hns(v_start.as_hns() + HNS_PER_SECOND),
+                    duration_hns: AAC_FRAME_DURATION_HNS,
+                    data: Arc::from(vec![0xBB; 16]),
+                },
+            ],
+        );
+
+        let status = Arc::new(Mutex::new(EngineStatus::default()));
+        let (tracks, manifest_opt) = resolve_pending_flush_audio(
+            PendingFlushAudio::SevenTrack {
+                acfg: acfg.clone(),
+                raw_by_category: raw_by_category.clone(),
+                base_manifest: Box::new(CaptureManifest::default()),
+                silent_aac_frame: Some(Arc::clone(&silent_aac)),
+                desktop_captured: true,
+                mic_captured: false,
+            },
+            v_start,
+            v_end,
+            &status,
+        );
+        let (expected_tracks, expected_manifest, expected_stats) =
+            assemble_seven_track_clip_bundle_with_stats(
+                &acfg,
+                &raw_by_category,
+                CaptureManifest::default(),
+                v_start,
+                v_end,
+                Some(&silent_aac),
+                true,
+                false,
+            );
+
+        assert_eq!(tracks.len(), expected_tracks.len());
+        for ((l1, _, p1), (l2, _, p2)) in tracks.iter().zip(expected_tracks.iter()) {
+            assert_eq!(l1, l2);
+            assert_eq!(p1.len(), p2.len());
+        }
+        assert_eq!(manifest_opt.unwrap(), expected_manifest);
+        let st = status.lock().unwrap();
+        assert_eq!(
+            st.runtime_telemetry.aac_alignment_pad_frames,
+            expected_stats.pad_frames
+        );
+        assert_eq!(
+            st.runtime_telemetry.aac_alignment_recovery_events,
+            expected_stats.recovery_events
+        );
+        drop(st);
+
+        let (empty_tracks, empty_manifest) =
+            resolve_pending_flush_audio(PendingFlushAudio::None, v_start, v_end, &status);
+        assert!(empty_tracks.is_empty());
+        assert!(empty_manifest.is_none());
     }
 }

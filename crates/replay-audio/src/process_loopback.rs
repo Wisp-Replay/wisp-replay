@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use replay_core::{
     AudioSessionRecord, AudioSessionState, AudioTrackCategory, CaptureManifest,
-    CategoryManifestEntry, CategoryPolicy, EndpointMetadata, HNS_PER_MILLISECOND, LoopbackMode,
-    ObservedInterval, OsEvidence, ProcessIdentity, SourceConfidence, StemFrame, StemFrameFlags,
-    normalize_exe_name, resolve_category_plan,
+    CategoryManifestEntry, CategoryPolicy, EndpointMetadata, HNS_PER_MILLISECOND, HNS_PER_SECOND,
+    LoopbackMode, ObservedInterval, OsEvidence, ProcessIdentity, SourceConfidence, StemFrame,
+    StemFrameFlags, normalize_exe_name, resolve_category_plan,
 };
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{
@@ -76,6 +76,17 @@ const PROCESS_LOOPBACK_BUFFER_HNS: i64 = 2_000_000;
 const STREAM_PACKET_CHANNEL_CAP: usize = 64;
 /// Bounded event channel capacity for `IMMNotificationClient` / `IAudioSessionNotification`.
 const TOPOLOGY_EVENT_CHANNEL_CAP: usize = 128;
+/// Hard cap on retained [`ObservedInterval`] entries per audio category (`4,096 * 16 B = 64 KiB`
+/// max) so multi-hour daemon sessions never accumulate unbounded manifest history.
+pub const MAX_ACTIVE_INTERVALS_PER_CATEGORY: usize = 4_096;
+/// Rolling retention window for `active_intervals`: covers max `1,200 s` lookback plus a `60 s`
+/// safety margin (`21 minutes`).
+const ACTIVE_INTERVAL_RETENTION_HNS: i64 = (1_200 + 60) * HNS_PER_SECOND;
+/// Hysteresis window for time-based pruning during `poll_and_emit` so expired intervals are
+/// dropped in occasional batches rather than shifting the vector on every burst.
+const ACTIVE_INTERVAL_EXPIRY_HYSTERESIS_HNS: i64 = 30 * HNS_PER_SECOND;
+/// Amortized batch size dropped when `active_intervals` reaches [`MAX_ACTIVE_INTERVALS_PER_CATEGORY`].
+const ACTIVE_INTERVAL_PRUNE_BATCH: usize = 256;
 
 /// Raw 48 kHz stereo `f32` packet drained from a [`LoopbackStream`].
 #[derive(Clone, Debug, PartialEq)]
@@ -2106,6 +2117,11 @@ pub struct ProcessIsolationCoordinator<B: ProcessAudioBackend, D: SessionDirecto
     retired_timestamp_errors: u64,
     retired_qpc_gaps_bridged: u64,
     manifest: CaptureManifest,
+    /// Reusable per-poll scratch buffers (eliminates per-10ms-tick `BTreeMap`/`Vec` churn).
+    ready_scratch: Vec<StemFrame>,
+    cat_accum_scratch: Vec<StemFrame>,
+    cat_merge_scratch: Vec<StemFrame>,
+    invalidated_scratch: Vec<(AudioTrackCategory, u32)>,
 }
 
 impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B, D> {
@@ -2142,6 +2158,10 @@ impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B,
             retired_timestamp_errors: 0,
             retired_qpc_gaps_bridged: 0,
             manifest,
+            ready_scratch: Vec::with_capacity(16),
+            cat_accum_scratch: Vec::with_capacity(16),
+            cat_merge_scratch: Vec::with_capacity(16),
+            invalidated_scratch: Vec::with_capacity(4),
         }
     }
 
@@ -2364,22 +2384,27 @@ impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B,
                 target.confidence.clone()
             };
 
-            let existing_intervals = self
-                .manifest
+            self.manifest
                 .categories
-                .get(&cat)
-                .map(|e| e.active_intervals.clone())
-                .unwrap_or_default();
-            self.manifest.categories.insert(
-                cat,
-                CategoryManifestEntry {
+                .entry(cat)
+                .and_modify(|entry| {
+                    entry.root_pids = target.root_pids.clone();
+                    entry.processes = target.matched_processes.clone();
+                    entry.confidence = confidence.clone();
+                })
+                .or_insert_with(|| CategoryManifestEntry {
                     category: cat,
                     root_pids: target.root_pids.clone(),
                     processes: target.matched_processes.clone(),
                     confidence,
-                    active_intervals: existing_intervals,
-                },
-            );
+                    active_intervals: Vec::new(),
+                });
+        }
+
+        // Expire old `active_intervals` outside the rolling 21-minute window during 1 Hz reconcile
+        // so even idle/silent categories reclaim stale interval history cleanly.
+        for entry in self.manifest.categories.values_mut() {
+            prune_active_intervals(&mut entry.active_intervals, now_qpc_hns, false, false);
         }
 
         Ok(())
@@ -2403,13 +2428,12 @@ impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B,
                     pkt.is_timestamp_error,
                 );
             }
-            let mut frames = Vec::new();
-            desktop.aligner.drain_ready(emit_until_qpc_hns, &mut frames);
+            let desktop_out_start = out.len();
+            desktop.aligner.drain_ready(emit_until_qpc_hns, out);
             self.record_aligner_telemetry(desktop.aligner.stats());
-            for frame in &frames {
+            for frame in &out[desktop_out_start..] {
                 self.record_single_interval(frame);
             }
-            out.extend(frames);
 
             if matches!(drain_res, Err(AudioError::DeviceInvalidated)) {
                 self.manifest.telemetry.invalidation_count =
@@ -2431,10 +2455,22 @@ impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B,
         }
 
         // 2. Drain every active per-category root stream and accumulate by `(category, pts_qpc_hns)`.
-        let mut invalidated_keys: Vec<(AudioTrackCategory, u32)> = Vec::new();
-        let mut per_cat_frames: BTreeMap<(AudioTrackCategory, i64), StemFrame> = BTreeMap::new();
+        // `self.active_roots` is a `BTreeMap<(AudioTrackCategory, u32), _>`, so all roots for a
+        // category are visited contiguously in canonical category order, and each aligner emits
+        // frames in strictly ascending `pts_qpc_hns` order — avoiding per-tick `BTreeMap` allocs.
+        self.invalidated_scratch.clear();
+        self.cat_accum_scratch.clear();
+        let per_cat_out_start = out.len();
+        let mut current_cat: Option<AudioTrackCategory> = None;
 
         for (&(cat, root_pid), active) in &mut self.active_roots {
+            if current_cat != Some(cat) {
+                if !self.cat_accum_scratch.is_empty() {
+                    out.append(&mut self.cat_accum_scratch);
+                }
+                current_cat = Some(cat);
+            }
+
             active.packet_scratch.clear();
             let drain_res = active.stream.drain_packets(&mut active.packet_scratch);
             for pkt in &active.packet_scratch {
@@ -2448,47 +2484,28 @@ impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B,
                 );
             }
 
-            let mut ready = Vec::new();
-            active.aligner.drain_ready(emit_until_qpc_hns, &mut ready);
-            for frame in ready {
-                per_cat_frames
-                    .entry((cat, frame.pts_qpc_hns))
-                    .and_modify(|acc| {
-                        // Sum multiple disjoint roots belonging to the same category cleanly.
-                        for (dst, src) in acc
-                            .pcm_48k_stereo_f32
-                            .iter_mut()
-                            .zip(frame.pcm_48k_stereo_f32.iter())
-                        {
-                            dst[0] = (dst[0] + src[0]).clamp(-1.0, 1.0);
-                            dst[1] = (dst[1] + src[1]).clamp(-1.0, 1.0);
-                        }
-                        let both_silent = acc.flags.contains(StemFrameFlags::SILENT)
-                            && frame.flags.contains(StemFrameFlags::SILENT);
-                        let merged = acc.flags.union(frame.flags);
-                        acc.flags = if both_silent {
-                            merged
-                        } else {
-                            // Clear SILENT bit when either root contributed audio.
-                            let mut cleaned = StemFrameFlags::NONE;
-                            for flag in [
-                                StemFrameFlags::GAP_FILLED,
-                                StemFrameFlags::DISCONTINUITY,
-                                StemFrameFlags::TIMESTAMP_ESTIMATED,
-                            ] {
-                                if merged.contains(flag) {
-                                    cleaned.insert(flag);
-                                }
-                            }
-                            cleaned
-                        };
-                    })
-                    .or_insert(frame);
+            if self.cat_accum_scratch.is_empty() {
+                active
+                    .aligner
+                    .drain_ready(emit_until_qpc_hns, &mut self.cat_accum_scratch);
+            } else {
+                self.ready_scratch.clear();
+                active
+                    .aligner
+                    .drain_ready(emit_until_qpc_hns, &mut self.ready_scratch);
+                merge_sorted_category_frames(
+                    &mut self.cat_accum_scratch,
+                    &mut self.ready_scratch,
+                    &mut self.cat_merge_scratch,
+                );
             }
 
             if matches!(drain_res, Err(AudioError::DeviceInvalidated)) {
-                invalidated_keys.push((cat, root_pid));
+                self.invalidated_scratch.push((cat, root_pid));
             }
+        }
+        if !self.cat_accum_scratch.is_empty() {
+            out.append(&mut self.cat_accum_scratch);
         }
 
         // Sync cumulative telemetry across retired streams, desktop_stream, and active aligners.
@@ -2524,7 +2541,8 @@ impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B,
         self.manifest.telemetry.max_qpc_gap_ms = max_gap;
 
         // 3. Re-open any invalidated roots immediately (device-swap recovery).
-        for (cat, root_pid) in invalidated_keys {
+        for idx in 0..self.invalidated_scratch.len() {
+            let (cat, root_pid) = self.invalidated_scratch[idx];
             self.manifest.telemetry.invalidation_count =
                 self.manifest.telemetry.invalidation_count.saturating_add(1);
             if let Some(mut old) = self.active_roots.remove(&(cat, root_pid)) {
@@ -2553,13 +2571,12 @@ impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B,
                 }
             }
         }
+        self.invalidated_scratch.clear();
 
-        // 4. Record active intervals and append emitted frames.
-        let emitted: Vec<StemFrame> = per_cat_frames.into_values().collect();
-        for frame in &emitted {
+        // 4. Record active intervals for newly emitted per-category frames.
+        for frame in &out[per_cat_out_start..] {
             self.record_single_interval(frame);
         }
-        out.extend(emitted);
     }
 
     fn record_aligner_telemetry(&mut self, stats: crate::resampler::AlignerStats) {
@@ -2605,6 +2622,7 @@ impl<B: ProcessAudioBackend, D: SessionDirectory> ProcessIsolationCoordinator<B,
         {
             last.end_qpc_hns = last.end_qpc_hns.max(end);
         } else {
+            prune_active_intervals(&mut entry.active_intervals, end, true, true);
             entry.active_intervals.push(ObservedInterval {
                 start_qpc_hns: start,
                 end_qpc_hns: end,
@@ -2627,6 +2645,145 @@ impl<B: ProcessAudioBackend, D: SessionDirectory> Drop for ProcessIsolationCoord
     fn drop(&mut self) {
         self.stop_all();
     }
+}
+
+fn prune_active_intervals(
+    intervals: &mut Vec<ObservedInterval>,
+    newest_end_qpc_hns: i64,
+    enforce_cap_for_push: bool,
+    use_expiry_hysteresis: bool,
+) {
+    if intervals.is_empty() {
+        return;
+    }
+    let cutoff = newest_end_qpc_hns.saturating_sub(ACTIVE_INTERVAL_RETENTION_HNS);
+    let cap = if enforce_cap_for_push {
+        MAX_ACTIVE_INTERVALS_PER_CATEGORY.saturating_sub(1)
+    } else {
+        MAX_ACTIVE_INTERVALS_PER_CATEGORY
+    };
+    let should_expire_by_time = if !use_expiry_hysteresis || intervals.len() > cap {
+        intervals[0].end_qpc_hns < cutoff
+    } else {
+        intervals[0].end_qpc_hns < cutoff.saturating_sub(ACTIVE_INTERVAL_EXPIRY_HYSTERESIS_HNS)
+    };
+    if should_expire_by_time {
+        let expired = intervals.partition_point(|iv| iv.end_qpc_hns < cutoff);
+        if expired > 0 {
+            intervals.drain(..expired);
+        }
+    }
+    if intervals.len() > cap {
+        let target_len = MAX_ACTIVE_INTERVALS_PER_CATEGORY
+            .saturating_sub(ACTIVE_INTERVAL_PRUNE_BATCH)
+            .min(cap);
+        let drop_count = intervals.len().saturating_sub(target_len);
+        if drop_count > 0 {
+            intervals.drain(..drop_count);
+        }
+    }
+}
+
+fn merge_stem_frame(acc: &mut StemFrame, frame: StemFrame) {
+    let acc_silent = acc.flags.contains(StemFrameFlags::SILENT);
+    let frame_silent = frame.flags.contains(StemFrameFlags::SILENT);
+    let merged_flags = acc.flags.union(frame.flags);
+
+    if frame_silent {
+        // Incoming root is silent: skip the 480-sample addition loop and preserve borrowed silence.
+        acc.flags = if acc_silent {
+            merged_flags
+        } else {
+            merged_flags.without(StemFrameFlags::SILENT)
+        };
+        return;
+    }
+
+    if acc_silent {
+        // Accumulator held zero-alloc borrowed silence while incoming root is active: move directly.
+        acc.pcm_48k_stereo_f32 = frame.pcm_48k_stereo_f32;
+        acc.flags = merged_flags.without(StemFrameFlags::SILENT);
+        return;
+    }
+
+    for (dst, src) in acc
+        .pcm_48k_stereo_f32
+        .to_mut()
+        .iter_mut()
+        .zip(frame.pcm_48k_stereo_f32.iter())
+    {
+        dst[0] = (dst[0] + src[0]).clamp(-1.0, 1.0);
+        dst[1] = (dst[1] + src[1]).clamp(-1.0, 1.0);
+    }
+    acc.flags = merged_flags.without(StemFrameFlags::SILENT);
+}
+
+fn merge_sorted_category_frames(
+    accum: &mut Vec<StemFrame>,
+    incoming: &mut Vec<StemFrame>,
+    scratch: &mut Vec<StemFrame>,
+) {
+    if incoming.is_empty() {
+        return;
+    }
+    if accum.is_empty() {
+        std::mem::swap(accum, incoming);
+        return;
+    }
+    // Fast path (steady state): both roots emitted identical contiguous QPC tick grids.
+    if accum.len() == incoming.len()
+        && accum[0].pts_qpc_hns == incoming[0].pts_qpc_hns
+        && accum[accum.len() - 1].pts_qpc_hns == incoming[incoming.len() - 1].pts_qpc_hns
+        && accum
+            .iter()
+            .zip(incoming.iter())
+            .all(|(a, b)| a.pts_qpc_hns == b.pts_qpc_hns)
+    {
+        for (acc, frame) in accum.iter_mut().zip(incoming.drain(..)) {
+            merge_stem_frame(acc, frame);
+        }
+        return;
+    }
+
+    // General O(M + N) sorted merge when a sibling root joined mid-session with an offset grid.
+    scratch.clear();
+    scratch.reserve(accum.len().max(incoming.len()));
+    {
+        let mut a_iter = accum.drain(..).peekable();
+        let mut b_iter = incoming.drain(..).peekable();
+        loop {
+            match (a_iter.peek(), b_iter.peek()) {
+                (Some(a), Some(b)) => match a.pts_qpc_hns.cmp(&b.pts_qpc_hns) {
+                    std::cmp::Ordering::Less => {
+                        if let Some(item) = a_iter.next() {
+                            scratch.push(item);
+                        }
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if let Some(item) = b_iter.next() {
+                            scratch.push(item);
+                        }
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if let (Some(mut acc), Some(frame)) = (a_iter.next(), b_iter.next()) {
+                            merge_stem_frame(&mut acc, frame);
+                            scratch.push(acc);
+                        }
+                    }
+                },
+                (Some(_), None) => {
+                    scratch.extend(a_iter);
+                    break;
+                }
+                (None, Some(_)) => {
+                    scratch.extend(b_iter);
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+    }
+    std::mem::swap(accum, scratch);
 }
 
 #[cfg(test)]
@@ -3550,5 +3707,171 @@ mod tests {
             ("USB DAC Refreshed".to_string(), fmt_96k, true)
         });
         assert_eq!(queries, 11);
+    }
+
+    #[test]
+    fn coordinator_active_intervals_bound_multi_hour_bursts_and_coalesce() {
+        let world = MockWorld::new();
+        let origin = 1_000_000_000_i64;
+        let game = mk_proc(1001, Some(4), "valorant-win64-shipping.exe", 10);
+        *world.processes.lock().unwrap() = vec![game.clone()];
+        *world.sessions.lock().unwrap() = vec![mk_sess(game)];
+
+        let mut enabled = BTreeSet::new();
+        enabled.insert(AudioTrackCategory::Game);
+        let mut coord = ProcessIsolationCoordinator::new(
+            MockBackend(world.clone()),
+            MockDirectory(world.clone()),
+            CategoryPolicy::default(),
+            enabled,
+            DesktopAllMode::Disabled,
+            origin,
+        );
+        coord.reconcile(origin).unwrap();
+
+        let loud = vec![[0.25_f32, -0.25_f32]; STEM_FRAME_SAMPLES];
+        let mut out = Vec::with_capacity(64);
+
+        // 1. Two adjacent 10 ms ticks must coalesce into a single 20 ms interval.
+        world.push_packet(
+            1001,
+            LoopbackPacket {
+                pts_qpc_hns: origin,
+                frames: loud.clone(),
+                silent_frame_count: STEM_FRAME_SAMPLES,
+                is_silent: false,
+                is_discontinuity: false,
+                is_timestamp_error: false,
+            },
+        );
+        world.push_packet(
+            1001,
+            LoopbackPacket {
+                pts_qpc_hns: origin + STEM_FRAME_HNS,
+                frames: loud.clone(),
+                silent_frame_count: STEM_FRAME_SAMPLES,
+                is_silent: false,
+                is_discontinuity: false,
+                is_timestamp_error: false,
+            },
+        );
+        coord.poll_and_emit(origin + 2 * STEM_FRAME_HNS, &mut out);
+        let intervals = &coord.manifest().categories[&AudioTrackCategory::Game].active_intervals;
+        assert_eq!(intervals.len(), 1);
+        assert_eq!(intervals[0].start_qpc_hns, origin);
+        assert_eq!(intervals[0].end_qpc_hns, origin + 2 * STEM_FRAME_HNS);
+
+        // 2. Push 5,000 disjoint bursts (spaced 30 ms apart so they cannot coalesce):
+        // must stay strictly <= MAX_ACTIVE_INTERVALS_PER_CATEGORY and keep the newest burst.
+        let bursts = 5_000_i64;
+        let mut last_burst_start = origin;
+        for b in 1..=bursts {
+            let pts = origin + (b * 3 + 2) * STEM_FRAME_HNS;
+            last_burst_start = pts;
+            world.push_packet(
+                1001,
+                LoopbackPacket {
+                    pts_qpc_hns: pts,
+                    frames: loud.clone(),
+                    silent_frame_count: STEM_FRAME_SAMPLES,
+                    is_silent: false,
+                    is_discontinuity: false,
+                    is_timestamp_error: false,
+                },
+            );
+            out.clear();
+            coord.poll_and_emit(pts + STEM_FRAME_HNS, &mut out);
+        }
+        let intervals = &coord.manifest().categories[&AudioTrackCategory::Game].active_intervals;
+        assert!(
+            intervals.len() <= MAX_ACTIVE_INTERVALS_PER_CATEGORY,
+            "active_intervals grew past hard cap: {}",
+            intervals.len()
+        );
+        assert!(intervals.len() >= MAX_ACTIVE_INTERVALS_PER_CATEGORY - ACTIVE_INTERVAL_PRUNE_BATCH);
+        assert_eq!(intervals.last().unwrap().start_qpc_hns, last_burst_start);
+
+        // 3. Reconciling > 21 minutes later expires stale intervals outside retention window.
+        let far_future = last_burst_start + ACTIVE_INTERVAL_RETENTION_HNS + 10 * HNS_PER_SECOND;
+        coord.reconcile(far_future).unwrap();
+        assert!(
+            coord.manifest().categories[&AudioTrackCategory::Game]
+                .active_intervals
+                .is_empty(),
+            "stale intervals older than rolling retention horizon should expire on reconcile"
+        );
+    }
+
+    #[test]
+    fn coordinator_multi_root_mixed_silent_and_active_summing_preserves_accuracy_and_cow() {
+        let world = MockWorld::new();
+        let origin = 2_000_000_000_i64;
+        let r1 = mk_proc(3001, Some(4), "chrome.exe", 10);
+        let r2 = mk_proc(3002, Some(4), "firefox.exe", 11);
+        *world.processes.lock().unwrap() = vec![r1.clone(), r2.clone()];
+        *world.sessions.lock().unwrap() = vec![mk_sess(r1), mk_sess(r2)];
+
+        let mut enabled = BTreeSet::new();
+        enabled.insert(AudioTrackCategory::Browsers);
+        let mut coord = ProcessIsolationCoordinator::new(
+            MockBackend(world.clone()),
+            MockDirectory(world.clone()),
+            CategoryPolicy::default(),
+            enabled,
+            DesktopAllMode::Disabled,
+            origin,
+        );
+        coord.reconcile(origin).unwrap();
+
+        let silent_pkt = |pts: i64| LoopbackPacket {
+            pts_qpc_hns: pts,
+            frames: Vec::new(),
+            silent_frame_count: STEM_FRAME_SAMPLES,
+            is_silent: true,
+            is_discontinuity: false,
+            is_timestamp_error: false,
+        };
+        let tone_pkt = |pts: i64, sample: [f32; 2]| LoopbackPacket {
+            pts_qpc_hns: pts,
+            frames: vec![sample; STEM_FRAME_SAMPLES],
+            silent_frame_count: STEM_FRAME_SAMPLES,
+            is_silent: false,
+            is_discontinuity: false,
+            is_timestamp_error: false,
+        };
+
+        // Tick 0: root 1 silent, root 2 active [0.3, -0.4]
+        world.push_packet(3001, silent_pkt(origin));
+        world.push_packet(3002, tone_pkt(origin, [0.3, -0.4]));
+        // Tick 1: root 1 active [0.25, -0.5], root 2 silent
+        world.push_packet(3001, tone_pkt(origin + STEM_FRAME_HNS, [0.25, -0.5]));
+        world.push_packet(3002, silent_pkt(origin + STEM_FRAME_HNS));
+        // Tick 2: both active [0.6, -0.7] + [0.6, 0.2] -> clamped [1.0, -0.5]
+        world.push_packet(3001, tone_pkt(origin + 2 * STEM_FRAME_HNS, [0.6, -0.7]));
+        world.push_packet(3002, tone_pkt(origin + 2 * STEM_FRAME_HNS, [0.6, 0.2]));
+        // Tick 3: both silent -> Cow::Borrowed static silence + SILENT flag
+        world.push_packet(3001, silent_pkt(origin + 3 * STEM_FRAME_HNS));
+        world.push_packet(3002, silent_pkt(origin + 3 * STEM_FRAME_HNS));
+
+        let mut out = Vec::new();
+        coord.poll_and_emit(origin + 4 * STEM_FRAME_HNS, &mut out);
+        assert_eq!(out.len(), 4);
+
+        assert!(!out[0].flags.contains(StemFrameFlags::SILENT));
+        assert_eq!(out[0].pcm_48k_stereo_f32[0], [0.3, -0.4]);
+
+        assert!(!out[1].flags.contains(StemFrameFlags::SILENT));
+        assert_eq!(out[1].pcm_48k_stereo_f32[0], [0.25, -0.5]);
+
+        assert!(!out[2].flags.contains(StemFrameFlags::SILENT));
+        assert!((out[2].pcm_48k_stereo_f32[0][0] - 1.0).abs() < 1e-6);
+        assert!((out[2].pcm_48k_stereo_f32[0][1] + 0.5).abs() < 1e-6);
+
+        assert!(out[3].flags.contains(StemFrameFlags::SILENT));
+        assert!(matches!(
+            out[3].pcm_48k_stereo_f32,
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(out[3].pcm_48k_stereo_f32[0], [0.0, 0.0]);
     }
 }

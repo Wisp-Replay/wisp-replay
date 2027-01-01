@@ -17,9 +17,10 @@ pub mod vst3_host;
 
 pub use dsp::{AutoDucker, DspTelemetry, DuckTelemetry, MicDspRack};
 pub use process_loopback::{
-    AudioTopologyEvent, DesktopAllMode, LoopbackPacket, LoopbackStream, ProcessAudioBackend,
-    ProcessIsolationCoordinator, SessionDirectory, WasapiProcessLoopbackBackend,
-    WasapiSessionDirectory, WasapiTopologyWatcher, list_running_audio_session_apps,
+    AudioTopologyEvent, DesktopAllMode, LoopbackPacket, LoopbackStream,
+    MAX_ACTIVE_INTERVALS_PER_CATEGORY, ProcessAudioBackend, ProcessIsolationCoordinator,
+    SessionDirectory, WasapiProcessLoopbackBackend, WasapiSessionDirectory, WasapiTopologyWatcher,
+    list_running_audio_session_apps,
 };
 pub use resampler::{
     AlignerStats, ContinuousResampler, QpcStemAligner, STEM_FRAME_HNS, STEM_FRAME_SAMPLES,

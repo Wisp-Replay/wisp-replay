@@ -3,14 +3,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use replay_core::{
-    AdapterSelectionError, CaptureStats, CaptureSummary, FrameMeta, FramePacer,
+    AdapterSelectionError, CaptureStats, CaptureSummary, FrameMeta, FramePacer, HNS_PER_SECOND,
     MAX_RETAINED_INTERVALS, PaceDecision, QpcTimestamp,
 };
 use thiserror::Error;
 use tracing::{debug, warn};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -203,6 +203,39 @@ impl CapturePixelFormat {
     }
 }
 
+/// Compute the Win11 24H2+ `IGraphicsCaptureSession5::SetMinUpdateInterval` hint (in 100 ns HNS)
+/// for `target_fps`, returning `None` when DWM's native ~60 Hz pacing should be left untouched.
+///
+/// - `<= 30 FPS`: 25 ms (`250_000` HNS) so DWM skips excess 60/75/144/240 Hz compositions before
+///   copying into WGC pool textures (aliasing-safe: 60 -> 30, 75 -> 37.5, 144 -> 36 Hz).
+/// - `31..=60 FPS`: `None` (native Win11 DWM ~60 Hz pacing).
+/// - `> 60 FPS`: 45% of the target frame interval, clamped to `[2.0 ms, 10.0 ms]`.
+///   Because `0.45 * T < T / 2`, any monitor with refresh rate `R >= target_fps` (period `P <= T`)
+///   satisfies `ceil(M / P) * P < M + P < 0.90 * T < T`, guaranteeing DWM never aliases below
+///   `target_fps` while suppressing sub-frame (1 ms) hardware-cursor / duplicate-timestamp wakes
+///   that flood WGC on Windows 11 24H2/26H2.
+#[must_use]
+pub(crate) fn desired_min_update_interval_hns(target_fps: u32) -> Option<i64> {
+    if target_fps <= 30 {
+        Some(250_000)
+    } else if target_fps <= 60 {
+        None
+    } else {
+        let target_interval_hns = HNS_PER_SECOND / i64::from(target_fps);
+        Some(((target_interval_hns * 45) / 100).clamp(20_000, 100_000))
+    }
+}
+
+/// Ensures `Direct3D11CaptureFrame::Close()` always executes on every loop exit path so WGC
+/// returns frame-pool buffers promptly after extracted D3D11 textures drop.
+struct CaptureFrameCloseGuard(Direct3D11CaptureFrame);
+
+impl Drop for CaptureFrameCloseGuard {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
+    }
+}
+
 /// Entry point for creating zero-copy Windows.Graphics.Capture sessions.
 pub struct WgcCapturer;
 
@@ -308,23 +341,7 @@ impl WgcCapturer {
                 "SetIsCursorCaptureEnabled unavailable; continuing"
             );
         }
-        // On Windows 11 24H2/26H2+ (build 26100+), DWM paces capture sessions at ~60 Hz by default
-        // unless `MinUpdateInterval` (`IGraphicsCaptureSession5`) is overridden:
-        // - For `> 60 FPS` (90–160 FPS), set 1 ms (`10_000` HNS) so high-refresh displays unlock
-        //   without integer-multiple aliasing and `FramePacer` locks cleanly onto target FPS.
-        // - For `<= 30 FPS`, hint 25 ms (`250_000` HNS) so DWM skips excess 60/75/144/240 Hz
-        //   compositions before copying into WGC pool textures (aliasing-safe: 60 Hz -> 30 Hz,
-        //   75 Hz -> 37.5 Hz, 144 Hz -> 36 Hz, all cleanly paced to 30 FPS by `FramePacer`).
-        // - For `31..=60 FPS`, leave DWM's native pacing alone so 75/144/240 Hz displays do not
-        //   copy and wake WGC at full monitor refresh only to discard 20–75% of frames.
-        let desired_min_interval_hns = if target_fps > 60 {
-            Some(10_000_i64)
-        } else if target_fps <= 30 {
-            Some(250_000_i64)
-        } else {
-            None
-        };
-        if let Some(duration) = desired_min_interval_hns {
+        if let Some(duration) = desired_min_update_interval_hns(target_fps) {
             let min_update_interval = TimeSpan { duration };
             if let Err(err) = session.SetMinUpdateInterval(min_update_interval) {
                 debug!(
@@ -362,11 +379,11 @@ impl WgcCapturer {
                 // 165–360 Hz displays never back up the frame pool and stall DWM capture.
                 for _ in 0..8 {
                     let frame = match pool.TryGetNextFrame() {
-                        Ok(f) => f,
+                        Ok(f) => CaptureFrameCloseGuard(f),
                         Err(_) => break,
                     };
 
-                    let content_size = match frame.ContentSize() {
+                    let content_size = match frame.0.ContentSize() {
                         Ok(sz) => sz,
                         Err(_) => {
                             if let Ok(mut guard) = state_for_cb.lock() {
@@ -377,6 +394,7 @@ impl WgcCapturer {
                     };
 
                     let sys_rel_hns = frame
+                        .0
                         .SystemRelativeTime()
                         .map(|t| t.duration)
                         .unwrap_or_default();
@@ -423,7 +441,7 @@ impl WgcCapturer {
 
                     match guard.pacer.evaluate(qpc_hns) {
                         PaceDecision::Accept => {
-                            let surface = match frame.Surface() {
+                            let surface = match frame.0.Surface() {
                                 Ok(s) => s,
                                 Err(_) => {
                                     guard.stats.record_dropped();
@@ -457,7 +475,9 @@ impl WgcCapturer {
                             guard.next_frame_index += 1;
                             guard.stats.record_accepted(qpc_hns);
                             guard.tap.on_frame(&texture, &meta);
-                            // `texture`, `surface`, and `frame` drop here immediately so WGC reuses the slot.
+                            // `texture`, `access`, and `surface` drop at the end of this arm;
+                            // `guard` then releases the state lock before `CaptureFrameCloseGuard`
+                            // calls `Direct3D11CaptureFrame::Close()` to return the pool slot.
                         }
                         PaceDecision::SkipExcess => {
                             guard.stats.record_paced_skip();
@@ -525,6 +545,62 @@ fn create_capture_item(target: &ResolvedTarget) -> Result<GraphicsCaptureItem, C
                 context: "IGraphicsCaptureItemInterop::CreateForWindow",
                 source,
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn min_update_interval_prevents_aliasing_and_sub_2ms_cursor_flood() {
+        // <= 30 FPS hints 25 ms; 31..=60 FPS leaves native Win11 DWM ~60 Hz pacing untouched.
+        assert_eq!(desired_min_update_interval_hns(15), Some(250_000));
+        assert_eq!(desired_min_update_interval_hns(30), Some(250_000));
+        assert_eq!(desired_min_update_interval_hns(48), None);
+        assert_eq!(desired_min_update_interval_hns(60), None);
+
+        // High-refresh targets (> 60 FPS) must suppress sub-2 ms cursor/duplicate wakes while
+        // never aliasing any monitor with refresh >= target_fps below target_fps.
+        for target_fps in [90_u32, 120, 144, 160, 240] {
+            let interval_hns = desired_min_update_interval_hns(target_fps)
+                .expect(">60 FPS targets require explicit MinUpdateInterval");
+            assert!(
+                (20_000..=100_000).contains(&interval_hns),
+                "target_fps={target_fps} produced out-of-range interval {interval_hns} HNS"
+            );
+
+            for monitor_hz in [90_u32, 120, 144, 165, 180, 240, 360, 480] {
+                if monitor_hz < target_fps {
+                    continue;
+                }
+                let monitor_period_hns = HNS_PER_SECOND / i64::from(monitor_hz);
+                // Smallest integer multiple of monitor_period >= interval_hns.
+                let stride = ((interval_hns + monitor_period_hns - 1) / monitor_period_hns).max(1);
+                let delivered_hz = f64::from(monitor_hz) / (stride as f64);
+                assert!(
+                    delivered_hz >= f64::from(target_fps),
+                    "target_fps={target_fps} on {monitor_hz} Hz aliased to {delivered_hz:.2} Hz (interval={interval_hns} HNS)"
+                );
+
+                // Verify FramePacer still locks onto target_fps from the DWM-gated cadence.
+                let mut pacer = FramePacer::new(target_fps);
+                let step_hns = monitor_period_hns * stride;
+                let total_ticks = ((HNS_PER_SECOND * 5) / step_hns).max(1);
+                let mut accepted = 0_u32;
+                for i in 0..total_ticks {
+                    if pacer.evaluate(QpcTimestamp::from_hns(i * step_hns)) == PaceDecision::Accept
+                    {
+                        accepted += 1;
+                    }
+                }
+                let paced_fps = f64::from(accepted) / 5.0;
+                assert!(
+                    paced_fps >= f64::from(target_fps) * 0.94,
+                    "FramePacer dropped too low for target={target_fps} on {monitor_hz} Hz (delivered={delivered_hz:.1} Hz, paced={paced_fps:.1} FPS)"
+                );
+            }
         }
     }
 }

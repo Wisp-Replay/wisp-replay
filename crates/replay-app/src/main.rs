@@ -915,6 +915,8 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
     });
 
     let companion_bus = companion_ipc::CompanionEventBus::new();
+    let companion_shutdown_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let companion_bus_for_shutdown = companion_bus.clone();
     let engine = ReplayEngine::spawn(
         config_path,
         config.clone(),
@@ -1201,8 +1203,10 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
                 let h = handle.clone();
                 let gate = Arc::clone(&child_window_gate);
                 let cbus = companion_bus.clone();
+                let shutdown_sent = Arc::clone(&companion_shutdown_sent);
                 Arc::new(move |lease_id| {
                     if h.finalize_commit_maintenance_shutdown(lease_id) {
+                        shutdown_sent.store(true, std::sync::atomic::Ordering::Release);
                         cbus.broadcast_shutdown("maintenance-commit");
                         gate.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1492,6 +1496,12 @@ fn run_desktop_app(cli_minimized: bool) -> Result<(), Box<dyn std::error::Error>
     }
     sentinel.mark_clean_exit();
     daemon_shutting_down.store(true, std::sync::atomic::Ordering::Release);
+
+    // Notify connected companion extensions (such as Wisp Analytics) before stopping IPC so they
+    // receive `ShutdownRequested` and tear down overlays cleanly instead of lingering orphaned.
+    if !companion_shutdown_sent.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        companion_bus_for_shutdown.broadcast_shutdown("daemon-quit");
+    }
 
     // Tear down any open Settings/Library window, updater, IPC, HUD, toast, tray & engine cleanly.
     close_existing_app_window();

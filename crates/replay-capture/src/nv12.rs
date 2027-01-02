@@ -736,6 +736,8 @@ struct DirectYuvState {
     /// (zero persistent BGRA VRAM while idle).
     one_shot_raw_requested: bool,
     one_shot_raw_result: Option<(SendD3d<ID3D11Texture2D>, FrameMeta)>,
+    #[cfg(test)]
+    last_frame_ops: Vec<&'static str>,
 }
 
 struct LatestFrameInner {
@@ -920,6 +922,8 @@ impl LatestFrameSlot {
             roi_copy_bytes: 0,
             one_shot_raw_requested: false,
             one_shot_raw_result: None,
+            #[cfg(test)]
+            last_frame_ops: Vec::new(),
         });
         Ok(())
     }
@@ -1324,6 +1328,8 @@ impl GpuFrameTap for LatestFrameTap {
                 meta.width.min(dims.0).max(1),
                 meta.height.min(dims.1).max(1),
             );
+            #[cfg(test)]
+            yuv.last_frame_ops.clear();
             let started = Instant::now();
             if let Err(err) =
                 yuv.converter
@@ -1343,7 +1349,8 @@ impl GpuFrameTap for LatestFrameTap {
                 return;
             }
             yuv.last_conversion_us = started.elapsed().as_micros() as u64;
-            let mut flushed_context = false;
+            #[cfg(test)]
+            yuv.last_frame_ops.push("convert");
 
             // Gated one-shot ROI sub-rect staging copy (5 Hz Valorant killfeed ROI = 9.3% of
             // screen): runs ONLY on the single WGC frame after `request_direct_yuv_roi_copy`,
@@ -1360,6 +1367,8 @@ impl GpuFrameTap for LatestFrameTap {
                     // SAFETY: `req.src_box` lies strictly within `dims`, `req.dst_staging` matches
                     // `(right - left, bottom - top, src_desc.Format)` on the same multithread-
                     // protected device, and `req` is dropped right after submitting the copy.
+                    // The unconditional `Flush()` at the end of this direct-YUV block submits this
+                    // copy together with `VideoProcessorBlt` and any optional BGRA copies.
                     unsafe {
                         context_clone.CopySubresourceRegion(
                             &req.dst_staging.0,
@@ -1371,9 +1380,9 @@ impl GpuFrameTap for LatestFrameTap {
                             0,
                             Some(&req.src_box),
                         );
-                        context_clone.Flush();
                     }
-                    flushed_context = true;
+                    #[cfg(test)]
+                    yuv.last_frame_ops.push("roi_copy");
                     let roi_w = u64::from(req.src_box.right - req.src_box.left);
                     let roi_h = u64::from(req.src_box.bottom - req.src_box.top);
                     let bpp = if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
@@ -1426,6 +1435,8 @@ impl GpuFrameTap for LatestFrameTap {
                     unsafe {
                         context_clone.CopyResource(&dst_bgra.0, texture);
                     }
+                    #[cfg(test)]
+                    yuv.last_frame_ops.push("bgra_tap_copy");
                     let bpp = if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
                         8_u64
                     } else {
@@ -1460,20 +1471,23 @@ impl GpuFrameTap for LatestFrameTap {
                     unsafe {
                         context_clone.CopyResource(&tex, texture);
                     }
+                    #[cfg(test)]
+                    yuv.last_frame_ops.push("one_shot_raw_copy");
                     yuv.one_shot_raw_result = Some((SendD3d(tex), *meta));
                 }
                 yuv.one_shot_raw_requested = false;
             }
 
-            if !flushed_context {
-                // Submit the queued `VideoProcessorBlt` (and any optional copies reading the
-                // ephemeral WGC pool texture) before `wgc.rs` calls `frame.Close()` to return
-                // the surface to DWM. `Flush` is strictly non-blocking on the CPU.
-                // SAFETY: `context_clone` is a multithread-protected immediate device context.
-                unsafe {
-                    context_clone.Flush();
-                }
+            // Submit the queued `VideoProcessorBlt` AND every optional copy (ROI sub-rect,
+            // BGRA tap, or one-shot raw screenshot) reading the ephemeral WGC pool texture
+            // before `wgc.rs` calls `frame.Close()` to return the surface to DWM. `Flush` is
+            // strictly non-blocking on the CPU.
+            // SAFETY: `context_clone` is a multithread-protected immediate device context.
+            unsafe {
+                context_clone.Flush();
             }
+            #[cfg(test)]
+            yuv.last_frame_ops.push("flush");
 
             guard.active_slot = back_idx;
             guard.latest_meta = Some(*meta);
@@ -1553,27 +1567,15 @@ impl GpuFrameTap for LatestFrameTap {
 
 #[cfg(test)]
 mod tests {
+    use replay_core::QpcTimestamp;
+    use windows::Win32::Graphics::Direct3D11::{D3D11_CPU_ACCESS_READ, D3D11_USAGE_STAGING};
+
     use super::*;
 
-    #[test]
-    #[ignore = "requires local D3D11 VideoProcessor GPU"]
-    fn ephemeral_conversion_never_retains_wgc_textures_in_input_view_cache() {
-        let d3d11 = D3d11Context::new_for_monitor(None).expect("D3D11 hardware device");
-        let mut converter = GpuColorConverter::new_scaled_with_format(
-            &d3d11,
-            256,
-            256,
-            256,
-            256,
-            60,
-            2,
-            YuvOutputFormat::Nv12,
-        )
-        .expect("GpuColorConverter");
-
+    fn create_bgra_texture(d3d11: &D3d11Context, width: u32, height: u32) -> ID3D11Texture2D {
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: 256,
-            Height: 256,
+            Width: width,
+            Height: height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1587,13 +1589,61 @@ mod tests {
             MiscFlags: 0,
         };
         let mut tex_opt: Option<ID3D11Texture2D> = None;
+        // SAFETY: Valid BGRA8 default-usage descriptor on our live D3D11 device.
         unsafe {
             d3d11
                 .device()
                 .CreateTexture2D(&desc, None, Some(&mut tex_opt))
         }
-        .expect("CreateTexture2D");
-        let bgra = tex_opt.expect("texture");
+        .expect("CreateTexture2D(BGRA)");
+        tex_opt.expect("texture")
+    }
+
+    fn create_staging_texture(d3d11: &D3d11Context, width: u32, height: u32) -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex_opt: Option<ID3D11Texture2D> = None;
+        // SAFETY: Valid BGRA8 staging descriptor on our live D3D11 device.
+        unsafe {
+            d3d11
+                .device()
+                .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+        }
+        .expect("CreateTexture2D(staging)");
+        tex_opt.expect("staging texture")
+    }
+
+    #[test]
+    fn ephemeral_conversion_never_retains_wgc_textures_in_input_view_cache() {
+        let Ok(d3d11) = D3d11Context::new_for_monitor(None) else {
+            return;
+        };
+        let Ok(mut converter) = GpuColorConverter::new_scaled_with_format(
+            &d3d11,
+            256,
+            256,
+            256,
+            256,
+            60,
+            2,
+            YuvOutputFormat::Nv12,
+        ) else {
+            return;
+        };
+        let bgra = create_bgra_texture(&d3d11, 256, 256);
 
         // Ephemeral conversion (used by direct-YUV WGC handoff) must NOT retain the texture.
         converter
@@ -1610,5 +1660,135 @@ mod tests {
             .convert_into_slot(&bgra, 1, Some((256, 256)))
             .expect("convert_into_slot");
         assert_eq!(converter.cached_input_views.len(), 1);
+    }
+
+    #[test]
+    fn direct_yuv_flushes_after_roi_and_optional_bgra_copies() {
+        let Ok(d3d11) = D3d11Context::new_for_monitor(None) else {
+            return;
+        };
+        let Ok(converter) = GpuColorConverter::new_scaled_with_format(
+            &d3d11,
+            256,
+            256,
+            256,
+            256,
+            60,
+            4,
+            YuvOutputFormat::Nv12,
+        ) else {
+            return;
+        };
+        let (slot, mut tap) = LatestFrameSlot::create(&d3d11).expect("LatestFrameSlot::create");
+        slot.enable_direct_yuv_handoff(converter, 1)
+            .expect("enable_direct_yuv_handoff");
+
+        let wgc_tex = create_bgra_texture(&d3d11, 256, 256);
+        let roi_staging = create_staging_texture(&d3d11, 64, 64);
+        let roi_box = D3D11_BOX {
+            left: 32,
+            top: 32,
+            front: 0,
+            right: 96,
+            bottom: 96,
+            back: 1,
+        };
+
+        // 1. Combined ROI copy + persistent BGRA tap copy on the same WGC frame.
+        slot.set_bgra_tap_needed(true);
+        assert!(slot.request_direct_yuv_roi_copy(
+            1,
+            roi_staging.clone(),
+            roi_box,
+            (256, 256),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        ));
+        let meta1 = FrameMeta {
+            qpc_hns: QpcTimestamp::from_hns(100_000),
+            width: 256,
+            height: 256,
+            frame_index: 1,
+        };
+        tap.on_frame(&wgc_tex, &meta1);
+        assert_eq!(
+            slot.direct_yuv_roi_status(),
+            DirectYuvRoiStatus::Completed(1)
+        );
+        assert!(slot.latest().expect("latest").is_some());
+        {
+            let guard = slot.inner.lock().unwrap();
+            let yuv = guard.direct_yuv.as_ref().expect("direct_yuv");
+            assert_eq!(yuv.converter.0.cached_input_views.len(), 0);
+            assert_eq!(
+                yuv.last_frame_ops,
+                vec!["convert", "roi_copy", "bgra_tap_copy", "flush"],
+                "Flush must run once strictly after both ROI and BGRA tap copies"
+            );
+        }
+
+        // 2. Combined ROI copy + one-shot raw screenshot copy on the same WGC frame.
+        slot.set_bgra_tap_needed(false);
+        assert!(slot.request_direct_yuv_roi_copy(
+            2,
+            roi_staging.clone(),
+            roi_box,
+            (256, 256),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        ));
+        {
+            let mut guard = slot.inner.lock().unwrap();
+            let yuv = guard.direct_yuv.as_mut().expect("direct_yuv");
+            yuv.one_shot_raw_requested = true;
+            yuv.one_shot_raw_result = None;
+        }
+        let meta2 = FrameMeta {
+            qpc_hns: QpcTimestamp::from_hns(200_000),
+            width: 256,
+            height: 256,
+            frame_index: 2,
+        };
+        tap.on_frame(&wgc_tex, &meta2);
+        assert_eq!(
+            slot.direct_yuv_roi_status(),
+            DirectYuvRoiStatus::Completed(2)
+        );
+        {
+            let guard = slot.inner.lock().unwrap();
+            let yuv = guard.direct_yuv.as_ref().expect("direct_yuv");
+            assert_eq!(yuv.converter.0.cached_input_views.len(), 0);
+            assert!(!yuv.one_shot_raw_requested);
+            assert!(yuv.one_shot_raw_result.is_some());
+            assert_eq!(
+                yuv.last_frame_ops,
+                vec!["convert", "roi_copy", "one_shot_raw_copy", "flush"],
+                "Flush must run once strictly after both ROI and one-shot raw copies"
+            );
+        }
+
+        // 3. ROI copy alone still flushes once after conversion + ROI copy.
+        assert!(slot.request_direct_yuv_roi_copy(
+            3,
+            roi_staging,
+            roi_box,
+            (256, 256),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        ));
+        let meta3 = FrameMeta {
+            qpc_hns: QpcTimestamp::from_hns(300_000),
+            width: 256,
+            height: 256,
+            frame_index: 3,
+        };
+        tap.on_frame(&wgc_tex, &meta3);
+        assert_eq!(
+            slot.direct_yuv_roi_status(),
+            DirectYuvRoiStatus::Completed(3)
+        );
+        {
+            let guard = slot.inner.lock().unwrap();
+            let yuv = guard.direct_yuv.as_ref().expect("direct_yuv");
+            assert_eq!(yuv.converter.0.cached_input_views.len(), 0);
+            assert_eq!(yuv.last_frame_ops, vec!["convert", "roi_copy", "flush"]);
+        }
     }
 }
